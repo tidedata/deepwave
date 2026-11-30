@@ -697,9 +697,9 @@ pub const Forwarder = struct {
         // the node's own tip; its lowest is the core's once known (`Service.reported_lowest`)
         _ = of(ctx).inner.getInfo(out);
     }
-    fn hHealth(ctx: *anyopaque, threshold_s: ?u32) bool {
+    fn hHealth(ctx: *anyopaque, q: h2.meta.HealthQuery) bool {
         const f = of(ctx);
-        return if (f.inner.health) |h| h(f.inner.ctx, threshold_s) else true;
+        return if (f.inner.health) |h| h(f.inner.ctx, q) else true;
     }
 
     // ------------------------------------------------------------ state

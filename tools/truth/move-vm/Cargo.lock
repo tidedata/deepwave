@@ -7788,5 +7788,6 @@ dependencies = [
  "sui-move-natives-v3",
  "sui-protocol-config",
  "sui-types",
+ "sui-verifier-latest",
  "zstd",
 ]

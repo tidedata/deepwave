@@ -1036,6 +1036,12 @@ pub const Node = struct {
         scfg.age_qd = envU32("ZUI_AGE_QD", scfg.age_qd);
         scfg.age_share_pct = envU32("ZUI_AGE_SHARE", @intCast(scfg.age_share_pct));
         scfg.age_defer_bytes = @as(u64, envU32("ZUI_AGE_DEFER_MB", @intCast(scfg.age_defer_bytes >> 20))) << 20;
+        // Reclaim of dense aged segments (lane ager-reclaim-live): ZUI_RECLAIM=0|1 over the flag
+        // and the profile; the dead share that starts one, its records a second and per step.
+        if (std.c.getenv("ZUI_RECLAIM") != null) scfg.reclaim = envU32("ZUI_RECLAIM", 0) != 0;
+        scfg.reclaim_dead_pct = envU32("ZUI_RECLAIM_DEAD_PCT", @intCast(scfg.reclaim_dead_pct));
+        scfg.reclaim_rps = envU32("ZUI_RECLAIM_RPS", @intCast(scfg.reclaim_rps));
+        scfg.reclaim_step_records = envU32("ZUI_RECLAIM_STEP", scfg.reclaim_step_records);
         // Cleaning pace (lane catchup-1306): percent of the writer's time; 100 = unpaced (A/B).
         n.clean_pace.share_pct = envU32("ZUI_CLEAN_SHARE", 20);
         // State-index replay of stored checkpoints: readers in flight (1: one at a time, as before lane catchup-io).
@@ -2241,10 +2247,31 @@ pub const Node = struct {
         const after = n.lowest.load(.monotonic);
         if (rep.segments_aged != 0 or n.ret_ticks % 30 < ticks or (before != after and n.ret_ticks <= ticks)) {
             const aged = n.st.agedSegments();
-            std.log.info("retention: tick {d}: objects pruned to {d} (versions from epoch {d}), checkpoints pruned to {d} (epoch {d}); lowest available {d} -> {d}, served from {d}; {d} segments aged out in {d} ms ({d} runs dropped); {d} aged segments ({d} MiB) kept for their live objects", .{
-                n.ret_ticks, m.objects, floors.obj_epoch, m.checkpoints, floors.cp_epoch, before, after, n.served_lowest.load(.monotonic), rep.segments_aged, rep.ns / std.time.ns_per_ms, rep.runs_dropped, aged.count, aged.bytes >> 20,
+            // Logical MiB (what the segments' records span) and what they hold on disk (st_blocks,
+            // sidecars included): age-out's holes are freed on disk, not logically.
+            var disk_b: [32]u8 = undefined;
+            const disk = if (n.st.agedDisk()) |d| std.fmt.bufPrint(&disk_b, "{d} MiB", .{d >> 20}) catch "?" else "busy";
+            var rc_b: [256]u8 = undefined;
+            const rc = n.reclaimLine(&rc_b);
+            std.log.info("retention: tick {d}: objects pruned to {d} (versions from epoch {d}), checkpoints pruned to {d} (epoch {d}); lowest available {d} -> {d}, served from {d}; {d} segments aged out in {d} ms ({d} runs dropped); {d} aged segments ({d} MiB logical, {s} on disk) kept for their live objects; {s}", .{
+                n.ret_ticks, m.objects, floors.obj_epoch, m.checkpoints, floors.cp_epoch, before, after, n.served_lowest.load(.monotonic), rep.segments_aged, rep.ns / std.time.ns_per_ms, rep.runs_dropped, aged.count, aged.bytes >> 20, disk, rc,
             });
         }
+    }
+
+    /// The retention line's reclaim part (store `reclaimProgress`).
+    fn reclaimLine(n: *Node, buf: []u8) []const u8 {
+        if (!n.st.cfg.reclaim) return "reclaim off";
+        const r = n.st.reclaimProgress();
+        const total = std.fmt.bufPrint(buf, "reclaim: {d} objects ({d} MiB) relocated, {d} MiB punched, {d} segments reclaimed", .{ r.objects, r.bytes >> 20, r.punched >> 20, r.segments }) catch return "reclaim";
+        const e = r.target orelse {
+            const rest = std.fmt.bufPrint(buf[total.len..], " since start; no target (no aged segment {d}% dead)", .{n.st.cfg.reclaim_dead_pct}) catch return total;
+            return buf[0 .. total.len + rest.len];
+        };
+        const rest = std.fmt.bufPrint(buf[total.len..], " since start; segment {d} ({d}% dead when chosen): swept {d}/{d} MiB, punched to {d} MiB, {d} stretches waiting{s}", .{
+            e, r.dead_pct, r.swept >> 20, r.size >> 20, r.punched_to >> 20, r.pending, if (r.waiting_floor) ", swept: deleted once the object floor passes" else "",
+        }) catch return total;
+        return buf[0 .. total.len + rest.len];
     }
 
     /// Last checkpoint of an epoch as the store knows it: the checkpoint before the first one
@@ -2315,6 +2342,7 @@ pub const Node = struct {
             n.clean_cut.store(pr.cut, .monotonic);
             n.clean_steps.store(n.clean_pace.steps, .monotonic);
         }
+        if (rep.reloc_segments != 0) std.log.info("retention: reclaim deleted {d} dense aged segment ({d} MiB logical) after relocating its live objects", .{ rep.reloc_segments, rep.bytes_dropped >> 20 });
         if (rep.segments_dropped != 0) {
             const aged = n.st.agedSegments();
             std.log.info("retention: cleaned {d} sparse segment ({d} MiB), carried {d} live objects ({d} MiB), dropped {d} tombstones; {d} aged segments ({d} MiB) remain", .{

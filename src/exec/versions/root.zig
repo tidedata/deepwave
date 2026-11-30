@@ -10,7 +10,7 @@ const std = @import("std");
 const protocol = @import("protocol");
 const move_vm = @import("move_vm");
 
-pub const latest: u64 = 4;
+pub const latest: u64 = 5;
 
 /// Which PTB executor a cut runs.
 pub const Executor = enum {
@@ -28,6 +28,7 @@ pub const Cut = enum {
     v3_dynamic,
     v3_static,
     v4,
+    v5,
 
     /// Words, not digits: exec-replay's skip tally folds digits.
     pub fn label(c: Cut) []const u8 {
@@ -38,6 +39,7 @@ pub const Cut = enum {
             .v3_dynamic => "three (dynamic PTB executor)",
             .v3_static => "three (static PTB executor)",
             .v4 => "four",
+            .v5 => "five",
         };
     }
 };
@@ -52,13 +54,14 @@ pub fn cutOf(cfg: *const protocol.ProtocolConfig) Cut {
         1 => .v1,
         2 => .v2,
         3 => if (cfg.feature_flags.enable_ptb_execution_v2) .v3_static else .v3_dynamic,
-        else => .v4,
+        4 => .v4,
+        else => .v5,
     };
 }
 
 pub fn executorOf(cfg: *const protocol.ProtocolConfig) Executor {
     return switch (cutOf(cfg)) {
-        .v3_static, .v4 => .static,
+        .v3_static, .v4, .v5 => .static,
         else => .dynamic,
     };
 }
@@ -67,7 +70,7 @@ pub fn executorOf(cfg: *const protocol.ProtocolConfig) Executor {
 /// its whole slice with no failure.
 pub fn moveSupported(cfg: *const protocol.ProtocolConfig) bool {
     return switch (cutOf(cfg)) {
-        .v4, .v3_static, .v3_dynamic, .v2, .v1, .v0 => true,
+        .v5, .v4, .v3_static, .v3_dynamic, .v2, .v1, .v0 => true,
     };
 }
 
@@ -93,6 +96,8 @@ test "cuts by mainnet protocol version" {
     try expect(Cut.v3_static, cutOf(try protocol.get(104, .mainnet)));
     try expect(Cut.v3_static, cutOf(try protocol.get(118, .mainnet)));
     try expect(Cut.v4, cutOf(try protocol.get(119, .mainnet)));
+    try expect(Cut.v4, cutOf(try protocol.get(142, .mainnet)));
+    try expect(Cut.v5, cutOf(try protocol.get(143, .mainnet)));
 }
 
 /// The native table of a cut over the latest natives. Frameworks before execution version 4
@@ -100,7 +105,7 @@ test "cuts by mainnet protocol version" {
 /// to what the latest natives call `with_defining_ids` and `with_original_ids`.
 pub fn nativeTable(arena: std.mem.Allocator, cfg: *const protocol.ProtocolConfig, latest_table: move_vm.NativeTable) std.mem.Allocator.Error!*const move_vm.NativeTable {
     const t = try arena.create(move_vm.NativeTable);
-    if (executionVersion(cfg) >= latest) {
+    if (executionVersion(cfg) >= 4) {
         t.* = latest_table;
         return t;
     }

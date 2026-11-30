@@ -141,6 +141,7 @@ pub fn is_one_time_witness(c: *Ctx, tys: []const TyArg, _: []Value) Error!Outcom
     const t = tys[0];
     if (!c.charge(c.p("types_is_one_time_witness_type_cost_per_byte") *| abi.typeSize(t.tag))) return c.oog();
     if (!c.charge(c.p("types_is_one_time_witness_type_tag_cost_per_byte") *| abi.tagAbstractSize(t.tag))) return c.oog();
+    if (!c.chargeLayout(t)) return c.oog();
     const lay = t.layout orelse return c.ok1(.{ .bool = false });
     const sl = switch (lay.*) {
         .@"struct" => |s| s,
@@ -179,6 +180,7 @@ pub fn hash_type_and_key(c: *Ctx, tys: []const TyArg, args: []Value) Error!Outco
     if (!c.charge(c.p("dynamic_field_hash_type_and_key_type_cost_per_byte") *| abi.typeSize(t.tag) +|
         c.p("dynamic_field_hash_type_and_key_value_cost_per_byte") *| vsize)) return c.oog();
     if (!c.charge(c.p("dynamic_field_hash_type_and_key_type_tag_cost_per_byte") *| abi.tagAbstractSize(t.tag))) return c.oog();
+    if (!c.chargeLayout(t)) return c.oog();
     // type_to_type_layout returned None (VM layout limits): E_BCS_SERIALIZATION_FAILURE
     if (t.layout == null) return c.abort(3);
     const kb = try @import("types").layout.encodeAlloc(c.arena, k);

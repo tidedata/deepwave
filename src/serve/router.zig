@@ -139,18 +139,52 @@ fn info(ctx: *anyopaque, out: *h2.meta.Info) void {
     out.server = svc.server_header;
 }
 
+/// Chain timestamp_ms of checkpoint `seq`, read from the store.
+fn checkpointTimestampMs(svc: *service.Service, seq: u64) ?u64 {
+    if (svc.info_cache.read()) |r| if (r.seq == seq) return r.tip.timestamp_ms;
+    var snap = svc.store.snapshot();
+    defer snap.release();
+    const rec = snap.checkpoint(seq) orelse return null;
+    var arena_state = std.heap.ArenaAllocator.init(svc.gpa);
+    defer arena_state.deinit();
+    const cert = render_checkpoint.Cert.parse(arena_state.allocator(), rec.summary_cert) catch return null;
+    return cert.summary.timestamp_ms;
+}
+
 /// sui-rpc-api `health`: up once the node has a checkpoint, and, with `threshold_seconds`,
 /// only while the newest checkpoint (the index-bounded tip) is at most that old; with the
 /// live-object index on, also only while that index trails the store's tip by at most 60
 /// checkpoints (`service.indexCaughtUp`, health.rs `MAX_HEALTHY_INDEX_LAG`).
-fn health(ctx: *anyopaque, threshold_s: ?u32) bool {
+/// With `max_history_lag_seconds` (PR #28597), also requires RPC indexes (live + ledger-history)
+/// to be enabled, both watermarks to have real (>0) chain timestamps, and the all-pipelines
+/// lowest watermark to be within `max_history_lag_seconds` seconds of the live frontier.
+fn health(ctx: *anyopaque, q: h2.meta.HealthQuery) bool {
     const svc: *service.Service = @ptrCast(@alignCast(ctx));
     const tip = currentTip(svc) orelse return false;
-    if (threshold_s) |t| {
+    if (q.threshold_seconds) |t| {
         const now_ms = h2.meta.unixS() * 1000;
         if (now_ms -| tip.timestamp_ms > @as(u64, t) * 1000) return false;
     }
-    return service.indexCaughtUp(svc, svc.store.committed() orelse return false);
+    if (!service.indexCaughtUp(svc, svc.store.committed() orelse return false)) return false;
+    if (q.max_history_lag_seconds) |max_lag_s| {
+        const st = svc.state orelse return false;
+        const live_fn = st.live orelse return false;
+        const l = live_fn(st.ctx);
+        if (!l.ready) return false;
+        const live_seq = l.checkpoint orelse return false;
+        const hist = svc.history orelse return false;
+        const hist_seq = blk: {
+            var rd = hist.reader();
+            defer rd.release();
+            break :blk (rd.range() orelse return false).hi;
+        };
+        const all_seq = @min(live_seq, hist_seq);
+        const live_ts = checkpointTimestampMs(svc, live_seq) orelse return false;
+        const all_ts = if (all_seq == live_seq) live_ts else (checkpointTimestampMs(svc, all_seq) orelse return false);
+        if (live_ts == 0 or all_ts == 0) return false;
+        if (live_ts -| all_ts > @as(u64, max_lag_s) * 1000) return false;
+    }
+    return true;
 }
 
 test "router paths" {

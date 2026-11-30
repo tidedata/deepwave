@@ -43,6 +43,7 @@ const Atomic = std.atomic.Value;
 const ev = checkpoints.effects_view;
 const state_acc = checkpoints.state_acc;
 const create = checkpoints.create;
+const fork_dump = checkpoints.fork_dump;
 const tdigest = types.digest;
 const px = node.p2p_exec;
 const log = std.log.scoped(.catchup);
@@ -205,7 +206,7 @@ pub const Applier = struct {
             if (!std.mem.eql(u8, &v.tx, &tdigest.transactionDataDigest(td.*))) return bad(q, "effects name another transaction");
         }
         // 4: execute (what is already executed must match)
-        for (views, tds) |*v, td| {
+        for (views, tds, full.txs) |*v, td, ft| {
             if (ap.exec.executed(&v.tx)) |have| {
                 if (!std.mem.eql(u8, &have.effects_digest, &v.digest)) {
                     log.err("FORK: checkpoint {d} transaction {x}: local effects {x}, certified {x}", .{ s.sequence_number, v.tx, have.effects_digest, v.digest });
@@ -219,7 +220,7 @@ pub const Applier = struct {
                 .V1 => return error.UnsupportedProtocol,
             };
             try ap.epochCtx(s.epoch);
-            const got = ap.runner.runCertified(scratch, td, v.tx, fx) catch |e| {
+            const got = ap.runner.runCertified(scratch, td, v.tx, fx, ft.tx) catch |e| {
                 log.err("checkpoint {d} transaction {x}: execution failed: {s} ({s})", .{ s.sequence_number, v.tx, @errorName(e), ap.runner.lastError() });
                 return if (e == error.OutOfMemory) error.OutOfMemory else error.Execution;
             };
@@ -250,7 +251,13 @@ pub const Applier = struct {
         if (st.locallyComputedDigest(seq)) |mine| {
             if (!std.mem.eql(u8, &mine, &sp.digest)) {
                 log.err("FORK: checkpoint {d}: built {x}, certified {x}", .{ seq, mine, sp.digest });
+                // check_for_checkpoint_fork's error! with both summaries and contents
+                if (st.builtSummary(scratch, seq) catch null) |ls| {
+                    const lc = st.builtContents(scratch, seq) catch null;
+                    if (fork_dump.localForkText(scratch, .{ .summary = sp.summary_bcs, .contents = full.contents }, ls, lc)) |t| log.err("{s}", .{t}) else |_| {}
+                }
                 st.recordFork(seq, mine, sp.digest);
+                log.err("Local checkpoint fork detected for sequence number: {d}", .{seq});
                 return error.Fork;
             }
         } else {

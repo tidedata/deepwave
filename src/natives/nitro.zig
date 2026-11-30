@@ -44,8 +44,8 @@ pub const root_der = blk: {
 const Cose = struct { protected: []const u8, payload: []const u8, sig: []const u8 };
 
 /// `CoseSign1::parse_and_validate`.
-fn parseCose(a: Allocator, bytes: []const u8) cbor.Error!Cose {
-    var v = try cbor.decode(a, bytes);
+fn parseCose(a: Allocator, bytes: []const u8, simplify: bool) cbor.Error!Cose {
+    var v = if (simplify) try cbor.decodeStrict(a, bytes) else try cbor.decode(a, bytes);
     if (v == .tag) {
         if (v.tag.tag != 18) return error.Invalid;
         v = v.tag.v.*;
@@ -54,6 +54,19 @@ fn parseCose(a: Allocator, bytes: []const u8) cbor.Error!Cose {
     // is visit_enum, which the visitor rejects; a bignum tag became an integer)
     if (v != .array) return error.Invalid;
     const items = v.array;
+    if (simplify) {
+        // Protocol 143 (`simplify_nitro_header_validation`, #28599): exact 4 fields, empty
+        // unprotected map, strict protected header `{1: -35}` with no trailing bytes.
+        if (items.len != 4) return error.Invalid;
+        if (items[0] != .bytes or items[1] != .map or items[2] != .bytes or items[3] != .bytes) return error.Invalid;
+        if (items[1].map.len != 0) return error.Invalid;
+        const pb = items[0].bytes;
+        const plb = items[2].bytes;
+        const sb = items[3].bytes;
+        if (!validProtected(a, pb, true)) return error.Invalid;
+        if (plb.len < 1 or plb.len >= 16384 or sb.len != 96) return error.Invalid;
+        return .{ .protected = pb, .payload = plb, .sig = sb };
+    }
     if (items.len < 4) return error.Invalid;
     const p = try cbor.roundTrip(a, &items[0]);
     if (p != .bytes) return error.Invalid;
@@ -70,7 +83,7 @@ fn parseCose(a: Allocator, bytes: []const u8) cbor.Error!Cose {
     var d = cbor.Decoder.init(a, p.bytes);
     try noDuplicateKeys(try d.mapSkippingTags());
     // validate_header
-    if (!validProtected(a, p.bytes)) return error.Invalid;
+    if (!validProtected(a, p.bytes, false)) return error.Invalid;
     if (pl.bytes.len < 1 or pl.bytes.len >= 16384 or s.bytes.len != 96) return error.Invalid;
     return .{ .protected = p.bytes, .payload = pl.bytes, .sig = s.bytes };
 }
@@ -82,8 +95,8 @@ fn noDuplicateKeys(entries: []const cbor.Pair) cbor.Error!void {
 }
 
 /// `is_valid_protected_header`: exactly `{1: -35}` (ECDSA 384).
-fn validProtected(a: Allocator, bytes: []const u8) bool {
-    const v = cbor.decode(a, bytes) catch return false;
+fn validProtected(a: Allocator, bytes: []const u8, strict: bool) bool {
+    const v = (if (strict) cbor.decodeStrict(a, bytes) else cbor.decode(a, bytes)) catch return false;
     if (v != .map or v.map.len != 1) return false;
     const e = v.map[0];
     return e.k == .int and e.k.int == 1 and e.v == .int and e.v.int == -35;
@@ -103,7 +116,7 @@ const Doc = struct {
     nonce: ?[]const u8,
 };
 
-const Flags = struct { upgraded: bool, all_nonzero: bool, always_required: bool };
+const Flags = struct { upgraded: bool, all_nonzero: bool, always_required: bool, simplify: bool };
 
 fn lookup(m: []const cbor.Pair, key: []const u8) ?*const cbor.Value {
     // BTreeMap built from the pairs in order: the last of equal keys wins
@@ -121,7 +134,7 @@ fn asU64(v: i128) ?u64 {
 
 /// `AttestationDocument::parse_payload`.
 fn parseDoc(a: Allocator, payload: []const u8, f: Flags, out: *Doc) cbor.Error!void {
-    const v = try cbor.decode(a, payload);
+    const v = if (f.simplify) try cbor.decodeStrict(a, payload) else try cbor.decode(a, payload);
     if (v != .map) return error.Invalid;
     const m = v.map;
     for (m) |e| if (e.k != .text) return error.Invalid;
@@ -275,8 +288,9 @@ pub fn load_nitro_attestation_internal(c: *Ctx, _: []const TyArg, args: []Value)
         .upgraded = c.flag("enable_nitro_attestation_upgraded_parsing"),
         .all_nonzero = c.flag("enable_nitro_attestation_all_nonzero_pcrs_parsing"),
         .always_required = c.flag("enable_nitro_attestation_always_include_required_pcrs_parsing"),
+        .simplify = c.flag("simplify_nitro_header_validation"),
     };
-    const cose = parseCose(c.arena, bytes) catch |e| switch (e) {
+    const cose = parseCose(c.arena, bytes, flags.simplify) catch |e| switch (e) {
         error.Invalid => return c.abort(PARSE_ERROR),
         else => |x| return x,
     };

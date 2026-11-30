@@ -49,17 +49,20 @@ const Client = struct {
     stream: std.Io.net.Stream,
 
     fn start() !*Client {
+        return startWith(.{});
+    }
+    fn startWith(opts: h2.ServerOptions) !*Client {
         const io = testing.io;
         const c = try testing.allocator.create(Client);
         var addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
         c.server = try addr.listen(io, .{ .reuse_address = true });
         const port = c.server.socket.address.getPort();
         c.t = try std.Thread.spawn(.{}, struct {
-            fn run(s: *std.Io.net.Server) void {
+            fn run(s: *std.Io.net.Server, o: h2.ServerOptions) void {
                 const st = s.accept(testing.io) catch return;
-                h2.serveStream(testing.allocator, testing.io, st, .{}, Web.handler);
+                h2.server.serveStreamOpts(testing.allocator, testing.io, st, o, Web.handler);
             }
-        }.run, .{&c.server});
+        }.run, .{ &c.server, opts });
         var caddr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", port);
         c.stream = try caddr.connect(io, .{ .mode = .stream });
         return c;
@@ -260,4 +263,36 @@ test "chunked request bodies: decoded, and bounded (size line, trailers, total)"
 
 fn closedOr400(b: []const u8) bool {
     return std.mem.endsWith(u8, b, "\r\n\r\n") and std.mem.indexOf(u8, b, "connection: close") != null;
+}
+
+test "grpc_only (sui-node's validator port): tonic Routes over HTTP/1.1, no tonic-web, no CORS" {
+    var opts: h2.ServerOptions = .{};
+    opts.h2.grpc_only = true;
+    opts.web.grpc_only = true;
+    const c = try Client.startWith(opts);
+    defer c.stop();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const strip = struct {
+        // drop the date line
+        fn f(b: []const u8) []const u8 {
+            const d = std.mem.indexOf(u8, b, "date: ") orelse return b;
+            return b[0..d];
+        }
+    }.f;
+
+    // a plain gRPC call: content-type application/grpc, the frame chunked, no trailers
+    try c.exchange("POST /t.S/Echo HTTP/1.1\r\nhost: v\r\ncontent-type: application/grpc\r\nte: trailers\r\ncontent-length: 7\r\n\r\n\x00\x00\x00\x00\x02hi", &out, chunkedDone);
+    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\ncontent-type: application/grpc\r\ngrpc-path-req: /t.S/Echo\r\ntransfer-encoding: chunked\r\n", strip(out.items));
+    try testing.expect(std.mem.endsWith(u8, out.items, "\r\n\r\n7\r\n\x00\x00\x00\x00\x02hi\r\n0\r\n\r\n"));
+
+    // a failed call: trailers-only
+    try c.exchange("POST /t.S/Fail HTTP/1.1\r\nhost: v\r\ncontent-type: application/grpc\r\ncontent-length: 5\r\n\r\n\x00\x00\x00\x00\x00", &out, chunkedDone);
+    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\ncontent-type: application/grpc\r\ngrpc-status: 5\r\ngrpc-message: bad%20thing\r\ngrpc-path-req: /t.S/Fail\r\ncontent-length: 0\r\n", strip(out.items));
+
+    // /health and OPTIONS are calls like any other: the Routes fallback, not axum's or CORS's
+    try c.exchange("GET /health HTTP/1.1\r\nhost: v\r\n\r\n", &out, chunkedDone);
+    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\ncontent-type: application/grpc\r\ngrpc-status: 12\r\ngrpc-path-req: /health\r\ncontent-length: 0\r\n", strip(out.items));
+    try c.exchange("OPTIONS /nope HTTP/1.1\r\nhost: v\r\n\r\n", &out, chunkedDone);
+    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\ncontent-type: application/grpc\r\ngrpc-status: 12\r\ngrpc-path-req: /nope\r\ncontent-length: 0\r\n", strip(out.items));
 }

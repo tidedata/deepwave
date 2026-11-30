@@ -33,6 +33,13 @@ pub const ckpt_store = @import("ckpt_store.zig");
 pub const exec_e2e_test = @import("exec_e2e_test.zig");
 pub const settle_vectors_test = @import("settle_vectors_test.zig");
 pub const runtime = @import("runtime.zig");
+pub const api_vectors_test = @import("api_vectors_test.zig");
+pub const admin = @import("admin.zig");
+pub const operator = @import("operator.zig");
+pub const overload_run = @import("overload_run.zig");
+pub const traffic_run = @import("traffic_run.zig");
+pub const pruner = @import("pruner.zig");
+pub const fork_diag = @import("fork_diag.zig");
 
 test {
     std.testing.refAllDecls(@This());

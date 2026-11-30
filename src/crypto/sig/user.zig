@@ -7,7 +7,8 @@
 //! Supported here: Ed25519, Secp256k1, Secp256r1 (plain), MultiSig, MultiSigLegacy (including the
 //! roaring bitmap and base64 key forms), PasskeyAuthenticator (WebAuthn), zkLogin (single and as a
 //! multisig member; the authenticator parse, Groth16 proof and addresses come from the zk
-//! module), and MLDSA65 up to the point the protocol rejects it (the flag is off on mainnet).
+//! module), and MLDSA65 (fastcrypto-pq, sig/mldsa.zig; gated by `accept_mldsa65_in_multisig`, the
+//! `mldsa65_auth` protocol flag, on only off mainnet and testnet from protocol 139).
 //! A zkLogin signature returns error.Unsupported only when the caller gave no zkLogin environment
 //! (JWKs and verifying keys).
 //!
@@ -18,6 +19,7 @@ const verdict = @import("verdict.zig");
 const ed25519 = @import("ed25519.zig");
 const ecdsa = @import("ecdsa.zig");
 const fast = @import("fast.zig");
+const mldsa = @import("mldsa.zig");
 const json = @import("json.zig");
 const Verdict = verdict.Verdict;
 const Reason = verdict.Reason;
@@ -31,8 +33,7 @@ const Blake2b256 = hash.Blake2b256;
 pub const Address = [32]u8;
 
 pub const Error = error{
-    /// A zkLogin signature with no zkLogin environment in the UserSigEnv, or ML-DSA-65
-    /// verification with the flag on (no ML-DSA verifier in sig yet).
+    /// A zkLogin signature with no zkLogin environment in the UserSigEnv.
     Unsupported,
 };
 
@@ -767,7 +768,8 @@ fn pkValid(scheme: Scheme, pk: []const u8) bool {
         .ed25519 => pk.len == 32 and fast.edDecodeKey(pk[0..32]) != null,
         .secp256k1 => fast.ecdsaDecodeKey(.k1, pk) != null,
         .secp256r1 => fast.ecdsaDecodeKey(.r1, pk) != null,
-        .mldsa65 => pk.len == mldsa65_pk_bytes, // TODO(crypto-sig): fastcrypto-pq key checks
+        // fastcrypto-pq `MLDSA65PublicKey::from_bytes`: the wrapper checks the length only.
+        .mldsa65 => mldsa.pkValid(pk),
         else => false,
     };
 }
@@ -896,8 +898,12 @@ fn verifySingle(env: *const UserSigEnv, scheme: Scheme, sig: []const u8, pk: []c
             return if (ecdsa.secp256r1.verifyDigestParsed(q, &d, sig) == .valid) .valid else bad_sig;
         },
         .mldsa65 => {
+            // get_verification_inputs (key, then signature: both length-only), the author
+            // check, then FIPS 204 verify with the empty context over the digest.
             if (!pkValid(scheme, pk)) return bad_key;
-            return error.Unsupported;
+            if (sig.len != mldsa65_sig_bytes) return bad_sig;
+            if (check_author and !std.mem.eql(u8, author, &addressOf(@backingInt(Scheme.mldsa65), pk))) return wrong_signer;
+            return if (mldsa.verify(pk[0..mldsa65_pk_bytes], digest, sig[0..mldsa65_sig_bytes])) .valid else bad_sig;
         },
         else => unreachable,
     }
@@ -1010,10 +1016,20 @@ fn verifyMultiSig(env: *const UserSigEnv, m: *const MultiSig, digest: *const [32
                 const d = ecdsa.HashKind.sha256.digest(digest);
                 break :blk ecdsa.secp256r1.verifyDigestParsed(q, &d, s.bytes) == .valid;
             },
-            .mldsa65 => {
+            .mldsa65 => blk: {
                 if (strict and pk.kind != .mldsa65) return bad;
+                // MLDSA65PublicKey::from_bytes(member key): a member of another kind with a
+                // key of a different length fails here (additional_multisig_checks off).
+                if (s.bytes.len != mldsa65_sig_bytes) return bad;
+                if (pk.base64) {
+                    // a MultiSigLegacy member: the key text decodes to flag 7 || 1952 bytes
+                    var raw: [1 + mldsa65_pk_bytes]u8 = undefined;
+                    const n = base64Decode(.standard, pk.bytes, &raw) orelse return bad;
+                    if (n != raw.len) return bad;
+                    break :blk mldsa.verify(raw[1..], digest, s.bytes[0..mldsa65_sig_bytes]);
+                }
                 if (pk.bytes.len != mldsa65_pk_bytes) return bad;
-                return error.Unsupported;
+                break :blk mldsa.verify(pk.bytes[0..mldsa65_pk_bytes], digest, s.bytes[0..mldsa65_sig_bytes]);
             },
             .zklogin => blk: {
                 if (strict and pk.kind != .zklogin) return bad;

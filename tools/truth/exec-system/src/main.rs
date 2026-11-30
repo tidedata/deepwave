@@ -29,6 +29,7 @@ use sui_types::object::Object;
 use sui_types::storage::ObjectStore;
 use sui_types::transaction::{InputObjectKind, ObjectReadResult, ObjectReadResultKind, TransactionDataAPI, TransactionKind};
 
+mod epoch;
 mod settle;
 
 type ChildKey = (ObjectID, ObjectID, u64);
@@ -607,6 +608,7 @@ fn main() -> Result<()> {
         Some("bench") => cmd_bench(&args[1..]),
         Some("settle-vectors") => settle::cmd_settle_vectors(Path::new(&args[1])),
         Some("system-fail-vectors") => settle::cmd_system_fail_vectors(Path::new(&args[1])),
-        _ => bail!("usage: zui-truth-exec-system children <corpus> <graphql url> <out.bin.zst> | bench system --iters N --list <file> | settle-vectors <out.jsonl> | system-fail-vectors <out.jsonl>"),
+        Some("epoch-vectors") => epoch::cmd_epoch_vectors(Path::new(&args[1])),
+        _ => bail!("usage: zui-truth-exec-system children <corpus> <graphql url> <out.bin.zst> | bench system --iters N --list <file> | settle-vectors <out.jsonl> | system-fail-vectors <out.jsonl> | epoch-vectors <out.jsonl>"),
     }
 }

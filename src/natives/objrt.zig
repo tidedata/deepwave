@@ -37,6 +37,7 @@ pub const Mem = struct {
     pub const TOTAL_EVENT_SIZE: u64 = 7;
     pub const SCRATCH_SIZE: u64 = 8;
     pub const ACCUMULATOR_EVENT_COUNT: u64 = 9;
+    pub const LOADED_CHILD_VALUE_SIZE: u64 = 10;
 };
 
 fn memErr(sub: u64) VmError {
@@ -394,6 +395,8 @@ pub const ObjectRuntime = struct {
     root_version: std.AutoHashMapUnmanaged(Id, u64) = .empty,
     wrapped: std.AutoArrayHashMapUnmanaged(Id, Id) = .empty,
     cached: std.AutoArrayHashMapUnmanaged(Id, ?*const StoredObject) = .empty,
+    /// Protocol 144 (`#28707`): total initial abstract size of child values loaded from storage.
+    loaded_child_value_size: u64 = 0,
     store: std.AutoArrayHashMapUnmanaged(Id, *ChildObject) = .empty,
     config_cache: std.AutoHashMapUnmanaged(Id, ConfigSetting) = .empty,
 
@@ -667,10 +670,21 @@ pub const ObjectRuntime = struct {
                 else => return .{ .err = .{ .status = .FAILED_TO_DESERIALIZE_RESOURCE } },
             };
             if (v != .@"struct") return .{ .err = .{ .status = .STORAGE_ERROR } };
+            const size_limit: ?u64 = if (rt.is_metered)
+                if (cfg.getOpt("object_runtime_max_loaded_child_value_size")) |l| @intCast(l) else null
+            else
+                null;
+            const loaded_size: u64 = if (size_limit) |lim| blk: {
+                const sz = @import("abi.zig").abstractSize(&v, layout, .{ .include_vector_size = true });
+                const total = rt.loaded_child_value_size +| sz;
+                if (total > lim) return .{ .err = memErr(Mem.LOADED_CHILD_VALUE_SIZE) };
+                break :blk total;
+            } else rt.loaded_child_value_size;
             co.exists = true;
             co.value = v;
             co.fp = .{ .preexisting = .{ .owner = parent, .ty = ty, .value = v } };
             const uids = try allUids(gpa, &v, alayout);
+            rt.loaded_child_value_size = loaded_size;
             if (rt.root_version.get(parent)) |rv| {
                 for (uids) |u| {
                     try rt.root_version.put(gpa, u, rv);

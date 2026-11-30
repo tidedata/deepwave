@@ -16,10 +16,12 @@ const types = @import("types");
 const versions = @import("versions.zig");
 const tx_mod = @import("tx.zig");
 const Spin = @import("sync.zig").Spin;
+const overload_tracker = @import("overload_tracker.zig");
 
 const Allocator = std.mem.Allocator;
 pub const Id = tx_mod.Id;
 pub const Key = versions.Assignable.Key;
+pub const ExclusiveKey = overload_tracker.ObjKey;
 
 pub const ItemKind = enum { user, consensus_commit_prologue, authenticator_state_update, randomness_state_update, accumulator_settlement };
 
@@ -35,6 +37,10 @@ pub const Item = struct {
     system: []const versions.SystemVersion,
     /// Non-shared inputs (owned and receiving) that must exist at exactly this version.
     owned: []const tx_mod.ObjRef = &.{},
+    /// BCS SenderSignedData of a user transaction, stored with its effects (TransactionInfo).
+    ssd_bcs: ?[]const u8 = null,
+    /// Exclusively accessed (mutable) shared inputs, for the overload tracker.
+    exclusive: []const overload_tracker.ObjKey = &.{},
 };
 
 pub const Outcome = struct {
@@ -75,6 +81,8 @@ pub const Bridge = struct {
     unsupported: u64 = 0,
     executed: u64 = 0,
     max_queue: usize = 1 << 20,
+    /// `OverloadTracker` and the execution signals (`check_system_overload`, overload monitor).
+    overload: overload_tracker.Tracker,
     /// Executed user transactions read at an accumulator version whose settlement has not run
     /// yet: their `on_done` ack waits for it, so a restart re-enqueues them with the rest of
     /// their group. sui-core replays every commit after the last executed checkpoint and its
@@ -84,10 +92,11 @@ pub const Bridge = struct {
     held: std.ArrayList(struct { version: u64, key: Key }) = .empty,
 
     pub fn init(gpa: Allocator, runner: Runner) Bridge {
-        return .{ .gpa = gpa, .runner = runner };
+        return .{ .gpa = gpa, .runner = runner, .overload = .init(gpa) };
     }
 
     pub fn deinit(b: *Bridge) void {
+        b.overload.deinit();
         for (b.queue.items) |o| {
             o.arena.deinit();
             b.gpa.destroy(o);
@@ -113,9 +122,18 @@ pub const Bridge = struct {
             .shared = try a.dupe(versions.SharedVersion, item.shared),
             .system = try a.dupe(versions.SystemVersion, item.system),
             .owned = try a.dupe(tx_mod.ObjRef, item.owned),
+            .ssd_bcs = if (item.ssd_bcs) |t| try a.dupe(u8, t) else null,
+            .exclusive = try a.dupe(overload_tracker.ObjKey, item.exclusive),
         };
         if (b.runner.vtable.enqueued) |f| try f(b.runner.ctx, &o.item);
         try b.queue.append(b.gpa, o);
+        b.overload.add(if (o.item.digest) |*d| d else null, o.item.exclusive, overload_tracker.monoMs());
+    }
+
+    fn dropItem(b: *Bridge, o: *Owned) void {
+        b.overload.remove(if (o.item.digest) |*d| d else null, o.item.exclusive);
+        o.arena.deinit();
+        b.gpa.destroy(o);
     }
 
     /// Runs every ready item once, in queue order; returns how many executed. A transaction that
@@ -132,13 +150,15 @@ pub const Bridge = struct {
                     i += 1;
                     continue;
                 }
+                // execution_driver: ready -> execution start is the queueing latency
+                const ready_ns = overload_tracker.monoNs();
+                b.overload.executed(overload_tracker.monoNs() -| ready_ns, overload_tracker.monoMs());
                 const outcome = b.runner.vtable.run(b.runner.ctx, scratch, &o.item) catch |e| switch (e) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Unsupported, error.Failed => {
                         b.unsupported += 1;
                         _ = b.queue.orderedRemove(i);
-                        o.arena.deinit();
-                        b.gpa.destroy(o);
+                        b.dropItem(o);
                         continue;
                     },
                 };
@@ -148,8 +168,7 @@ pub const Bridge = struct {
                 }
                 try b.ack(&o.item);
                 _ = b.queue.orderedRemove(i);
-                o.arena.deinit();
-                b.gpa.destroy(o);
+                b.dropItem(o);
                 ran += 1;
                 b.executed += 1;
                 progress = true;

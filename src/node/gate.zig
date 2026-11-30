@@ -524,8 +524,8 @@ pub const NodeGate = struct {
     fn infoFn(ctx: *anyopaque, out: *h2.meta.Info) void {
         return self(ctx).inner.info.?(self(ctx).inner.ctx, out);
     }
-    fn healthFn(ctx: *anyopaque, threshold_s: ?u32) bool {
-        return self(ctx).inner.health.?(self(ctx).inner.ctx, threshold_s);
+    fn healthFn(ctx: *anyopaque, q: h2.meta.HealthQuery) bool {
+        return self(ctx).inner.health.?(self(ctx).inner.ctx, q);
     }
 
     fn refuseH2(rs: *h2.ResponseStream, d: *const g.Deny) h2.Status {

@@ -1,6 +1,6 @@
 # zui-truth-move-vm
 
-Ground truth for the move-vm lane's suites, `move-vm-gas`, `move-vm-trace` and `move-vm-load`. It runs Mysten's
+Ground truth for the move-vm lane's suites, `move-vm-gas`, `move-vm-trace`, `move-vm-load` and `move-vm-arena`. It runs Mysten's
 mainnet-v1.83.1 `move-vm-runtime` (the `latest` execution, built by
 `sui_adapter_latest::adapter::new_move_runtime` with Sui natives and VM config), metered by
 `SuiGasMeter` over `GasStatus` and traced by `move-trace-format`.
@@ -12,6 +12,8 @@ $CARGO_TARGET_DIR/release/zui-truth-move-vm build $ZUI_CORPUS $ZUI_CORPUS/vector
 $CARGO_TARGET_DIR/release/zui-truth-move-vm run $ZUI_CORPUS/vectors <id>        # one call: truth + trace
 $CARGO_TARGET_DIR/release/zui-truth-move-vm bench call|instr --iters N --list <file>
 $CARGO_TARGET_DIR/release/zui-truth-move-vm cut v0|v1|v2|v3 <pv> $ZUI_CORPUS/vectors  # older execution cut
+$CARGO_TARGET_DIR/release/zui-truth-move-vm arena corpus|synth $ZUI_CORPUS $ZUI_CORPUS/vectors  # JIT package arena
+$CARGO_TARGET_DIR/release/zui-truth-move-vm arena bump $ZUI_CORPUS/vectors/move-vm-arena/bump.jsonl 3000
 ```
 
 `build` needs `ZUI_SUI_SRC` (the 1.83.1 tree), which is used for the framework snapshot 140.
@@ -90,6 +92,46 @@ transaction context. The natives deepwave implements are parsed from `src/native
 is built (`include_str!`, so the list cannot go stale) and written to `vectors/move-vm-gas/natives.txt`
 (sorted `addr::module::func` lines); functions reaching any other native are skipped. The deepwave suites
 refuse vectors whose `natives.txt` differs from the table they run.
+
+## vectors/move-vm-arena
+
+Protocol 136+ sets `package_arena_size_in_bytes = Some(10_000_000)` (G35). The JIT translates
+each package into a bumpalo `Bump` with that allocation limit, and any failed allocation is
+PACKAGE_ARENA_LIMIT_REACHED. Publish runs this translation (`jit_package_for_publish`), so the
+limit decides which packages can be published. `src/arena.rs` measures it through
+`MoveRuntime::resolve_and_cache_package`, using a fresh runtime for each package and limit and
+reading `allocated_bytes` from `get_telemetry_report().total_arena_size`.
+
+- `arena corpus` covers every framework snapshot package and every package object in `chk/` and
+  `packages/*.obj` (system ids skipped). Each one is run at the real limit, with no limit, and at
+  test limits from 448 to 9,000,000 bytes, keeping only limits up to 4x its unlimited arena.
+  `packages.bin` uses the move-vm-gas format. `arena.jsonl` has one line per run:
+  `{"i", "id", "src", "bytes", "limit" (null = none), "st": "ok"|"arena"|"err:<major>", "ab"}`.
+- `arena synth` builds adversarial packages, runs each one through the full protocol-141 publish
+  path, and records the verdict, then the arena at the real limit and with no limit. The publish
+  path is: tx size, signing-metered verifier, `MovePackage::new_initial` with the 100 KB cap,
+  `validate_package`, and the Sui verifier. Files are `synth.bin` and `synth.jsonl`:
+  `{"name", "publish", "i", "bytes", "st", "ab", "st_inf", "ab_inf"}`.
+- `arena bump` writes random allocation sequences (`[align, size]`) run on
+  `ArenaBuilder::new_bounded` at 16 limits, with the `allocated_bytes` after each op (-1 = refused).
+
+Measured at protocol 141 on 2026-11-17 (corpus 8,539 packages, 68,369 runs, 18 s):
+- No corpus package comes close to the limit. All 8,539 load at 10 MB. The largest unlimited
+  arena is 4,192,960 bytes (`2271fa60..`, 98,409 module bytes).
+- The limit can be reached with packages that pass every other publish check. A function's
+  parameter types are translated once per function, so one shared signature of 128
+  `vector^77<u8>` parameters costs 479,232 arena bytes per function for 2 bytes of handle. That
+  stays inside the verifier's 10,000 weighted nodes per function and 500,000 per module.
+  `sig/k20/p128/n78` (20 such functions, 10,386 bytes) gets PACKAGE_ARENA_LIMIT_REACHED at
+  publish, and 16,775,744 bytes with no limit. The edge is `edge/k19/p128/n78/last54`, which
+  publishes with 9,996,672 bytes, while `last55` is refused. Across all 409 synth cases, 108
+  publish, 291 are refused by the arena, and 10 fail other checks.
+- Bytecode alone peaks at 483,712 bytes (larger bodies hit VALUE_STACK_PUSH_OVERFLOW or the
+  100 KB cap). Constants alone peak at 7,201,088 bytes (`vector<vector<u8>>` of 50,000 to 90,000
+  empties). Neither reaches the limit alone.
+
+deepwave models this in `src/move/vm/arena.zig`, which reproduces the allocation order, Rust layouts
+and bumpalo chunk growth to the byte. The `move-vm-arena` suite checks every line above.
 
 ## bench
 

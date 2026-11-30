@@ -82,6 +82,7 @@ pub const Decoder = struct {
     in: []const u8,
     pos: usize = 0,
     recurse: u32 = recursion_limit,
+    reject_indef_bytes: bool = false,
     arena: Allocator,
 
     pub fn init(arena: Allocator, in: []const u8) Decoder {
@@ -143,6 +144,7 @@ pub const Decoder = struct {
             if (text and !textValid(s)) return error.Invalid;
             return s;
         }
+        if (!text and d.reject_indef_bytes) return error.Invalid;
         var out: std.ArrayList(u8) = .empty;
         var nested: usize = 1;
         while (true) {
@@ -381,6 +383,32 @@ pub fn writeHead(out: *std.ArrayList(u8), arena: Allocator, major: u8, n: u64) A
 pub fn decode(arena: Allocator, in: []const u8) Error!Value {
     var d = Decoder.init(arena, in);
     return d.value();
+}
+
+/// Strict CBOR decode (Protocol 143 `simplify_nitro_header_validation`): rejects trailing bytes
+/// after the value and any indefinite-length byte strings (`0x5f ... 0xff`).
+pub fn decodeStrict(arena: Allocator, in: []const u8) Error!Value {
+    var d = Decoder.init(arena, in);
+    d.reject_indef_bytes = true;
+    const v = try d.value();
+    if (d.pos != d.in.len) return error.Invalid;
+    return v;
+}
+
+test "decodeStrict rejects trailing bytes and indefinite byte strings" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // {1: -35} exact succeeds
+    const ok = try decodeStrict(a, &.{ 0xa1, 0x01, 0x38, 0x22 });
+    try std.testing.expect(ok == .map and ok.map.len == 1);
+    // trailing byte rejected
+    try std.testing.expectError(error.Invalid, decodeStrict(a, &.{ 0xa1, 0x01, 0x38, 0x22, 0x00 }));
+    // indefinite-length byte string accepted by decode(), rejected by decodeStrict()
+    const indef = [_]u8{ 0x5f, 0x41, 0xaa, 0xff };
+    const v = try decode(a, &indef);
+    try std.testing.expectEqualSlices(u8, &.{0xaa}, v.bytes);
+    try std.testing.expectError(error.Invalid, decodeStrict(a, &indef));
 }
 
 test "integers and bignums" {

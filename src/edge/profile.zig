@@ -43,6 +43,10 @@ pub const Settings = struct {
     /// With `--source zui1:`: take checkpoints from the public bucket while no core can serve
     /// them (`--edge-fallback http`; fallback.zig). Off for a core, which follows no core.
     edge_fallback: bool,
+    /// Reclaim dense aged segments (`--reclaim`, store `Config.reclaim`): relocate the live
+    /// objects of an aged segment (the restored live set) once enough of it is dead, punching
+    /// the copied stretches as it goes, and delete it at the end.
+    reclaim: bool = false,
 };
 
 pub fn settings(k: Kind) Settings {
@@ -50,7 +54,7 @@ pub fn settings(k: Kind) Settings {
         // what deepwave does without a profile
         .core => .{ .retention_epochs = 2, .object_retention_epochs = 1, .age_out = false, .chunk_cache_mb = 1024, .cp_cache_mb = 256, .fetchers = 8, .window = 64, .read_sets = true, .max_conns = 4, .poll_ms = 25, .edge_feed = true, .indexes = false, .http_rpc = false, .edge_fallback = false },
         // recent history of one epoch, the live set, little memory
-        .edge => .{ .retention_epochs = 1, .object_retention_epochs = 1, .age_out = true, .chunk_cache_mb = 1024, .cp_cache_mb = 128, .fetchers = 4, .window = 32, .read_sets = false, .max_conns = 4, .poll_ms = 50, .edge_feed = true, .indexes = true, .http_rpc = true, .edge_fallback = true },
+        .edge => .{ .retention_epochs = 1, .object_retention_epochs = 1, .age_out = true, .chunk_cache_mb = 1024, .cp_cache_mb = 128, .fetchers = 4, .window = 32, .read_sets = false, .max_conns = 4, .poll_ms = 50, .edge_feed = true, .indexes = true, .http_rpc = true, .edge_fallback = true, .reclaim = true },
         .macmini => .{ .retention_epochs = 2, .object_retention_epochs = 1, .age_out = true, .chunk_cache_mb = 8192, .cp_cache_mb = 1024, .fetchers = 8, .window = 128, .read_sets = false, .max_conns = 8, .poll_ms = 25, .edge_feed = true, .indexes = true, .http_rpc = true, .edge_fallback = true },
     };
 }

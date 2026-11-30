@@ -14,6 +14,9 @@ sui-protocol-config = { path = "../../sui/crates/sui-protocol-config" }
 shared-crypto = { path = "../../sui/crates/shared-crypto" }
 # "experimental" only adds APIs (verify_batch_empty_fail*, for the empty-batch vector).
 fastcrypto = { git = "https://github.com/MystenLabs/fastcrypto", rev = "da61cd46013fdd65361e57f7b9d4ae2244f86430", features = ["experimental"] }
+# ML-DSA-65 (mldsavec): the verifier sui-types uses, and the wrapper for seeded hedged signing.
+fastcrypto-pq = { git = "https://github.com/MystenLabs/fastcrypto", rev = "da61cd46013fdd65361e57f7b9d4ae2244f86430", package = "fastcrypto-pq" }
+mysten-mldsa-native-rs = { version = "0.2.0", features = ["native"] }
 fastcrypto-zkp = { git = "https://github.com/MystenLabs/fastcrypto", rev = "da61cd46013fdd65361e57f7b9d4ae2244f86430", package = "fastcrypto-zkp" }
 curve25519-dalek = "4.1.3"
 ed25519-consensus = "2.1.0"

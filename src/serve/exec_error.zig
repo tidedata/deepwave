@@ -319,6 +319,7 @@ fn kindNumber(k: types.ExecutionErrorKind) u64 {
         .InvalidLinkage => 40,
         .InsufficientFundsForWithdraw => 41,
         .NonExclusiveWriteInputObjectModified => 42,
+        .TransactionExpired => 0,
     };
 }
 

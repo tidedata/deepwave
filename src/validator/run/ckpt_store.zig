@@ -135,6 +135,8 @@ pub const CkptStore = struct {
         .running_root = runningRoot,
         .put_running_root = putRunningRootFn,
         .record_fork = recordFork,
+        .certified_bytes = certifiedBytesFn,
+        .contents_by_digest = contentsByDigestFn,
     };
 
     fn self(ctx: *anyopaque) *CkptStore {
@@ -279,6 +281,63 @@ pub const CkptStore = struct {
         const b = s.built.get(seq) orelse return null;
         return try arena.dupe(u8, b.contents);
     }
+    /// `locally_computed_checkpoints`: the BCS CheckpointSummary built for `seq` (null: the
+    /// highest built one). Borrowed until close. Catch-up puts (height 0; built heights start
+    /// at 1, `next_height`) are not locally computed: Mysten's state sync writes only the
+    /// certified tables.
+    pub fn builtSummaryOf(s: *CkptStore, seq: ?u64) ?[]const u8 {
+        s.lock.lock();
+        defer s.lock.unlock();
+        if (seq) |q| return if (s.built.get(q)) |b| (if (b.height != 0) b.summary else null) else null;
+        var best: ?u64 = null;
+        var it = s.built.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.height == 0) continue;
+            if (best == null or e.key_ptr.* > best.?) best = e.key_ptr.*;
+        }
+        return if (best) |q| s.built.get(q).?.summary else null;
+    }
+    /// The BCS CheckpointContents of a built checkpoint with this contents digest (borrowed).
+    pub fn contentsByDigest(s: *CkptStore, digest: *const Id) ?[]const u8 {
+        s.lock.lock();
+        defer s.lock.unlock();
+        const q = s.by_contents.get(digest.*) orelse return null;
+        return if (s.built.get(q)) |b| b.contents else null;
+    }
+    /// The last locally built checkpoint (`last_built_checkpoint_summary`).
+    pub fn lastBuilt(s: *CkptStore) ?create.LastBuilt {
+        return lastBuiltFn(s);
+    }
+    /// A built checkpoint's summary and contents (copies), for the pruner.
+    pub fn builtCopy(s: *CkptStore, arena: Allocator, seq: u64) Allocator.Error!?struct { summary: []u8, contents: []u8 } {
+        s.lock.lock();
+        defer s.lock.unlock();
+        const b = s.built.get(seq) orelse return null;
+        return .{ .summary = try arena.dupe(u8, b.summary), .contents = try arena.dupe(u8, b.contents) };
+    }
+
+    /// `last_built`'s sequence number.
+    pub fn lastBuiltSeq(s: *CkptStore) ?u64 {
+        s.lock.lock();
+        defer s.lock.unlock();
+        return if (s.last) |l| l.seq else null;
+    }
+
+    /// `get_epoch_last_checkpoint(epoch)`: the highest built checkpoint of `epoch` (a summary's
+    /// epoch is its first field).
+    pub fn epochLastBuilt(s: *CkptStore, epoch: u64) ?u64 {
+        s.lock.lock();
+        defer s.lock.unlock();
+        var best: ?u64 = null;
+        var it = s.built.iterator();
+        while (it.next()) |e| {
+            const sm = e.value_ptr.summary;
+            if (sm.len < 8 or std.mem.readInt(u64, sm[0..8], .little) != epoch) continue;
+            if (best == null or e.key_ptr.* > best.?) best = e.key_ptr.*;
+        }
+        return best;
+    }
+
     pub fn highestCertified(s: *CkptStore) ?u64 {
         s.lock.lock();
         defer s.lock.unlock();
@@ -322,6 +381,13 @@ pub const CkptStore = struct {
         s.lock.lock();
         defer s.lock.unlock();
         return s.by_contents.get(digest.*);
+    }
+    fn certifiedBytesFn(ctx: *anyopaque, arena: Allocator, seq: u64) store_mod.Error!?[]const u8 {
+        return self(ctx).certifiedCopy(arena, seq);
+    }
+    fn contentsByDigestFn(ctx: *anyopaque, arena: Allocator, digest: [32]u8) store_mod.Error!?[]const u8 {
+        const seq = self(ctx).seqByContents(&digest) orelse return null;
+        return builtContents(ctx, arena, seq);
     }
     /// A copy of the certified summary bytes of `seq`.
     pub fn certifiedCopy(s: *CkptStore, arena: Allocator, seq: u64) Allocator.Error!?[]u8 {
@@ -464,4 +530,17 @@ test "ckpt store: durable across reopen, last built moves only on set" {
     try std.testing.expectEqual(@as(u8, 8), st.certifiedDigest(2).?[0]);
     try std.testing.expectEqual(@as(u64, 3), st.runningRoot().?.seq);
     try std.testing.expectEqual(@as(u32, 1), s.forks);
+}
+
+test "ckpt store: catch-up puts are not served as locally computed" {
+    const gpa = std.testing.allocator;
+    var s = CkptStore.openMem(gpa, std.testing.io);
+    defer s.close();
+    const st = s.store();
+    const last: create.LastBuilt = .{ .seq = 4, .epoch = 1, .timestamp_ms = 5, .network_total_transactions = 9, .rolling_gas = .{}, .digest = @splat(4), .height = 2 };
+    try st.putBuilt(4, 2, last, "built4", "c4");
+    try st.putBuilt(5, 0, last, "synced5", "c5");
+    try std.testing.expectEqualStrings("built4", s.builtSummaryOf(4).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), s.builtSummaryOf(5));
+    try std.testing.expectEqualStrings("built4", s.builtSummaryOf(null).?);
 }

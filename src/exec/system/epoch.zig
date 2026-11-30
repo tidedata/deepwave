@@ -7,12 +7,10 @@
 //! `process_system_packages`: a package at a later version replaces the system package in place
 //! (`Object::new_system_package`, `upgrade_system_package`).
 //!
-//! A package at version 1 is a new system package, published in system mode
-//! (`publishSystemPackage`). Bridge creation and committee init are setup calls of the same PTB;
-//! when advance_epoch aborts, safe mode runs natively (`root.zig`).
-//!
-//! Not yet: a new system package whose modules have an `init` function (none in the corpus;
-//! reported unsupported).
+//! A package at version 1 is a new system package, published in system mode and its modules'
+//! `init` functions run (`publishSystemPackage`). Bridge creation and committee init are setup
+//! calls of the same PTB; when the PTB fails, safe mode runs natively (`safeMode`). The per-kind
+//! protocol asserts of `execution_loop` are `checkKinds`.
 const std = @import("std");
 const types = @import("types");
 const bcs = @import("bcs");
@@ -24,6 +22,7 @@ const objects = @import("../objects.zig");
 
 const Allocator = std.mem.Allocator;
 const PArg = movecall.PArg;
+const otw_arg = [_]PArg{.otw};
 
 fn addr(n: u16) [32]u8 {
     var a: [32]u8 = @splat(0);
@@ -108,9 +107,8 @@ pub fn execute(
         try s.addInput(raw, .mutable);
     }
 
-    for (kinds, 0..) |*k, i| switch (k.*) {
+    for (kinds) |*k| switch (k.*) {
         .ChangeEpoch => |*ce| {
-            if (i != kinds.len - 1) return error.InvariantViolation;
             // mint_epoch_rewards_in_pt, then advance_epoch, then destroy the storage rebates.
             const sc = try b.pure(u64, ce.storage_charge);
             const storage_rewards = try b.call(framework, "balance", "create_staking_rewards", &sui, &.{sc});
@@ -144,6 +142,7 @@ pub fn execute(
         .DisplayRegistryCreate => _ = try b.call(framework, "display_registry", "create", &.{}, &.{}),
         .AddressAliasStateCreate => _ = try b.call(framework, "address_alias", "create", &.{}, &.{}),
         .ForwardingAddressRegistryCreate => _ = try b.call(framework, "forwarding_address", "create", &.{}, &.{}),
+        .FreezeListCreate => _ = try b.call(framework, "freeze_list", "create", &.{}, &.{}),
         .WriteAccumulatorStorageCost => |*w| {
             const st = try b.obj(system_state);
             const cost = try b.pure(u64, w.storage_cost);
@@ -181,7 +180,6 @@ pub fn execute(
         },
         .BridgeStateCreate => |*chain| {
             // setup_bridge_create: bridge::create(UID 0x9 as a pure input, chain id, ctx).
-            if (!(cfg.feature_flags.bridge)) return error.InvariantViolation;
             const uid = try b.pure([32]u8, bridge);
             const d = &chain.@"0".@"0".@"0";
             const chain_id: u8 = if (std.mem.eql(u8, d, &mainnet_chain)) 0 else if (std.mem.eql(u8, d, &testnet_chain)) 1 else 2;
@@ -198,7 +196,10 @@ pub fn execute(
             _ = try b.call(bridge_pkg, "bridge", "init_bridge_committee", &.{}, &.{ br, powers, min });
         },
     };
-    const ptb: movecall.Ptb = .{ .inputs = b.inputs.items, .commands = b.commands.items };
+    // One TxContext for the transaction: the advance epoch PTB and the inits of new system
+    // packages draw object ids from the same counter.
+    var ids: u64 = 0;
+    const ptb: movecall.Ptb = .{ .inputs = b.inputs.items, .commands = b.commands.items, .ids_created = &ids };
     const events = switch (try movecall.exec(arena, s, env, src, &data.sender.@"0", &data.gas_data, &ptb)) {
         .ok => |e| e,
         .unsupported => |why| return .{ .unsupported = why },
@@ -230,7 +231,7 @@ pub fn execute(
                 try sb.pure(u64, ce.non_refundable_storage_fee),
             };
             _ = try sb.call(system, "sui_system", "advance_epoch_safe_mode", &.{}, &args);
-            const sptb: movecall.Ptb = .{ .inputs = sb.inputs.items, .commands = sb.commands.items };
+            const sptb: movecall.Ptb = .{ .inputs = sb.inputs.items, .commands = sb.commands.items, .ids_created = &ids };
             break :blk switch (try movecall.exec(arena, s, env, src, &data.sender.@"0", &data.gas_data, &sptb)) {
                 .ok => |e| e,
                 .unsupported => |why| return .{ .unsupported = why },
@@ -239,10 +240,81 @@ pub fn execute(
         },
     };
     // process_system_packages (after advance_epoch, on a VM over the same protocol).
+    var all_events = events;
     if (kinds.len > 0 and kinds[kinds.len - 1] == .ChangeEpoch) {
-        if (try upgradeSystemPackages(arena, s, cfg, &kinds[kinds.len - 1].ChangeEpoch, src)) |why| return .{ .unsupported = why };
+        const sp: SystemPackages = .{ .env = env, .sender = &data.sender.@"0", .gas = &data.gas_data, .ids = &ids };
+        switch (try processSystemPackages(arena, s, &sp, &kinds[kinds.len - 1].ChangeEpoch, src)) {
+            .unsupported => |why| return .{ .unsupported = why },
+            .ok => |init_events| if (init_events) |ie| {
+                all_events = try appendEvents(arena, all_events, ie);
+            },
+        }
     }
-    return movecall.finish(s, events);
+    return movecall.finish(s, all_events);
+}
+
+/// The BCS `TransactionEvents` of `a` followed by those of `b` (the store's `events` list grows
+/// in execution order).
+fn appendEvents(arena: Allocator, a: ?[]const u8, b: []const u8) ![]const u8 {
+    const first = a orelse return b;
+    const x = try bcs.decode(types.TransactionEvents, arena, first);
+    const y = try bcs.decode(types.TransactionEvents, arena, b);
+    const both = try arena.alloc(types.Event, x.data.len + y.data.len);
+    @memcpy(both[0..x.data.len], x.data);
+    @memcpy(both[x.data.len..], y.data);
+    const te: types.TransactionEvents = .{ .data = both };
+    return bcs.encodeAlloc(types.TransactionEvents, arena, &te);
+}
+
+/// The panics of `execution_loop`'s EndOfEpochTransaction arm, checked before anything runs (Rust
+/// builds the whole PTB first, so any of them panics before execution): error.InvariantViolation.
+///   every layer: ChangeEpoch not last (`assert_eq!(i, len - 1)`), no ChangeEpoch at all
+///     (`unreachable!`, also an empty list);
+///   v0 (historical-versions/v0 execution_engine.rs:459): the kind itself ("should not exist");
+///   v1 (v1 :576-641): AuthenticatorStateCreate/Expire assert `enable_jwk_consensus_updates`,
+///     every later kind panics ("should not exist in v1");
+///   v2 (v2 :596-659): also RandomnessStateCreate (`random_beacon`) and DenyListStateCreate
+///     (`enable_coin_deny_list`); bridge onwards panic;
+///   v3 (v3 :707-778): as latest, ForwardingAddressRegistryCreate panics;
+///   latest (sui-execution/latest execution_engine.rs:1726-1793): AuthenticatorStateCreate/Expire
+///     `enable_jwk_consensus_updates`, RandomnessStateCreate `random_beacon`, DenyListStateCreate
+///     `enable_coin_deny_list`, BridgeStateCreate `bridge`, BridgeCommitteeInit `bridge` and
+///     `should_try_to_finalize_bridge_committee`, AccumulatorRootCreate
+///     `create_root_accumulator_object`, WriteAccumulatorStorageCost `enable_accumulators`,
+///     CoinRegistryCreate `enable_coin_registry`, DisplayRegistryCreate `enable_display_registry`,
+///     AddressAliasStateCreate `address_aliases`, ForwardingAddressRegistryCreate
+///     `create_forwarding_address_registry`; StoreExecutionTimeObservations under the
+///     ExecutionTimeEstimate mode without `observations_chunk_size` (`.expect`, :1755).
+/// The flag getters that assert their own invariants (jwk, bridge, address aliases) panic the
+/// same way when those fail.
+pub fn checkKinds(cfg: *const @import("protocol").ProtocolConfig, kinds: []const types.EndOfEpochTransactionKind) error{InvariantViolation}!void {
+    const derived = @import("protocol").derived;
+    const ev = cfg.execution_version orelse 0;
+    if (ev == 0) return error.InvariantViolation;
+    if (kinds.len == 0 or kinds[kinds.len - 1] != .ChangeEpoch) return error.InvariantViolation;
+    const ff = &cfg.feature_flags;
+    for (kinds[0 .. kinds.len - 1]) |*k| {
+        const ok: bool = switch (k.*) {
+            .ChangeEpoch => false,
+            .AuthenticatorStateCreate, .AuthenticatorStateExpire => derived.enableJwkConsensusUpdates(cfg) catch false,
+            .RandomnessStateCreate => ev >= 2 and ff.random_beacon,
+            .DenyListStateCreate => ev >= 2 and ff.enable_coin_deny_list,
+            .BridgeStateCreate => ev >= 3 and (derived.bridge(cfg) catch false),
+            .BridgeCommitteeInit => ev >= 3 and (derived.bridge(cfg) catch false) and (derived.shouldTryToFinalizeBridgeCommittee(cfg) catch false),
+            .StoreExecutionTimeObservations => switch (ff.per_object_congestion_control_mode) {
+                .ExecutionTimeEstimate => |p| ev == 3 or (ev >= 4 and p.observations_chunk_size != null),
+                else => ev >= 3,
+            },
+            .AccumulatorRootCreate => ev >= 3 and ff.create_root_accumulator_object,
+            .WriteAccumulatorStorageCost => ev >= 3 and ff.enable_accumulators,
+            .CoinRegistryCreate => ev >= 3 and ff.enable_coin_registry,
+            .DisplayRegistryCreate => ev >= 3 and ff.enable_display_registry,
+            .AddressAliasStateCreate => ev >= 3 and (derived.addressAliases(cfg) catch false),
+            .ForwardingAddressRegistryCreate => ev >= 4 and ff.create_forwarding_address_registry,
+            .FreezeListCreate => false, // not enabled in protocol 144 yet
+        };
+        if (!ok) return error.InvariantViolation;
+    }
 }
 
 /// `TemporaryStore::advance_epoch_safe_mode` (protocols with
@@ -318,50 +390,104 @@ pub fn safeMode(
     return null;
 }
 
-/// `process_system_packages` for packages at a version after the first: each one replaces the
-/// system package of its id in place. Returns an unsupported reason, or null.
-pub fn upgradeSystemPackages(
+/// What the inits of a new system package run with: the transaction's environment, sender and
+/// gas data, and its TxContext id counter.
+pub const SystemPackages = struct {
+    env: *const sys.Env,
+    sender: *const [32]u8,
+    gas: *const types.GasData,
+    ids: *u64,
+};
+
+pub const Processed = union(enum) { ok: ?[]const u8, unsupported: []const u8 };
+
+/// `process_system_packages`, in list order: a package at a version after the first replaces
+/// the system package of its id in place; a package at version 1 is published in system mode
+/// and its modules' `init` functions run. Returns the inits' events (BCS, null when none).
+pub fn processSystemPackages(
     arena: Allocator,
     s: *store_mod.Store,
-    cfg: *const @import("protocol").ProtocolConfig,
+    sp: *const SystemPackages,
     ce: *const types.ChangeEpoch,
     src: sys.Source,
-) !?[]const u8 {
-    if (ce.system_packages.len == 0) return null;
-    const bin = movecall.binaryConfig(cfg) catch return "protocol config";
-    for (ce.system_packages) |sp| {
-        if (sp[0].@"0" == 1) {
-            if (try publishSystemPackage(arena, s, cfg, &bin, sp[1], sp[2], src)) |why| return why;
+) !Processed {
+    var events: ?[]const u8 = null;
+    if (ce.system_packages.len == 0) return .{ .ok = null };
+    const cfg = sp.env.cfg;
+    const bin = movecall.binaryConfig(cfg) catch return .{ .unsupported = "protocol config" };
+    for (ce.system_packages) |pkg| {
+        if (pkg[0].@"0" == 1) {
+            switch (try publishSystemPackage(arena, s, sp, &bin, pkg[1], pkg[2], src)) {
+                .unsupported => |why| return .{ .unsupported = why },
+                .ok => |e| if (e) |ev| {
+                    events = try appendEvents(arena, events, ev);
+                },
+            }
             continue;
         }
-        if (sp[0].@"0" == 0) return error.InvariantViolation;
-        const new = newSystemPackage(arena, &bin, sp[0].@"0", sp[1], sp[2], &s.tx_digest) catch |e| switch (e) {
+        if (pkg[0].@"0" == 0) return error.InvariantViolation;
+        const new = newSystemPackage(arena, &bin, pkg[0].@"0", pkg[1], pkg[2], &s.tx_digest) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvariantViolation, // Rust unwraps the deserialization
         };
         const id = new[1..33].*;
-        const old = src.package(src.ctx, &id) orelse return "system package not available";
+        const old = src.package(src.ctx, &id) orelse return .{ .unsupported = "system package not available" };
         try s.upgradePackage(id, new, old);
     }
-    return null;
+    return .{ .ok = events };
 }
+
+/// `src` with one more package: the system package this transaction publishes, which its own
+/// inits load (Rust pushes it into the PTB's package store).
+const WithPackage = struct {
+    base: sys.Source,
+    id: [32]u8,
+    bytes: []const u8,
+
+    fn of(ctx: *const anyopaque) *const WithPackage {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn input(ctx: *const anyopaque, id: *const [32]u8, version: u64) ?[]const u8 {
+        const w = of(ctx);
+        return w.base.input(w.base.ctx, id, version);
+    }
+    fn child(ctx: *const anyopaque, parent: *const [32]u8, c: *const [32]u8, bound: u64) error{NotAvailable}!?[]const u8 {
+        const w = of(ctx);
+        return w.base.child(w.base.ctx, parent, c, bound);
+    }
+    fn package(ctx: *const anyopaque, id: *const [32]u8) ?[]const u8 {
+        const w = of(ctx);
+        if (std.mem.eql(u8, id, &w.id)) return w.bytes;
+        return w.base.package(w.base.ctx, id);
+    }
+    fn source(w: *const WithPackage) sys.Source {
+        return .{ .ctx = w, .input = input, .child = child, .package = package };
+    }
+};
 
 /// A new system package (`OBJECT_START_VERSION`): `Command::Publish(modules, dependencies)` in
 /// system mode (`packages_are_predefined`: the package id is the modules' address, no upgrade
 /// cap). The package is `MovePackage::new_initial` (modules serialized at their own version, or
 /// version 6 when the protocol's binary format is 6 or less; the initial type origin table; a
-/// linkage table of the dependencies by original id at their loaded id and version). Modules
-/// with an `init` function would run it: reported unsupported (none in the corpus).
+/// linkage table of the dependencies by original id at their loaded id and version; Rust's
+/// publish fetches them from the epoch's package store, not from this transaction's writes, so
+/// an upgrade earlier in the same list is not seen). Then `init_selected_modules`: every module
+/// with an `init`, in payload order, in one System-mode PTB (one object runtime), with a
+/// one-time witness when `init` takes two parameters, on the transaction's id counter; the
+/// events of each init carry (package, module). Any failure panics in Rust ("System Package
+/// Publish must succeed").
 fn publishSystemPackage(
     a: Allocator,
     s: *store_mod.Store,
-    cfg: *const @import("protocol").ProtocolConfig,
+    sp: *const SystemPackages,
     bin: *const move_format.BinaryConfig,
     modules: []const []const u8,
     deps: []const types.ObjectID,
     src: sys.Source,
-) !?[]const u8 {
+) !Processed {
+    const cfg = sp.env.cfg;
     if (modules.len == 0) return error.InvariantViolation;
+    var inits: std.ArrayList(movecall.Command) = .empty;
     const ModMap = @FieldType(types.MovePackage, "module_map");
     const LinkMap = @FieldType(types.MovePackage, "linkage_table");
     const ser_version: ?u32 = if ((cfg.move_binary_format_version orelse 0) > 6) null else 6;
@@ -377,8 +503,17 @@ fn publishSystemPackage(
         const addr_ = m.selfAddress().*;
         if (i == 0) self_id = addr_;
         const name = m.selfName();
-        for (m.function_defs) |fd| if (std.mem.eql(u8, m.identifiers[m.function_handles[fd.function].name], "init"))
-            return "new system package with an init function";
+        for (m.function_defs) |fd| if (std.mem.eql(u8, m.identifiers[m.function_handles[fd.function].name], "init")) {
+            const n_params = m.signatureAt(m.function_handles[fd.function].parameters).len;
+            if (n_params > 2) return error.InvariantViolation; // "init function should have at most 2 parameters"
+            try inits.append(a, .{
+                .package = addr_,
+                .module = name,
+                .function = "init",
+                .args = if (n_params == 2) &otw_arg else &.{},
+            });
+            break;
+        };
         for (m.module_handles) |mh| {
             const dep = m.address_identifiers[mh.address];
             const seen = for (immediate.items) |x| {
@@ -394,7 +529,7 @@ fn publishSystemPackage(
     // (other than the package itself) must be among them.
     var links: std.ArrayList(LinkMap.Entry) = .empty;
     for (deps) |d| {
-        const raw = src.package(src.ctx, &d.@"0".@"0") orelse return "system package dependency not available";
+        const raw = src.package(src.ctx, &d.@"0".@"0") orelse return .{ .unsupported = "system package dependency not available" };
         const o = bcs.decode(types.Object, a, raw) catch return error.InvariantViolation;
         const p = switch (o.data) {
             .Package => |p| p,
@@ -423,8 +558,16 @@ fn publishSystemPackage(
         .previous_transaction = .{ .@"0" = .{ .@"0" = s.tx_digest } },
         .storage_rebate = 0,
     };
-    try s.createPackage(self_id, try bcs.encodeAlloc(types.Object, a, &obj));
-    return null;
+    const bytes = try bcs.encodeAlloc(types.Object, a, &obj);
+    try s.createPackage(self_id, bytes);
+    if (inits.items.len == 0) return .{ .ok = null };
+    const with: WithPackage = .{ .base = src, .id = self_id, .bytes = bytes };
+    const ptb: movecall.Ptb = .{ .inputs = &.{}, .commands = inits.items, .ids_created = sp.ids, .fresh_vm = true };
+    return switch (try movecall.exec(a, s, sp.env, with.source(), sp.sender, sp.gas, &ptb)) {
+        .ok => |e| .{ .ok = e },
+        .unsupported => |why| .{ .unsupported = why },
+        .aborted => error.InvariantViolation, // "System Package Publish must succeed"
+    };
 }
 
 /// `Object::new_system_package(modules, version, dependencies, prev_tx)` as BCS:

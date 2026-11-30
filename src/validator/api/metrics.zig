@@ -127,6 +127,14 @@ pub const specs = [_]Spec{
     .{ .name = "validator_service_submission_suppressed_inflight", .help = "Number of submitted transactions suppressed because the same transaction was already being handled by a concurrent in-flight submit request", .kind = .counter, .label = "req_type" },
     .{ .name = "validator_service_inflight_transactions", .help = "Number of transactions from inflight submit requests", .kind = .gauge },
     .{ .name = "validator_service_connection_ip_not_found", .help = "Number of times connection IP was not extractable from request", .kind = .counter },
+    .{ .name = "validator_service_x_forwarded_for_num_hops", .help = "Number of hops in x-forwarded-for header", .kind = .gauge },
+    // TrafficControllerMetrics (the ones a validator's traffic control and firewall feed)
+    .{ .name = "tallies", .help = "Number of tallies by RPC method", .kind = .counter, .label = "method" },
+    .{ .name = "blocks_delegated_to_firewall", .help = "Number of delegation requests to firewall to add to blocklist", .kind = .counter },
+    .{ .name = "firewall_delegation_request_fail", .help = "Number of failed http requests to firewall for blocklist delegation", .kind = .counter },
+    .{ .name = "deadmans_switch_enabled", .help = "If 1, the deadman's switch is enabled and all traffic control\\n                should be getting bypassed", .kind = .gauge },
+    // CheckpointMetrics
+    .{ .name = "split_brain_checkpoint_forks", .help = "Number of checkpoints that have resulted in a split brain", .kind = .counter },
     // AuthorityMetrics (overload)
     .{ .name = "authority_overload_status", .help = "Whether authority is current experiencing overload and trying to shed load (1 or 0)", .kind = .gauge },
     .{ .name = "authority_load_shedding_percentage", .help = "The percentage of transactions is shed when the authority is in load shedding mode", .kind = .gauge },

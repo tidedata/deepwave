@@ -174,6 +174,7 @@ pub const Authority = struct {
                 .shared = r.shared,
                 .system = r.system,
                 .owned = x.owned,
+                .ssd_bcs = x.ssd_bcs,
             });
         }
     }

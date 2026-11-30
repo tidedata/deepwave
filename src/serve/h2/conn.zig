@@ -192,8 +192,8 @@ pub const Handler = struct {
     compress: ?*const fn (ctx: *anyopaque, path: []const u8) bool = null,
     /// x-sui-* response metadata (null: none). Strings must outlive the response (cached by the source).
     info: ?*const fn (ctx: *anyopaque, out: *meta.Info) void = null,
-    /// `GET /health[?threshold_seconds=N]`: true answers 200 "up", false 503 "down" (null: always up).
-    health: ?*const fn (ctx: *anyopaque, threshold_s: ?u32) bool = null,
+    /// `GET /health[?threshold_seconds=N&max_history_lag_seconds=M]`: true answers 200 "up", false 503 "down" (null: always up).
+    health: ?*const fn (ctx: *anyopaque, q: meta.HealthQuery) bool = null,
 
     pub fn isBidi(h: *const Handler, path: []const u8) bool {
         return if (h.bidi) |f| f(h.ctx, path) else false;
@@ -289,6 +289,12 @@ pub fn trailersOnlyHeaders(list: *std.ArrayList(meta.Header), arena: Allocator, 
 
 
 
+/// `HeaderValue::from_str`: visible ASCII, space and tab only.
+fn headerValueOk(v: []const u8) bool {
+    for (v) |b| if (b != '\t' and (b < 0x20 or b == 0x7f or b >= 0x80)) return false;
+    return true;
+}
+
 pub const Options = struct {
     /// SETTINGS_MAX_CONCURRENT_STREAMS (sui-http default 200); streams beyond it are refused.
     max_streams: u32 = 200,
@@ -302,7 +308,8 @@ pub const Options = struct {
     /// A plain tonic `Routes` stack (sui-node's validator port, sui-network
     /// `validator/server.rs`): no axum `/health` route, no CORS preflight, no gRPC-web layer, and
     /// a path outside every service answers tonic's fallback (UNIMPLEMENTED, empty message)
-    /// instead of 404. Off: the full node's stack.
+    /// instead of 404. Responses carry `grpc-path-req` (the request path) and `date` in place of
+    /// the full node's x-sui-*, CORS and server-timing headers. Off: the full node's stack.
     grpc_only: bool = false,
     /// Send bound: bytes framed and waiting for the socket (`pending()`). At the bound `flush`
     /// leaves response DATA in its stream, which stays open and counted against `max_streams`,
@@ -408,6 +415,7 @@ pub const Stream = struct {
     api_key: []u8 = &.{},
     /// `x-forwarded-for` (`Request.forwarded_for`); allocated only when the request carries one.
     forwarded_for: []u8 = &.{},
+    forwarded_seen: bool = false,
     /// `authorization` (`Request.authorization`); allocated only when the request carries one.
     authorization: []u8 = &.{},
     /// `ResponseStream.retry_after_ms` of the call that answered this stream.
@@ -948,9 +956,11 @@ pub const Conn = struct {
                 self.s.api_key = &.{};
                 self.s.api_key = try gpa.dupe(u8, value[0..@min(value.len, max_api_key)]);
             } else if (eql(u8, name, "x-forwarded-for")) {
-                gpa.free(self.s.forwarded_for);
-                self.s.forwarded_for = &.{};
-                if (value.len <= max_forwarded_for) self.s.forwarded_for = try gpa.dupe(u8, value);
+                // the first header, as http's `HeaderMap::get` (sui-core's traffic control)
+                if (!self.s.forwarded_seen) {
+                    self.s.forwarded_seen = true;
+                    if (value.len <= max_forwarded_for) self.s.forwarded_for = try gpa.dupe(u8, value);
+                }
             } else if (eql(u8, name, "authorization")) {
                 gpa.free(self.s.authorization);
                 self.s.authorization = &.{};
@@ -1279,7 +1289,7 @@ pub const Conn = struct {
     /// `GET /health[?threshold_seconds=N]` (and HEAD, no body) on h2 (vectors h2-get-health,
     /// h2-head-health): 200 `up` or 503 `down`, text/plain, the common headers, content-length.
     fn healthReply(c: *Conn, s: *Stream, with_body: bool) ConnError!void {
-        const up = if (c.handler.health) |f| f(c.handler.ctx, meta.healthThreshold(s.path)) else true;
+        const up = if (c.handler.health) |f| f(c.handler.ctx, meta.healthQuery(s.path)) else true;
         const body: []const u8 = if (up) "up" else "down";
         s.obs.status(obs.httpLabel(if (up) 200 else 503), meta.monoNs());
         {
@@ -1315,6 +1325,17 @@ pub const Conn = struct {
     }
 
     fn commonHeaders(c: *Conn, list: *std.ArrayList(meta.Header), arena: Allocator, s: *const Stream) !void {
+        if (c.opts.grpc_only) {
+            // sui-network validator/server.rs: `SetRequestHeaderLayer::overriding(grpc-path-req,
+            // uri path)` then `PropagateHeaderLayer(grpc-path-req)` copy the request path into the
+            // response headers (after tonic's, before hyper's `date`); no x-sui-*, CORS or
+            // server-timing on that stack (vectors: zui-truth-valapi ZUI_VALAPI_HEADERS=1)
+            const path = meta.pathOnly(s.path);
+            if (headerValueOk(path)) try list.append(arena, .{ .name = "grpc-path-req", .value = path });
+            const d = try arena.create([29]u8);
+            try list.append(arena, .{ .name = "date", .value = meta.httpDate(d, meta.unixS()) });
+            return;
+        }
         var info: meta.Info = .{};
         const have = c.handler.getInfo(&info);
         const dur = (meta.monoNs() -| s.t0) / std.time.ns_per_ms;

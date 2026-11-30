@@ -54,6 +54,11 @@ const runner_mod = @import("runner.zig");
 const ckpt_env = @import("ckpt_env.zig");
 const ckpt_store = @import("ckpt_store.zig");
 const randomness_net = @import("randomness_net.zig");
+const operator = @import("operator.zig");
+const overload_run = @import("overload_run.zig");
+const traffic_run = @import("traffic_run.zig");
+const pruner_mod = @import("pruner.zig");
+const fork_diag = @import("fork_diag.zig");
 const epoch_control = @import("epoch_control.zig");
 const catchup = @import("catchup.zig");
 const p2p_mod = @import("p2p.zig");
@@ -107,6 +112,11 @@ fn monoMs() u64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
+}
+fn monoNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 fn wallMs() u64 {
     var ts: std.c.timespec = undefined;
@@ -173,8 +183,12 @@ pub const Runtime = struct {
     /// This binary's built-in framework (`epoch.packages.builtIn` at the max supported version).
     builtin: []const epoch_mod.packages.Package = &.{},
     api_server: ?*api.Server = null,
+    /// sui-node's Prometheus registry, served on `metrics-address` (`/metrics`) by `metrics_server`.
     metrics: api.metrics.Registry = undefined,
+    metrics_server: ?*api.MetricsServer = null,
+    last_epoch_start_ms: u64 = 0,
     node_backend: api.NodeBackend = undefined,
+    store_reads: StoreReads = undefined,
     /// Catch-up over state sync (run/catchup.zig, on unless `--no-catchup`), and the highest
     /// epoch whose checkpoint builder is frozen because catch-up applied that epoch from
     /// certified checkpoints (-1: none).
@@ -193,6 +207,25 @@ pub const Runtime = struct {
     /// sui-node's `broadcast_on_startup`: the first epoch this process runs as a member with
     /// `share_transaction_deny_config_in_consensus` on is the startup one.
     deny_startup: bool = true,
+    /// `ConsensusGaslessCounter` and `GaslessRateLimiter` (authority/gasless.zig): process-wide,
+    /// as the AuthorityState's counter and the ValidatorService's limiter. The limiter is set up
+    /// with the first epoch (it points at the counter, so the Runtime must not move by then).
+    gasless_counter: authority.gasless.Counter = .{},
+    gasless_limiter: ?authority.gasless.Limiter = null,
+    /// `ValidatorService::inflight_transactions` and `recently_submitted`: process-wide, so a
+    /// request's digests stay held across an epoch switch (the ValidatorHaltedAtEpochEnd retry).
+    dedup: authority.submit.Dedup = .{},
+    /// `consensus-transaction-pool` and the consensus `max-pending-transactions` it defaults to.
+    tx_pool: keys.config.TxPool = .{},
+    pool_max_pending: usize = 20_000,
+    /// The admin port (run/admin.zig) and its operator overrides.
+    op: operator.State = .{},
+    /// overload_monitor.rs and `AuthorityOverloadInfo` (run/overload_run.zig).
+    overload: overload_run.Monitor = .{},
+    /// `policy-config` / `firewall-config` (run/traffic_run.zig).
+    traffic: traffic_run.State = .{},
+    /// `diagnose_split_brain` (run/fork_diag.zig).
+    fork_diag: fork_diag.Diag = .{},
 
     fn putPulled(rt: *Runtime, bytes: []const u8) void {
         const own = rt.gpa.dupe(u8, bytes) catch return;
@@ -230,7 +263,7 @@ pub const Runtime = struct {
 
     /// The running epoch, pinned for an API call (unpin with `e.api_users.fetchSub(1)`), or null
     /// between epochs.
-    fn pin(rt: *Runtime) ?*Epoch {
+    pub fn pin(rt: *Runtime) ?*Epoch {
         rt.epoch_mu.lock();
         defer rt.epoch_mu.unlock();
         const e = rt.current orelse return null;
@@ -238,8 +271,20 @@ pub const Runtime = struct {
         _ = e.api_users.fetchAdd(1, .acq_rel);
         return e;
     }
-    fn unpin(e: *Epoch) void {
+    pub fn unpin(e: *Epoch) void {
         _ = e.api_users.fetchSub(1, .acq_rel);
+    }
+
+    fn seatPin(ctx: *anyopaque) ?ApiEpoch {
+        const rt: *Runtime = @ptrCast(@alignCast(ctx));
+        const e = rt.pin() orelse return null;
+        return .{ .epoch = e.epoch, .submit = &e.auth.submit, .adapter = &e.auth.adapter, .wait = &e.auth.wait, .stop = &e.stop, .handle = e };
+    }
+    fn seatUnpin(_: *anyopaque, handle: *anyopaque) void {
+        unpin(@ptrCast(@alignCast(handle)));
+    }
+    fn apiSeat(rt: *Runtime) ApiSeat {
+        return .{ .ctx = rt, .exec = &rt.exec, .api_epoch = &rt.api_epoch, .pin = seatPin, .unpin = seatUnpin };
     }
 
     // ---- epoch.manager Components
@@ -256,6 +301,7 @@ pub const Runtime = struct {
         rt.epoch_mu.unlock();
         rt.api_epoch.store(es.info.epoch, .release);
         rt.boots += 1;
+        rt.epochGauges(es, t);
         std.debug.print("deepwave-validator: epoch {d} started (protocol {d}, committee {d}, own index {?d})\n", .{ es.info.epoch, es.info.protocol_version, es.info.committee.len, es.info.own_index });
     }
     fn compStop(ctx: *anyopaque, epoch: u64) void {
@@ -273,6 +319,20 @@ pub const Runtime = struct {
         }
     }
     const comp_vt: emanager.Components.VTable = .{ .start = compStart, .stop = compStop };
+
+    /// The epoch gauges at every epoch start (epoch_metrics.rs / sui-node metrics.rs names).
+    fn epochGauges(rt: *Runtime, es: *const reconfig.EpochState, t: *const emanager.Transition) void {
+        const m = &rt.metrics;
+        m.gauge("current_epoch").set(@intCast(es.info.epoch));
+        m.gauge("sui_current_protocol_version").set(@intCast(es.info.protocol_version));
+        m.gauge("zui_epoch_start_timestamp_ms").set(@intCast(es.info.epoch_start_timestamp_ms));
+        if (rt.last_epoch_start_ms != 0 and es.info.epoch_start_timestamp_ms >= rt.last_epoch_start_ms)
+            m.gauge("epoch_total_duration").set(@intCast(es.info.epoch_start_timestamp_ms - rt.last_epoch_start_ms));
+        rt.last_epoch_start_ms = es.info.epoch_start_timestamp_ms;
+        m.gauge("zui_epoch_reconfig_state").set(@intFromEnum(es.reconfig));
+        m.gauge("zui_epoch_safe_mode").set(@intFromBool(t.safe_mode));
+        if (rt.boots > 1) m.counter("zui_epoch_switches_total").inc();
+    }
 
     /// driver.ParamsSource: the next epoch's system parameters from the executed ChangeEpoch.
     fn paramsGet(ctx: *anyopaque, next_epoch: u64) ?driver_mod.Params {
@@ -302,6 +362,206 @@ pub fn submitHooks(exec: *exec_store.ExecStore) submit_mod.Hooks {
 }
 
 
+/// ObjectInfo, TransactionInfo, Checkpoint(V2), GetSystemStateObject (PARITY.md G26) read the
+/// seat's own stores: the exec store is the object and transaction store, the checkpoint store
+/// holds the certified and locally built checkpoints, the genesis blob checkpoint 0's contents.
+pub const StoreReads = struct {
+    exec: *exec_store.ExecStore,
+    ckpt: *ckpt_store.CkptStore,
+    /// BCS CertifiedCheckpointSummary and CheckpointContents of checkpoint 0 (genesis).
+    genesis_certified: []const u8,
+    genesis_contents: []const u8,
+
+    fn of(ctx: *anyopaque) *StoreReads {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn latestVersion(ctx: *anyopaque, id: *const [32]u8) ?u64 {
+        return if (of(ctx).exec.latestVersion(id)) |v| v.version else null;
+    }
+    fn objectAt(ctx: *anyopaque, id: *const [32]u8, version: u64) ?[]const u8 {
+        return of(ctx).exec.objectAt(id, version);
+    }
+    fn live(ctx: *anyopaque, id: *const [32]u8) ?[]const u8 {
+        return of(ctx).exec.latest(id);
+    }
+    fn transaction(ctx: *anyopaque, arena: Allocator, digest: *const [32]u8) ?api.node_backend.ValidatorReads.Tx {
+        const x = of(ctx).exec.executed(digest) orelse return null;
+        return .{ .ssd = x.ssdOf(arena) catch return null, .effects = x.effects_bcs, .events = x.events_bcs };
+    }
+    fn certified(ctx: *anyopaque, seq: ?u64) ?[]const u8 {
+        const r = of(ctx);
+        return r.ckpt.certifiedBytes(seq orelse (r.ckpt.highestCertified() orelse return null));
+    }
+    fn locallyComputed(ctx: *anyopaque, seq: ?u64) ?[]const u8 {
+        return of(ctx).ckpt.builtSummaryOf(seq);
+    }
+    fn contents(ctx: *anyopaque, digest: *const [32]u8) ?[]const u8 {
+        const r = of(ctx);
+        if (api.node_backend.summaryContentsDigest(r.genesis_certified)) |g| {
+            if (std.mem.eql(u8, &g, digest)) return r.genesis_contents;
+        }
+        return r.ckpt.contentsByDigest(digest);
+    }
+    const vt: api.node_backend.ValidatorReads.VTable = .{
+        .latest_version = latestVersion,
+        .object_at = objectAt,
+        .live = live,
+        .transaction = transaction,
+        .certified = certified,
+        .locally_computed = locallyComputed,
+        .contents = contents,
+    };
+    pub fn reads(r: *StoreReads) api.node_backend.ValidatorReads {
+        return .{ .ctx = r, .vt = &vt };
+    }
+};
+
+/// What SubmitTransaction and WaitForEffects use of one running epoch.
+pub const ApiEpoch = struct {
+    epoch: u64,
+    submit: *submit_mod.Submit,
+    adapter: *authority.adapter.Adapter,
+    wait: *const submit_mod.WaitForEffects,
+    stop: *const Atomic(bool),
+    /// Released by `ApiSeat.unpin`.
+    handle: *anyopaque,
+};
+
+/// The API's view of a seat: its exec store (every epoch's effects) and the running epoch,
+/// pinned for one non-blocking step at a time.
+pub const ApiSeat = struct {
+    ctx: *anyopaque,
+    exec: *exec_store.ExecStore,
+    /// The epoch the API answers for when none is running.
+    api_epoch: *const Atomic(u64),
+    pin: *const fn (ctx: *anyopaque) ?ApiEpoch,
+    unpin: *const fn (ctx: *anyopaque, handle: *anyopaque) void,
+
+    fn details(st: ApiSeat, arena: Allocator, digest: *const [32]u8) ?dwire.ExecutedData {
+        const fx = st.exec.effects(digest) orelse return null;
+        return .{ .effects = arena.dupe(u8, fx) catch return null, .events = if (st.exec.events(digest)) |ev| arena.dupe(u8, ev) catch null else null };
+    }
+};
+
+fn apiRejectedBytes(arena: Allocator, text: []const u8) ?[]const u8 {
+    const k: SuiErrorKind = .{ .GenericAuthorityError = .{ .@"error" = .{ .@"0" = text } } };
+    return bcs.encodeAlloc(SuiErrorKind, arena, &k) catch null;
+}
+
+/// `handle_submit_transaction_inner`: not a validator of the running epoch first
+/// (ValidatorHaltedAtEpochEnd), then the submit type (GrpcMessageDeserializeError), then
+/// `authority.Submit` (ping, request size, deserialization, per-transaction validation). A
+/// submitted transaction or ping answers its consensus position once the next proposed block
+/// carries it.
+pub fn apiSubmit(seat_: ApiSeat, arena: Allocator, req: api.backend.SubmitRequest) api.backend.Result([]const dwire.RawSubmitResult) {
+    const oom: api.backend.Result([]const dwire.RawSubmitResult) = .{ .err = api.backend.storageError("out of memory") };
+    const e = seat_.pin(seat_.ctx) orelse return .{ .err = .ValidatorHaltedAtEpochEnd };
+    defer seat_.unpin(seat_.ctx, e.handle);
+    if (e.submit.own_index == null) return .{ .err = .ValidatorHaltedAtEpochEnd };
+    if (req.invalid_submit_type) |v| return .{ .err = .{ .GrpcMessageDeserializeError = .{
+        .type_info = .{ .@"0" = "RawSubmitTxRequest.submit_type" },
+        .@"error" = .{ .@"0" = std.fmt.allocPrint(arena, "unknown enumeration value {d}", .{v}) catch "unknown enumeration value" },
+    } } };
+    var failure: submit_mod.Failure = undefined;
+    const st: submit_mod.SubmitType = if (req.ping) .ping else if (req.soft_bundle) .soft_bundle else .default;
+    // the request's InflightTransactionsGuard: held until the positions are known, and by the
+    // server across the ValidatorHaltedAtEpochEnd retry when it keeps one
+    var own_guard: api.backend.SubmitGuard = .{};
+    const guard = req.guard orelse &own_guard;
+    defer if (req.guard == null) own_guard.end();
+    if (guard.end_fn == null) {
+        guard.ctx = e.submit.dedup orelse &e.submit.own_dedup;
+        guard.end_fn = endSubmitGuard;
+    }
+    guard.duplicate_at_admission = false;
+    const resp = e.submit.handle(arena, .{ .submit_type = st, .transactions = req.transactions, .guard = &guard.acquired }, &failure) catch |err| switch (err) {
+        error.OutOfMemory => return oom,
+        error.Failed => return .{ .err = submit_mod.failureError(failure) },
+    };
+    guard.duplicate_at_admission = resp.duplicate_at_admission;
+    const out = arena.alloc(dwire.RawSubmitResult, resp.results.len) catch return oom;
+    for (resp.results, out) |r, *o| o.* = switch (r) {
+        .submitted => |ticket| blk: {
+            // the position exists once a proposal carried the transaction (or ping); the pool
+            // can also fail it: outbid or the lane closed (the request fails), or processed
+            // through consensus before it was proposed (its result)
+            const t0 = monoMs();
+            while (true) {
+                if (e.adapter.ticketOutcome(ticket)) |fate| switch (fate) {
+                    .position => |p| {
+                        const buf = arena.create([50]u8) catch return oom;
+                        break :blk .{ .Submitted = submit_mod.encodePosition(buf, e.epoch, p) };
+                    },
+                    .failed => |f| switch (f) {
+                        .outbid => |min| return .{ .err = .{ .TransactionRejectedDueToOutbiddingDuringCongestion = .{ .min_gas_price = min } } },
+                        .halted => return .{ .err = .ValidatorHaltedAtEpochEnd },
+                        .processing => |d| {
+                            const k: SuiErrorKind = .{ .TransactionProcessing = .{ .digest = .{ .@"0" = .{ .@"0" = d } }, .status = .{ .@"0" = authority.adapter.processed_status } } };
+                            break :blk .{ .Rejected = bcs.encodeAlloc(SuiErrorKind, arena, &k) catch return oom };
+                        },
+                    },
+                };
+                if (monoMs() - t0 > 5_000 or e.stop.load(.acquire)) break :blk .{ .Rejected = apiRejectedBytes(arena, "not proposed in time") orelse "" };
+                sleepMs(2);
+            }
+        },
+        .executed => |x| .{ .Executed = .{ .effects_digest = x.effects_digest, .details = null } },
+        .rejected => |text| .{ .Rejected = apiRejectedBytes(arena, text) orelse "" },
+        .rejected_kind => |k| .{ .Rejected = bcs.encodeAlloc(SuiErrorKind, arena, &k) catch "" },
+    };
+    return .{ .ok = out };
+}
+
+/// `Drop for InflightTransactionsGuard`: the request's digests leave the in-flight set and stay
+/// recently submitted for the dedup window.
+fn endSubmitGuard(ctx: *anyopaque, acquired: *std.ArrayList([32]u8)) void {
+    const d: *submit_mod.Dedup = @ptrCast(@alignCast(ctx));
+    d.release(acquired, wallMs());
+}
+
+/// `wait_for_effects_impl` / `ping_response`: the request runs `within_alive_epoch` of the
+/// epoch store it started on (EpochEnded(epoch) once that epoch is over), a position too far
+/// ahead fails at once (`check_position_too_ahead`), missing digest or position is
+/// InvalidRequest, a finalized ping answers Executed(ZERO) with `ExecutedData::default()` as
+/// details when asked; deadline 10 s for a ping (TimeoutError), 20 s otherwise (the server
+/// answers that one with tonic's own "Timeout waiting for effects").
+pub fn apiWait(seat_: ApiSeat, arena: Allocator, req: api.backend.WaitRequest) api.backend.Result(dwire.RawWaitResponse) {
+    const t0 = monoMs();
+    var first_epoch: ?u64 = null;
+    while (true) {
+        {
+            // executed in any epoch: the effects are in the exec store
+            if (req.transaction_digest) |d| if (!req.ping) if (seat_.exec.executed(&d)) |ed| {
+                return .{ .ok = .{ .Executed = .{ .effects_digest = ed.effects_digest, .details = if (req.include_details) seat_.details(arena, &d) else null } } };
+            };
+            const e = seat_.pin(seat_.ctx) orelse return .{ .err = .{ .EpochEnded = first_epoch orelse seat_.api_epoch.load(.acquire) } };
+            defer seat_.unpin(seat_.ctx, e.handle);
+            if (first_epoch == null) first_epoch = e.epoch;
+            if (first_epoch.? != e.epoch) return .{ .err = .{ .EpochEnded = first_epoch.? } };
+            switch (e.wait.poll(arena, .{ .digest = req.transaction_digest, .consensus_position = req.consensus_position, .include_details = req.include_details, .ping = req.ping })) {
+                .ready => |r| switch (r) {
+                    .executed => |x| {
+                        var det: ?dwire.ExecutedData = null;
+                        if (x.include_details) {
+                            if (req.ping) {
+                                det = .{ .effects = submit_mod.pingDetailsEffects(arena) catch return .{ .err = api.backend.storageError("out of memory") } };
+                            } else if (req.transaction_digest) |d| det = seat_.details(arena, &d);
+                        }
+                        return .{ .ok = .{ .Executed = .{ .effects_digest = x.effects_digest, .details = det } } };
+                    },
+                    .rejected => |reason| return .{ .ok = .{ .Rejected = if (reason) |t| apiRejectedBytes(arena, t) else null } },
+                    .expired => |x| return .{ .ok = .{ .Expired = .{ .epoch = x.epoch, .round = x.round } } },
+                },
+                .invalid => |text| return .{ .err = .{ .InvalidRequest = .{ .@"0" = text } } },
+                .lagging => |l| return .{ .err = .{ .ValidatorConsensusLagging = .{ .round = l.round, .last_committed_round = @intCast(@min(l.last_committed_round, std.math.maxInt(u32))) } } },
+                .pending => {},
+            }
+        }
+        if (monoMs() - t0 >= req.deadline_ms) return .{ .err = .{ .TimeoutError = {} } };
+        sleepMs(5);
+    }
+}
+
 /// `api.backend.Authority` over the running epoch: SubmitTransaction and WaitForEffects go to the
 /// epoch's `authority.Submit` / `WaitForEffects`; reads are answered by the exec store. The epoch
 /// lock is held only for one non-blocking step at a time, so an epoch switch is never held up by
@@ -310,102 +570,33 @@ const ApiBackend = struct {
     fn rtOf(ctx: *anyopaque) *Runtime {
         return @ptrCast(@alignCast(ctx));
     }
-    fn halted() SuiErrorKind {
-        return .ValidatorHaltedAtEpochEnd;
-    }
-    fn rejectedBytes(arena: Allocator, text: []const u8) ?[]const u8 {
-        const k: SuiErrorKind = .{ .GenericAuthorityError = .{ .@"error" = .{ .@"0" = text } } };
-        return bcs.encodeAlloc(SuiErrorKind, arena, &k) catch null;
-    }
-    fn details(rt: *Runtime, arena: Allocator, digest: *const [32]u8) ?dwire.ExecutedData {
-        const fx = rt.exec.effects(digest) orelse return null;
-        return .{ .effects = arena.dupe(u8, fx) catch return null, .events = if (rt.exec.events(digest)) |ev| arena.dupe(u8, ev) catch null else null };
-    }
 
     fn submit(ctx: *anyopaque, arena: Allocator, req: api.backend.SubmitRequest) api.backend.Result([]const dwire.RawSubmitResult) {
-        const rt = rtOf(ctx);
-        if (req.invalid_submit_type) |v| return .{ .err = .{ .GrpcMessageDeserializeError = .{
-            .type_info = .{ .@"0" = "SubmitTxRequest" },
-            .@"error" = .{ .@"0" = std.fmt.allocPrint(arena, "unknown enumeration value {d}", .{v}) catch "unknown enumeration value" },
-        } } };
-        const e = rt.pin() orelse return .{ .err = halted() };
-        defer Runtime.unpin(e);
-        var failure: submit_mod.Failure = undefined;
-        const st: submit_mod.SubmitType = if (req.ping) .ping else if (req.soft_bundle) .soft_bundle else .default;
-        const resp = e.auth.submit.handle(arena, .{ .submit_type = st, .transactions = req.transactions }, &failure) catch |err| switch (err) {
-            error.OutOfMemory => return .{ .err = api.backend.storageError("out of memory") },
-            error.Failed => return .{ .err = switch (failure.kind) {
-                error.ValidatorHalted => halted(),
-                else => .{ .GenericAuthorityError = .{ .@"error" = .{ .@"0" = failure.message } } },
-            } },
-        };
-        const out = arena.alloc(dwire.RawSubmitResult, resp.results.len) catch return .{ .err = api.backend.storageError("out of memory") };
-        for (resp.results, out) |r, *o| o.* = switch (r) {
-            .submitted => |ticket| blk: {
-                // the position exists once the next proposal carried the transaction
-                const t0 = monoMs();
-                while (true) {
-                    if (e.auth.adapter.positionOf(ticket)) |pos| {
-                        const buf = arena.create([50]u8) catch return .{ .err = api.backend.storageError("out of memory") };
-                        break :blk .{ .Submitted = submit_mod.encodePosition(buf, e.epoch, pos) };
-                    }
-                    if (monoMs() - t0 > 5_000 or e.stop.load(.acquire)) break :blk .{ .Rejected = rejectedBytes(arena, "not proposed in time") orelse "" };
-                    sleepMs(2);
-                }
-            },
-            .executed => |x| .{ .Executed = .{ .effects_digest = x.effects_digest, .details = null } },
-            .rejected => |text| .{ .Rejected = rejectedBytes(arena, text) orelse "" },
-        };
-        return .{ .ok = out };
+        return apiSubmit(rtOf(ctx).apiSeat(), arena, req);
     }
 
     fn waitForEffects(ctx: *anyopaque, arena: Allocator, req: api.backend.WaitRequest) api.backend.Result(dwire.RawWaitResponse) {
-        const rt = rtOf(ctx);
-        const t0 = monoMs();
-        var first_epoch: ?u64 = null;
-        while (true) {
-            {
-                // executed in any epoch: the effects are in the exec store
-                if (req.transaction_digest) |d| if (!req.ping) if (rt.exec.executed(&d)) |ed| {
-                    return .{ .ok = .{ .Executed = .{ .effects_digest = ed.effects_digest, .details = if (req.include_details) details(rt, arena, &d) else null } } };
-                };
-                const e = rt.pin() orelse {
-                    if (first_epoch) |fe| return .{ .ok = .{ .Expired = .{ .epoch = fe, .round = null } } };
-                    return .{ .err = halted() };
-                };
-                defer Runtime.unpin(e);
-                if (first_epoch == null) first_epoch = e.epoch;
-                if (first_epoch.? != e.epoch) return .{ .ok = .{ .Expired = .{ .epoch = first_epoch.?, .round = null } } };
-                switch (e.auth.wait.poll(arena, .{ .digest = req.transaction_digest, .consensus_position = req.consensus_position, .include_details = req.include_details, .ping = req.ping })) {
-                    .ready => |r| switch (r) {
-                        .executed => |x| {
-                            var det: ?dwire.ExecutedData = null;
-                            if (x.include_details) {
-                                if (req.transaction_digest) |d| det = details(rt, arena, &d);
-                            }
-                            return .{ .ok = .{ .Executed = .{ .effects_digest = x.effects_digest, .details = det } } };
-                        },
-                        .rejected => |reason| return .{ .ok = .{ .Rejected = if (reason) |t| rejectedBytes(arena, t) else null } },
-                        .expired => |x| return .{ .ok = .{ .Expired = .{ .epoch = x.epoch, .round = x.round } } },
-                    },
-                    .invalid => |text| return .{ .err = .{ .GenericAuthorityError = .{ .@"error" = .{ .@"0" = text } } } },
-                    .lagging => |l| if (monoMs() - t0 >= req.deadline_ms) return .{ .err = .{ .ValidatorConsensusLagging = .{ .round = l.round, .last_committed_round = @intCast(@min(l.last_committed_round, std.math.maxInt(u32))) } } },
-                    .pending => {},
-                }
-            }
-            if (monoMs() - t0 >= req.deadline_ms) return .{ .err = .{ .TimeoutError = {} } };
-            sleepMs(5);
-        }
+        return apiWait(rtOf(ctx).apiSeat(), arena, req);
     }
 
+    /// `validator_health_impl` (1.84): in-flight execution (the scheduler's pending items), the
+    /// consensus adapter's in-flight transactions, the last committed leader round as the status
+    /// cache publishes it, the last locally built checkpoint, and `staggering_active`.
+    /// Staggering turns on only when it is enabled (the `staggered_submission_signal` protocol
+    /// flag, which no chain sets at 141 or 142, and `enable-staggered-submission-signal`) and the
+    /// duplication signal leaves level 0; with the flag off `is_active()` stays false, so every
+    /// 1.84 validator answers `Some(false)`.
     fn health(ctx: *anyopaque) api.wire.Health {
         const rt = rtOf(ctx);
-        const e = rt.pin() orelse return .{};
+        const last_built: u64 = if (rt.ckpt.lastBuilt()) |lb| lb.seq else 0;
+        const e = rt.pin() orelse return .{ .checkpoint_sequence = last_built, .staggering_active = false };
         defer Runtime.unpin(e);
         return .{
-            .pending_certificates = e.auth.adapter.pendingUser(),
-            .consensus_round = if (e.cons) |c| c.lastProposedRound() else 0,
-            .checkpoint_sequence = rt.ckpt.highestCertified() orelse 0,
+            .pending_certificates = e.auth.bridge.pending(),
+            .inflight_consensus_messages = e.auth.adapter.inflight(),
+            .consensus_round = e.auth.statuses.lastCommitted(),
+            .checkpoint_sequence = last_built,
+            .staggering_active = false,
         };
     }
 
@@ -478,7 +669,7 @@ pub fn systemState(st: *exec_store.ExecStore) ?serve.sysstate.State {
 
 // ------------------------------------------------------------------ one epoch
 
-const Epoch = struct {
+pub const Epoch = struct {
     rt: *Runtime,
     gpa: Allocator,
     arena: std.heap.ArenaAllocator,
@@ -512,11 +703,16 @@ const Epoch = struct {
     aggregator: checkpoints.Aggregator = undefined,
     pending_fifo: Fifo = .{},
     auth: *authority.authority.Authority = undefined,
+    /// sui-node's ExecutionTimeObserver (a committee member with ExecutionTimeEstimate
+    /// congestion control): fed by the runner and the handler, shares through consensus.
+    exec_time: ?*authority.exec_time_observer.Service = null,
     context: consensus.Context = undefined,
     cons: ?*consensus_net.authority_node.ConsensusAuthority = null,
     stop: Atomic(bool) = .init(false),
     /// Validator API calls holding this epoch (`Runtime.pin`); destroy waits for zero.
     api_users: Atomic(u32) = .init(0),
+    /// Admin calls the handler thread runs between steps (run/operator.zig).
+    admin_calls: operator.Calls = .{},
     handler_thread: ?std.Thread = null,
     ckpt_thread: ?std.Thread = null,
     // randomness bookkeeping (handler thread)
@@ -661,6 +857,7 @@ const Epoch = struct {
         e.builder = checkpoints.Builder.init(gpa, e.cfg, info.epoch, e.cenv.env(), rt.ckpt.store(), &e.output);
         errdefer e.builder.deinit();
         e.aggregator = checkpoints.Aggregator.init(gpa, &e.ccommittee, rt.ckpt.store(), rt.driver.certifiedSink());
+        e.aggregator.split_brain_hook = rt.fork_diag.hook(rt);
         if (rt.ckpt.store().lastBuilt()) |lb| e.logged_built = lb.seq;
         if (rt.ckpt.store().highestCertified()) |h| e.logged_certified = h;
         errdefer e.aggregator.deinit();
@@ -672,6 +869,12 @@ const Epoch = struct {
         e.auth = try authority.authority.Authority.create(gpa, .{
             .params = params,
             .cfg = e.cfg,
+            .adapter_limits = .{
+                .max_tx_bytes = protocol.derived.maxTransactionSizeBytes(e.cfg),
+                .max_pending_user = rt.pool_max_pending,
+                .max_user_bytes_per_second = rt.tx_pool.maxUserBytesPerSecond(protocol.derived.maxTransactionsInBlockBytes(e.cfg)),
+                .max_block_bytes = protocol.derived.maxTransactionsInBlockBytes(e.cfg),
+            },
             .committee = e.names,
             .stakes = e.stakes,
             .own_index = e.own_index,
@@ -685,6 +888,7 @@ const Epoch = struct {
                 .jwk = e.jadapter.hooks(),
                 .epoch = e.ehooks.epochHooks(),
                 .deny_config = if (rt.deny) |dm| .{ .ctx = dm, .apply = denyBackstop } else null,
+                .gasless_counter = &rt.gasless_counter,
             },
             .pending_sink = .{ .ctx = e, .vtable = &pending_vt },
             .jwks = .{ .ctx = e.jadapter.source().ctx, .get = e.jadapter.source().get },
@@ -709,11 +913,35 @@ const Epoch = struct {
         e.auth.validator.hooks.executed_last_epoch = executedLastEpoch;
         if (rt.deny != null) e.auth.validator.hooks.apply_deny_updates = applyDenyUpdates;
         e.auth.submit.hooks = submitHooks(&rt.exec);
+        if (rt.gasless_limiter == null) rt.gasless_limiter = authority.gasless.Limiter.init(&rt.gasless_counter, monoNs);
+        e.auth.submit.gasless = &rt.gasless_limiter.?;
+        e.auth.submit.dedup = &rt.dedup;
         e.auth.submit.hooks.ctx = e;
         e.auth.submit.hooks.executed_effects = submitExecutedEffects;
         e.auth.submit.hooks.executed_in_last_epoch = executedLastEpoch;
+        e.auth.submit.hooks.system_overload = overload_run.submitHook;
+        e.auth.validator.hooks.overloaded = overload_run.voteHook;
         e.output = .{ .gpa = gpa, .signer = e.vsigner.checkpointSigner(), .submit = e.auth.consensusSubmit(), .store = rt.ckpt.store() };
         e.jwk_enabled = e.own_index != null and params.authenticator_isv != null and e.cfg.feature_flags.enable_jwk_consensus_updates;
+        // sui-node: `ExecutionTimeObserver::spawn` for a validator, a no-op unless the epoch's
+        // congestion control mode is ExecutionTimeEstimate (default ExecutionTimeObserverConfig;
+        // the generation starts at the wall clock in microseconds)
+        if (e.own_index != null and e.cfg.feature_flags.per_object_congestion_control_mode == .ExecutionTimeEstimate) {
+            const svc = try gpa.create(authority.exec_time_observer.Service);
+            svc.* = .{
+                .obs = authority.exec_time_observer.Observer.init(gpa, .{}, params.congestion.target_utilization, .{}, wallUs()),
+                .authority = rt.own_name,
+                .submit = e.auth.consensusSubmit(),
+            };
+            e.exec_time = svc;
+            e.auth.handler.d.object_debts = .{ .ctx = svc, .f = execTimeDebts };
+            rt.runner.setExecTimeHook(.{ .ctx = svc, .f = execTimeRecord });
+        }
+        errdefer if (e.exec_time) |svc| {
+            rt.runner.setExecTimeHook(null);
+            svc.deinit();
+            gpa.destroy(svc);
+        };
         if (e.rmgr != null) e.radapter.submit = e.auth.consensusSubmit();
 
         // ---- restore the side-records of the durable commits, in group order
@@ -806,7 +1034,12 @@ const Epoch = struct {
         if (e.handler_thread) |t| t.join();
         if (e.ckpt_thread) |t| t.join();
         e.rt.runner.setAuthHook(null);
+        e.rt.runner.setExecTimeHook(null);
         e.auth.destroy();
+        if (e.exec_time) |svc| {
+            svc.deinit();
+            e.gpa.destroy(svc);
+        }
         e.aggregator.deinit();
         e.builder.deinit();
         e.jadapter.deinit();
@@ -858,13 +1091,25 @@ const Epoch = struct {
     }
 
     /// `choose_protocol_version_and_system_packages_v2` over the epoch's stored capabilities
-    /// (`get_effective_buffer_stake_bps`: no operator override, the protocol's buffer).
+    /// (`get_effective_buffer_stake_bps`: the admin override of the epoch, else the protocol's).
     fn protocolVote(ctx: *anyopaque, arena: Allocator) anyerror!reconfig.Chosen {
         const e: *Epoch = @ptrCast(@alignCast(ctx));
         const caps = try e.es.capabilitiesCopy(arena);
-        const chosen = try reconfig.chooseProtocolVersion(arena, e.es, e.cfg.feature_flags.advance_to_highest_supported_protocol_version, e.cfg.buffer_stake_for_protocol_upgrade_bps orelse 0, caps);
+        const chosen = try reconfig.chooseProtocolVersion(arena, e.es, e.cfg.feature_flags.advance_to_highest_supported_protocol_version, e.rt.op.bufferStakeBps(e.epoch) orelse e.cfg.buffer_stake_for_protocol_upgrade_bps orelse 0, caps);
         log.info("epoch {d}: protocol vote over {d} capabilities: next version {d}, {d} system packages", .{ e.epoch, caps.len, chosen.protocol_version, chosen.packages.len });
         return chosen;
+    }
+
+    /// The runner's `record_local_execution_time` into the epoch's ExecutionTimeObserver.
+    fn execTimeRecord(ctx: *anyopaque, kind: *const types.TransactionKind, timings: []const authority.exec_time_observer.Timing, total_ns: u64, gas_price: u64) void {
+        const svc: *authority.exec_time_observer.Service = @ptrCast(@alignCast(ctx));
+        svc.recordExecution(kind, timings, total_ns, gas_price);
+    }
+
+    /// The handler's per-commit object debts into the epoch's ExecutionTimeObserver.
+    fn execTimeDebts(ctx: *anyopaque, ids: []const [32]u8) void {
+        const svc: *authority.exec_time_observer.Service = @ptrCast(@alignCast(ctx));
+        svc.objectDebts(ids);
     }
 
     /// The handler's final-round estimator snapshot (StoreExecutionTimeObservations).
@@ -944,6 +1189,7 @@ const Epoch = struct {
             };
             _ = e.stats.steps.fetchAdd(1, .monotonic);
             e.randomnessStep();
+            operator.drain(e);
             if (n == 0) sleepMs(2);
         }
     }
@@ -1117,6 +1363,7 @@ fn runInner(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
         .emgr = undefined,
         .driver = undefined,
         .clock = .{ .io = io },
+        .metrics = api.metrics.Registry.init(io),
     };
     defer rt.arena.deinit();
     const arena = rt.arena.allocator();
@@ -1144,6 +1391,14 @@ fn runInner(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
             return error.Refused;
         },
     };
+
+    // sui-node main: the Prometheus endpoint comes up first (`start_prometheus_server`)
+    rt.metrics_server = api.MetricsServer.start(gpa, io, c.metrics_address, &rt.metrics) catch |e| blk: {
+        std.debug.print("deepwave-validator run: metrics endpoint on {s}: {s} (continuing without it)\n", .{ c.metrics_address, @errorName(e) });
+        break :blk null;
+    };
+    defer if (rt.metrics_server) |m| m.stop();
+    if (rt.metrics_server) |m| std.debug.print("deepwave-validator run: Started Prometheus HTTP endpoint at {s} (port {d})\n", .{ c.metrics_address, m.port() });
 
     var ks = try seat.loadKeys(gpa, io, c);
     defer ks.wipe();
@@ -1176,6 +1431,8 @@ fn runInner(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
     rt.runner.init(gpa, &rt.exec, .{ .cfg = cfg0, .epoch = g.epoch, .epoch_start_ms = g.epoch_start_timestamp_ms, .rgp = g.reference_gas_price, .chain_id = g.chain_id, .committee_size = @intCast(g.validators.len) });
     defer rt.runner.deinit();
     rt.runner.randomness = .{ .ctx = rt, .get = Runtime.randomBytes };
+    rt.runner.cert_deny = c.cert_deny;
+    if (c.cert_deny.len != 0) std.debug.print("deepwave-validator run: certificate-deny-config: {d} digests execute as CertificateDenied\n", .{c.cert_deny.len});
     rt.catchup_on = catchup_on;
 
     // ---- the seat's anemo endpoint (p2p address): StateSync, Discovery, Randomness
@@ -1214,6 +1471,10 @@ fn runInner(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
     // ---- JWK updater parameters (sui-node `start_jwk_updater`): the chain's providers
     rt.jwk_providers = jwkProviders(c, &g.chain_id);
     rt.jwk_interval_ms = c.jwk_fetch_interval_seconds *| 1000;
+    rt.dedup.window_ms = c.recent_submission_dedup_window_ms;
+    defer rt.dedup.deinit();
+    rt.tx_pool = c.tx_pool;
+    rt.pool_max_pending = c.tx_pool.maxPending(c.consensus);
 
     // ---- latency tracer (val-fast-finality stages; `deepwave-validator budget` reads the report)
     const latency = @import("../latency/root.zig");
@@ -1277,12 +1538,32 @@ fn runInner(gpa: Allocator, io: Io, args: []const []const u8) !u8 {
     rt.driver.start() catch return error.Startup;
 
     // ---- Validator API (SubmitTransaction / WaitForEffects) on the seat's network address
-    rt.metrics = api.metrics.Registry.init(io);
-    rt.node_backend = .{ .authority = ApiBackend.authority_(rt), .signer = rt.signer, .epoch = &rt.api_epoch };
-    rt.api_server = api.Server.start(gpa, io, me.net_address, rt.node_backend.asBackend(), &rt.metrics, &rt.api_epoch, .{ .tls_seed = rt.signer.networkSeed() }) catch |e| blk: {
+    rt.store_reads = .{ .exec = &rt.exec, .ckpt = &rt.ckpt, .genesis_certified = rt.genesis.certified_bcs, .genesis_contents = rt.genesis.contents_bcs };
+    rt.node_backend = .{ .authority = ApiBackend.authority_(rt), .reads = rt.store_reads.reads(), .signer = rt.signer, .epoch = &rt.api_epoch };
+    const tctl = rt.traffic.start(std.heap.smp_allocator, io, c, &rt.metrics) catch |e| {
+        std.debug.print("deepwave-validator run: policy-config: {s}\n", .{@errorName(e)});
+        return error.Startup;
+    };
+    defer rt.traffic.stop();
+    // consensus ObserverService (consensus/core observer_service.rs): sui-node serves it only on
+    // `parameters.observer.server_port`, a port of its own, None by default; deepwave never serves it
+    if (c.consensus) |cc| if (cc.observer_server_port) |port| {
+        log.warn("consensus-config parameters.observer.server_port {d}: the consensus ObserverService is not served by zui; nothing listens on that port (ConsensusObserver full nodes must follow another validator)", .{port});
+    };
+    rt.api_server = api.Server.start(gpa, io, me.net_address, rt.node_backend.asBackend(), &rt.metrics, &rt.api_epoch, .{ .tls_seed = rt.signer.networkSeed(), .traffic = tctl }) catch |e| blk: {
         std.debug.print("deepwave-validator run: validator API on {s}: {s} (continuing without it)\n", .{ me.net_address, @errorName(e) });
         break :blk null;
     };
+
+    // ---- admin port (sui-node admin.rs) on 127.0.0.1:admin-interface-port
+    rt.op.start(rt, c);
+    defer rt.op.stop();
+    rt.overload.start(rt, &c.overload);
+    defer rt.overload.stop();
+    // authority-store-pruning-config (run/pruner.zig): stopped before the stores close
+    var pruner: pruner_mod.Pruner = .{ .gpa = gpa, .exec = &rt.exec, .ckpt = &rt.ckpt, .cfg = c.pruning, .epoch_duration_ms = start_info.transition.epoch_duration_ms };
+    pruner.start();
+    defer pruner.stop();
 
     const act: std.posix.Sigaction = .{ .handler = .{ .handler = onSignal }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESTART };
     std.posix.sigaction(.INT, &act, null);
@@ -1503,6 +1784,7 @@ fn printCatchup(ap: *const catchup.Applier, ms: u64) void {
 /// process runner; the applier moves it from epoch to epoch.
 fn catchupRunner(rt: *Runtime, r: *runner_mod.Runner) void {
     r.init(rt.gpa, &rt.exec, rt.runner.ctx);
+    r.cert_deny = rt.runner.cert_deny;
 }
 
 /// Before the persisted epoch starts: apply the epochs the peers finished while this seat was
@@ -1718,6 +2000,7 @@ test "submit: a retry of a transaction that already executed answers Executed, n
             std.debug.print("rejected: {s}\n", .{m});
             return error.TestUnexpectedResult;
         },
+        .rejected_kind => return error.TestUnexpectedResult,
     }
     try std.testing.expectEqual(@as(usize, 0), adapter.pendingUser());
 

@@ -51,7 +51,10 @@ impl GasMeter for RecMeter {
     fn charge_pop(&mut self, _: impl ValueView) -> PR<()> { Ok(()) }
     fn charge_call(&mut self, _: impl ExactSizeIterator<Item = impl ValueView>, _: u64) -> PR<()> { Ok(()) }
     fn charge_call_generic(&mut self, _: impl ExactSizeIterator<Item = impl ValueView>, _: u64) -> PR<()> { Ok(()) }
+    #[cfg(not(feature = "sui_185"))]
     fn charge_ld_const(&mut self, _: u64) -> PR<()> { Ok(()) }
+    #[cfg(feature = "sui_185")]
+    fn charge_ld_const(&mut self, _: move_core_types::gas_algebra::GasQuantity<move_core_types::gas_algebra::AbstractMemoryUnit>) -> PR<()> { Ok(()) }
     fn charge_ld_const_after_deserialization(&mut self, _: impl ValueView) -> PR<()> { Ok(()) }
     fn charge_copy_loc(&mut self, _: impl ValueView) -> PR<()> { Ok(()) }
     fn charge_move_loc(&mut self, _: impl ValueView) -> PR<()> { Ok(()) }
@@ -190,7 +193,18 @@ fn addr_of(a: u16) -> move_core_types::account_address::AccountAddress {
 
 impl Env {
     pub fn new(pv: u64) -> Result<Self> {
-        let cfg = ProtocolConfig::get_for_version(ProtocolVersion::new(pv), Chain::Mainnet);
+        Self::new_on(pv, 0)
+    }
+
+    /// The executor under `chain` (0 mainnet, 1 testnet, 2 devnet = `Chain::Unknown`): the
+    /// natives read their feature flags and costs from that chain's protocol config.
+    pub fn new_on(pv: u64, chain: u8) -> Result<Self> {
+        let ch = match chain {
+            1 => Chain::Testnet,
+            2 => Chain::Unknown,
+            _ => Chain::Mainnet,
+        };
+        let cfg = ProtocolConfig::get_for_version(ProtocolVersion::new(pv), ch);
         anyhow::ensure!(cfg.execution_version() == 4, "pv {pv} is not served by the latest executor");
         let natives = sui_move_natives::all_natives(/* silent */ true, &cfg);
         let runtime = MoveRuntime::new(
@@ -250,8 +264,12 @@ impl Env {
         let storage = item_storage.unwrap_or(&self.storage);
         let mut inputs = BTreeMap::new();
         for (id, version, owner, uids) in env.map(|e| e.inputs.clone()).unwrap_or_default() {
+            #[cfg(not(feature = "sui_185"))]
             inputs.insert(id, InputObject { contained_uids: uids.into_iter().collect(), version: SequenceNumber::from_u64(version), owner });
+            #[cfg(feature = "sui_185")]
+            inputs.insert(id, InputObject { contained_uids: uids.into_iter().collect(), balances: Default::default(), version: SequenceNumber::from_u64(version), owner });
         }
+        #[cfg(not(feature = "sui_185"))]
         let exts = sui_adapter::adapter::new_native_extensions(
             storage,
             &resolver,
@@ -260,6 +278,18 @@ impl Env {
             &self.cfg,
             metrics,
             tx,
+        )
+        .map_err(|e| anyhow!("extensions: {e:?}"))?;
+        #[cfg(feature = "sui_185")]
+        let exts = sui_adapter::adapter::new_native_extensions(
+            storage,
+            &resolver,
+            inputs,
+            /* is_metered */ !env.map(|e| e.unmetered).unwrap_or(false),
+            &self.cfg,
+            metrics,
+            tx,
+            false,
         )
         .map_err(|e| anyhow!("extensions: {e:?}"))?;
         let mut vm = self
@@ -418,6 +448,7 @@ fn vm_err(e: &VMError) -> Outcome {
 
 fn subst(t: &Type, ty_args: &[Type]) -> Type {
     match t {
+        #[cfg(not(feature = "sui_185"))]
         Type::TyParam(i) => ty_args[*i as usize].clone(),
         Type::Vector(e) => Type::Vector(Box::new(subst(e, ty_args))),
         Type::Reference(e) => Type::Reference(Box::new(subst(e, ty_args))),

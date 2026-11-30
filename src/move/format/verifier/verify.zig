@@ -8,6 +8,7 @@ const cfgm = @import("cfg.zig");
 const mc = @import("module_checks.zig");
 const cp = @import("code_passes.zig");
 const rs = @import("refsafety.zig");
+const rx = @import("regex_refsafety.zig");
 const sui = @import("sui.zig");
 const check_bounds = @import("../check_bounds.zig");
 
@@ -71,16 +72,8 @@ fn verifyInto(arena: Allocator, scratch: *std.heap.ArenaAllocator, cfg: *const C
 
 fn moveVerify(ctx: *c.Ctx, arena: Allocator, scratch: *std.heap.ArenaAllocator, cfg: *const Config, m: *const CompiledModule, natives: ?*const Natives, meter: *Meter) c.E!void {
     var cache = c.AbilityCache.init(arena, m);
-    try mc.limits(ctx, arena, cfg, m);
-    try mc.duplication(ctx, arena, m);
-    try mc.signatures(ctx, arena, m, &cache, meter);
-    try mc.instructionConsistency(ctx, cfg, m);
-    try mc.constants(ctx, m);
-    try mc.friends(ctx, m);
-    try mc.abilityFieldRequirements(ctx, m, &cache, meter);
-    try mc.recursiveDataDefs(ctx, arena, m);
-    try mc.instantiationLoops(ctx, arena, m);
-    try codeUnits(ctx, arena, scratch, cfg, m, &cache, meter);
+    try upToCodeUnits(ctx, arena, cfg, m, &cache, meter);
+    try codeUnits(ctx, arena, scratch, cfg, m, &cache, meter, null);
     // verify_module_function_signature_by_name for every function: only entry functions of
     // modules below VERSION_5 have checks (legacy_script_signature_checks). Binary configs up to
     // protocol 44 deserialize those versions.
@@ -88,23 +81,68 @@ fn moveVerify(ctx: *c.Ctx, arena: Allocator, scratch: *std.heap.ArenaAllocator, 
     if (natives) |n| try checkNatives(ctx, arena, m, n);
 }
 
-fn codeUnits(ctx: *c.Ctx, arena: Allocator, scratch: *std.heap.ArenaAllocator, cfg: *const Config, m: *const CompiledModule, cache: *c.AbilityCache, meter: *Meter) c.E!void {
+/// `verify_module_with_config_metered_up_to_code_units` after the bounds check.
+fn upToCodeUnits(ctx: *c.Ctx, arena: Allocator, cfg: *const Config, m: *const CompiledModule, cache: *c.AbilityCache, meter: *Meter) c.E!void {
+    try mc.limits(ctx, arena, cfg, m);
+    try mc.duplication(ctx, arena, m);
+    try mc.signatures(ctx, arena, m, cache, meter);
+    try mc.instructionConsistency(ctx, cfg, m);
+    try mc.constants(ctx, m);
+    try mc.friends(ctx, m);
+    try mc.abilityFieldRequirements(ctx, m, cache, meter);
+    try mc.recursiveDataDefs(ctx, arena, m);
+    try mc.instantiationLoops(ctx, arena, m);
+}
+
+/// One function's run of the regex reference-safety sanity check, as `regexTrace` records it:
+/// the function's verdict (`major`: null when it verified) and what its regex meter's function
+/// scope was charged.
+pub const RegexTrace = struct {
+    fidx: u16,
+    major: ?ff.StatusCode,
+    units: u128,
+    adds: u64,
+    hash: u64,
+};
+
+const TraceSink = struct { arena: Allocator, list: *std.ArrayList(RegexTrace) };
+
+/// code_unit_verifier `verify_module`. With `sanity_check_with_regex_reference_safety` set
+/// (signing), the regex sanity check gets its own `BoundMeter` for the module, with that limit
+/// for function, module and package; its module scope is entered with the module's name.
+/// `trace` (the corpus suite) records each function instead, on an unbounded regex meter.
+fn codeUnits(ctx: *c.Ctx, arena: Allocator, scratch: *std.heap.ArenaAllocator, cfg: *const Config, m: *const CompiledModule, cache: *c.AbilityCache, meter: *Meter, trace: ?TraceSink) c.E!void {
+    var regex_meter: ?Meter = null;
+    if (trace != null) {
+        regex_meter = .{ .trace = true };
+    } else if (cfg.sanity_check_with_regex_reference_safety) |lim| {
+        regex_meter = .{ .kind = .bound, .max_fun = lim, .max_mod = lim, .max_pkg = lim };
+    }
+    if (regex_meter) |*x| x.enterScope(.Module);
     var name_def: std.AutoHashMapUnmanaged(u16, u16) = .empty;
     for (m.function_defs, 0..) |fd, i| try name_def.put(arena, m.function_handles[fd.function].name, @intCast(i));
     var total_back_edges: usize = 0;
     for (m.function_defs, 0..) |*fd, i| {
         const fidx: u16 = @intCast(i);
-        total_back_edges += verifyFunction(ctx, scratch, cfg, m, fidx, fd, cache, &name_def, meter) catch |e| {
-            if (e == error.Vm) ctx.atIndex(.FunctionDefinition, fidx);
+        const rmeter: ?*Meter = if (regex_meter) |*x| x else null;
+        total_back_edges += verifyFunction(ctx, scratch, cfg, m, fidx, fd, cache, &name_def, meter, rmeter) catch |e| {
+            if (e == error.Vm) {
+                if (trace) |t| try t.list.append(t.arena, .{ .fidx = fidx, .major = ctx.err.major, .units = rmeter.?.fun, .adds = rmeter.?.fun_adds, .hash = rmeter.?.fun_hash });
+                ctx.atIndex(.FunctionDefinition, fidx);
+            }
             return e;
         };
+        if (trace) |t| try t.list.append(t.arena, .{ .fidx = fidx, .major = null, .units = rmeter.?.fun, .adds = rmeter.?.fun_adds, .hash = rmeter.?.fun_hash });
     }
     if (cfg.max_back_edges_per_module) |lim| if (total_back_edges > lim) return ctx.status(.TOO_MANY_BACK_EDGES);
 }
 
-fn verifyFunction(ctx: *c.Ctx, scratch: *std.heap.ArenaAllocator, cfg: *const Config, m: *const CompiledModule, fidx: u16, fd: *const ff.FunctionDefinition, cache: *c.AbilityCache, name_def: *const std.AutoHashMapUnmanaged(u16, u16), meter: *Meter) c.E!usize {
+/// code_unit_verifier `verify_function`. `regex_meter` is the regex sanity check's meter (null
+/// when the config has no sanity check).
+fn verifyFunction(ctx: *c.Ctx, scratch: *std.heap.ArenaAllocator, cfg: *const Config, m: *const CompiledModule, fidx: u16, fd: *const ff.FunctionDefinition, cache: *c.AbilityCache, name_def: *const std.AutoHashMapUnmanaged(u16, u16), meter: *Meter, regex_meter: ?*Meter) c.E!usize {
     meter.enterScope(.Function);
     meter.fun_name = m.identifiers[m.function_handles[fd.function].name];
+    if (regex_meter) |x| x.enterScope(.Function);
     const code = &(fd.code orelse return 0);
     _ = scratch.reset(.retain_capacity);
     const a = scratch.allocator();
@@ -134,11 +172,65 @@ fn verifyFunction(ctx: *c.Ctx, scratch: *std.heap.ArenaAllocator, cfg: *const Co
     try cp.typeSafety(ctx, a, cfg, &f, cache, meter);
     try cp.localsSafety(ctx, a, &f, cache, meter);
     if (cfg.disallow_jump_orphans) try cp.jumpTableUsage(ctx, a, &f);
-    if (cfg.switch_to_regex_reference_safety) return ctx.invariant(); // not used by any Sui config
-    try rs.verify(ctx, a, cfg, &f, name_def, meter);
+    if (cfg.switch_to_regex_reference_safety) {
+        // not used by any Sui config
+        try rx.verify(ctx, a, cfg, &f, meter);
+    } else try referenceSafetyWithOptionalRegexSanityCheck(ctx, a, cfg, &f, name_def, meter, regex_meter);
     try cp.acquires(ctx, a, cfg, m, fidx);
     try meter.transfer(ctx, .Function, .Module, 1.0);
+    // a trip here is the BoundMeter's CONSTRAINT_NOT_SATISFIED as it is (not a timeout)
+    if (regex_meter) |x| try x.transfer(ctx, .Function, .Module, 1.0);
     return g.num_back_edges;
+}
+
+/// code_unit_verifier `reference_safety_with_optional_regex_sanity_check`: the classic
+/// reference safety pass, then (unless it failed on complexity) the regex pass on its own meter.
+/// The regex pass failing on complexity is PROGRAM_TOO_COMPLEX; failing where the classic pass
+/// accepts is REFERENCE_SAFETY_INCONSISTENT. Both carry a message only in Rust debug builds
+/// (`partial_vm_error_with_debug_message!`), so none here.
+fn referenceSafetyWithOptionalRegexSanityCheck(ctx: *c.Ctx, a: Allocator, cfg: *const Config, f: *const cp.Fn, name_def: *const std.AutoHashMapUnmanaged(u16, u16), meter: *Meter, regex_meter: ?*Meter) c.E!void {
+    var classic: ?ff.PartialVmError = null;
+    rs.verify(ctx, a, cfg, f, name_def, meter) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Vm => classic = ctx.err,
+    };
+    if (classic) |e| if (e.major == .CONSTRAINT_NOT_SATISFIED or e.major == .PROGRAM_TOO_COMPLEX) return ctx.fail(e);
+    if (cfg.sanity_check_with_regex_reference_safety != null) if (regex_meter) |x| {
+        var rctx: c.Ctx = .{};
+        var regex_ok = true;
+        rx.verify(&rctx, a, cfg, f, x) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Vm => {
+                if (rctx.err.major == .CONSTRAINT_NOT_SATISFIED or rctx.err.major == .PROGRAM_TOO_COMPLEX)
+                    return ctx.status(.PROGRAM_TOO_COMPLEX);
+                regex_ok = false;
+            },
+        };
+        // the regex check is strictly more permissive: regex err ==> classic err
+        if (!regex_ok and classic == null) return ctx.status(.REFERENCE_SAFETY_INCONSISTENT);
+    };
+    if (classic) |e| return ctx.fail(e);
+}
+
+/// The regex sanity check over one module, as the corpus suite (move-regex) compares it with
+/// Rust: the module checks up to code units, then `verify_function` for each function in order
+/// until one fails, with an unbounded main meter and an unbounded, tracing regex meter (the
+/// config's `sanity_check_with_regex_reference_safety` must be set). Each function's verdict
+/// and regex meter charges go to `out`. Returns the error of the checks before code units.
+pub fn regexTrace(arena: Allocator, scratch: *std.heap.ArenaAllocator, cfg: *const Config, m: *const CompiledModule, out: *std.ArrayList(RegexTrace)) Allocator.Error!?ff.PartialVmError {
+    if (try check_bounds.verifyModule(arena, m, cfg.deprecate_global_storage_ops)) |e| return e;
+    var ctx: c.Ctx = .{};
+    var meter: Meter = .{};
+    var cache = c.AbilityCache.init(arena, m);
+    upToCodeUnits(&ctx, arena, cfg, m, &cache, &meter) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Vm => return ctx.err,
+    };
+    codeUnits(&ctx, arena, scratch, cfg, m, &cache, &meter, .{ .arena = arena, .list = out }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Vm => {},
+    };
+    return null;
 }
 
 /// move-bytecode-verifier `legacy_script_signature_checks` on every entry function (modules

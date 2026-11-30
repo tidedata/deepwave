@@ -18,8 +18,19 @@ const std = @import("std");
 const validator = @import("validator");
 const gate = validator.gate;
 
+// Every level is compiled in; the runtime filter (RUST_LOG at start, admin POST /logging) decides,
+// as sui-node's reloadable EnvFilter (default `info`).
+pub const std_options: std.Options = .{ .log_level = .debug, .logFn = logFn };
+
+fn logFn(comptime level: std.log.Level, comptime scope: @TypeOf(.enum_literal), comptime fmt: []const u8, args: anytype) void {
+    if (!validator.run.admin.logfilter.enabled(level, @tagName(scope))) return;
+    std.log.defaultLog(level, scope, fmt, args);
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (std.c.getenv("RUST_LOG")) |f| validator.run.admin.logfilter.set(std.mem.span(f)) catch
+        std.debug.print("RUST_LOG: not a filter, keeping {s}\n", .{validator.run.admin.logfilter.default_text});
     if (args.len < 2) return usage();
     const cmd = args[1];
     // The latency budget table needs no keys and no network: it runs before the gate.

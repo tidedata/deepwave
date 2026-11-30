@@ -14,20 +14,27 @@
 //!   - SubmitTransaction retries once when the backend answers ValidatorHaltedAtEpochEnd: it waits up
 //!     to 15 s for the next epoch and submits again;
 //!   - the request methods count into `validator_service_*` metrics.
-//! Per-transaction overload checks, traffic control tallies and consensus position handling are the
-//! backend's (val-authority), which shares the metrics registry and `overload.Info`.
+//!   - traffic control (`handle_with_decoration!`, when `Options.traffic` is set: `policy-config`):
+//!     the client id from the socket address or x-forwarded-for, a blocked client answers
+//!     UNKNOWN "Too many requests" before the method runs, and every call is tallied afterwards
+//!     (spam weight 1 for the read methods and ValidatorHealth, 0 for WaitForEffects, the
+//!     submission's weight for SubmitTransaction; a failed call: spam 0 and the error's weight).
+//! Per-transaction overload checks and consensus position handling are the backend's
+//! (val-authority), which shares the metrics registry and `overload.Info`.
 const std = @import("std");
 const Io = std.Io;
 const serve = @import("serve");
 const bcs = @import("bcs");
 const native = @import("native");
 const h2 = serve.h2;
+const traffic = serve.traffic;
 const backend_mod = @import("backend.zig");
 const wire = @import("wire.zig");
 const metrics = @import("metrics.zig");
 const Backend = backend_mod.Backend;
 const SuiErrorKind = backend_mod.SuiErrorKind;
 const Atomic = std.atomic.Value;
+const log = std.log.scoped(.validator_api);
 
 pub const service_path = "/sui.validator.Validator/";
 pub const Method = enum { SubmitTransaction, WaitForEffects, ObjectInfo, TransactionInfo, Checkpoint, CheckpointV2, GetSystemStateObject, ValidatorHealth };
@@ -52,6 +59,9 @@ pub fn validatorH2Options() h2.ServerOptions {
     o.h2.default_timeout_ns = 300 * std.time.ns_per_s;
     o.keepalive_ns = 60 * std.time.ns_per_s;
     o.keepalive_timeout_ns = 60 * std.time.ns_per_s;
+    // HTTP/1.1 (sui-http `accept_http1` default true): the same tonic Routes stack
+    o.web.grpc_only = true;
+    o.web.default_timeout_ns = o.h2.default_timeout_ns;
     return o;
 }
 
@@ -69,6 +79,9 @@ pub const Options = struct {
     /// answered by this hook with raw bytes. Null: those paths are UNIMPLEMENTED like any unknown
     /// method, as on a Mysten validator.
     zui_catchup: ?ZuiHook = null,
+    /// The traffic controller (`policy-config`; null: `policy-config: null`, no traffic control,
+    /// as sui-node without a `client_id_source`). It must outlive the server.
+    traffic: ?*traffic.Controller = null,
 };
 
 pub const zui_catchup_path = "/zui.Catchup/";
@@ -188,13 +201,27 @@ pub const Server = struct {
             return send(rs, out);
         };
         const m = methodOf(req.path) orelse return .unimplemented;
+        // handle_with_decoration!: check the client, run the method, tally
+        var client: ?traffic.IpAddr = null;
+        if (s.opts.traffic) |ctl| {
+            client = s.clientIp(ctl, req);
+            if (!ctl.check(client)) {
+                // tonic::Status::from_error(SuiErrorKind::TooManyRequests): UNKNOWN, its Display
+                rs.setMessage(traffic.Gate.rejection_message);
+                return @enumFromInt(traffic.Gate.rejection_code);
+            }
+        }
         var arena_state = std.heap.ArenaAllocator.init(s.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         s.reg.counter("zui_validator_grpc_requests").incLabel(@tagName(m));
-        return switch (m) {
-            .SubmitTransaction => s.submitTransaction(arena, req, rs),
-            .WaitForEffects => s.waitForEffects(arena, req, rs),
+        var spam: f32 = 1;
+        const st: h2.Status = switch (m) {
+            .SubmitTransaction => s.submitTransaction(arena, req, rs, &spam),
+            .WaitForEffects => blk: {
+                spam = 0;
+                break :blk s.waitForEffects(arena, req, rs);
+            },
             .ObjectInfo => s.objectInfo(arena, req, rs),
             .TransactionInfo => s.transactionInfo(arena, req, rs),
             .Checkpoint => s.checkpoint(arena, req, rs, false),
@@ -202,6 +229,60 @@ pub const Server = struct {
             .GetSystemStateObject => s.systemState(arena, req, rs),
             .ValidatorHealth => s.validatorHealth(arena, rs),
         };
+        if (s.opts.traffic) |ctl| {
+            s.reg.counter("tallies").incLabel(rustMethodName(m));
+            if (st == .ok) ctl.tally(client, spam, null) else ctl.tally(client, 0, traffic.errorWeight(rs.msg));
+        }
+        return st;
+    }
+
+    /// The `method_name` handle_with_decoration! tallies under.
+    fn rustMethodName(m: Method) []const u8 {
+        return switch (m) {
+            .SubmitTransaction => "submit_transaction",
+            .WaitForEffects => "wait_for_effects",
+            .ObjectInfo => "object_info",
+            .TransactionInfo => "transaction_info",
+            .Checkpoint => "checkpoint",
+            .CheckpointV2 => "checkpoint_v2",
+            .GetSystemStateObject => "get_system_state_object",
+            .ValidatorHealth => "validator_health",
+        };
+    }
+
+    /// `get_client_ip_addr`: records the x-forwarded-for hop count, then the client by the
+    /// configured source (the socket address, or the hop-th address from the right).
+    fn clientIp(s: *Server, ctl: *traffic.Controller, req: *const h2.Request) ?traffic.IpAddr {
+        const xff: ?[]const u8 = if (req.forwarded_for.len > 0) req.forwarded_for else null;
+        if (xff) |h| s.reg.gauge("validator_service_x_forwarded_for_num_hops").set(@intCast(std.mem.count(u8, h, ",")));
+        const peer = traffic.parseIp(req.peer);
+        if (ctl.cfg.client_id_source == .socket_addr and peer == null) {
+            s.reg.counter("validator_service_connection_ip_not_found").inc();
+            log.err("Failed to get remote address from request", .{});
+        }
+        return (traffic.Gate{ .ctl = ctl }).admit(peer, xff);
+    }
+
+    /// `request_spam_weight` of a submission every transaction of which got a result: 1 for a
+    /// ping, a gasless transaction, a duplicate at admission, or any result other than
+    /// Submitted; else 0.
+    fn submitSpamWeight(arena: std.mem.Allocator, ping: bool, duplicate_at_admission: bool, txs: []const []const u8, results: []const wire.driver_wire.RawSubmitResult) f32 {
+        if (ping or duplicate_at_admission) return 1;
+        for (results) |r| if (r != .Submitted) return 1;
+        for (txs) |raw| if (isGasless(arena, raw)) return 1;
+        return 0;
+    }
+
+    /// `TransactionData::is_gasless_transaction`: gas from the address balance (no payment
+    /// objects, a programmable transaction) at gas price 0.
+    fn isGasless(arena: std.mem.Allocator, raw: []const u8) bool {
+        const types = @import("types");
+        const ssd = bcs.decode(types.SenderSignedData, arena, raw) catch return false;
+        if (ssd.@"0".items.len != 1) return false;
+        const td = switch (ssd.@"0".items[0].intent_message.value) {
+            .V1 => |*v| v,
+        };
+        return td.gas_data.payment.len == 0 and td.kind == .ProgrammableTransaction and td.gas_data.price == 0;
     }
 
     // ------------------------------------------------------------------ replies
@@ -240,7 +321,7 @@ pub const Server = struct {
 
     // ------------------------------------------------------------------ methods
 
-    fn submitTransaction(s: *Server, arena: std.mem.Allocator, req: *const h2.Request, rs: *h2.ResponseStream) h2.Status {
+    fn submitTransaction(s: *Server, arena: std.mem.Allocator, req: *const h2.Request, rs: *h2.ResponseStream, spam: *f32) h2.Status {
         const t0 = s.nowSecs();
         const raw = wire.decodeSubmitTxRequest(arena, req.body) catch return decodeFailure(rs, arena, "Protobuf message");
         // An unknown submit_type is the backend's to report: Rust checks it after the
@@ -264,7 +345,9 @@ pub const Server = struct {
         for (raw.transactions) |t| total_bytes += t.len;
         s.reg.histogram("validator_service_submit_transaction_bytes").observe(label, @floatFromInt(total_bytes));
         s.reg.histogram("validator_service_submit_transaction_batch_size").observe(label, @floatFromInt(raw.transactions.len));
-        const bq: backend_mod.SubmitRequest = .{ .transactions = raw.transactions, .ping = submit_type == .ping, .soft_bundle = submit_type == .soft_bundle, .client = null, .invalid_submit_type = bad_submit_type };
+        var guard: backend_mod.SubmitGuard = .{};
+        defer guard.end();
+        const bq: backend_mod.SubmitRequest = .{ .transactions = raw.transactions, .ping = submit_type == .ping, .soft_bundle = submit_type == .soft_bundle, .client = null, .invalid_submit_type = bad_submit_type, .guard = &guard };
         const start_epoch = s.epoch.load(.acquire);
         var res = s.be.submit(arena, bq);
         if (res == .err and res.err == .ValidatorHaltedAtEpochEnd) {
@@ -281,6 +364,7 @@ pub const Server = struct {
                 return fail(rs, arena, e);
             },
             .ok => |results| {
+                if (s.opts.traffic != null) spam.* = submitSpamWeight(arena, submit_type == .ping, guard.duplicate_at_admission, raw.transactions, results);
                 const body = wire.driver_wire.submitTxResponse(arena, results) catch return .internal;
                 return send(rs, body);
             },
@@ -328,7 +412,12 @@ pub const Server = struct {
         const res = s.be.waitForEffects(arena, q);
         if (q.ping) s.reg.histogram("validator_service_handle_wait_for_effects_ping_latency").observe("consensus", s.nowSecs() - t0);
         switch (res) {
-            .err => |e| return fail(rs, arena, e),
+            // the 20 s outer `timeout` of wait_for_effects_impl is a plain tonic status, not a
+            // SuiError (a ping's own 10 s timeout is SuiErrorKind::TimeoutError)
+            .err => |e| if (!q.ping and e == .TimeoutError) {
+                rs.setMessage("Timeout waiting for effects");
+                return .internal;
+            } else return fail(rs, arena, e),
             .ok => |r| {
                 const body = wire.driver_wire.waitForEffectsResponse(arena, r) catch return .internal;
                 return send(rs, body);
@@ -472,28 +561,38 @@ pub const MetricsServer = struct {
         const target = parts.next() orelse return;
         var out: std.Io.Writer.Allocating = .init(s.gpa);
         defer out.deinit();
-        var code: u16 = 200;
-        if (!std.mem.eql(u8, method, "GET")) {
-            code = 405;
-        } else if (!std.mem.eql(u8, target, "/metrics")) {
-            code = 404;
-        } else {
-            s.reg.render(&out.writer) catch {
-                code = 500;
-            };
-        }
-        var hb: [160]u8 = undefined;
+        const head_only = std.mem.eql(u8, method, "HEAD");
+        const path = if (std.mem.indexOfScalar(u8, target, '?')) |q| target[0..q] else target;
+        const code = metricsRoute(s.reg, method, path, &out.writer);
+        var hb: [256]u8 = undefined;
         const reason: []const u8 = switch (code) {
             200 => "OK",
             404 => "Not Found",
             405 => "Method Not Allowed",
             else => "Internal Server Error",
         };
-        const head = std.fmt.bufPrint(&hb, "HTTP/1.1 {d} {s}\r\ncontent-type: text/plain; version=0.0.4\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n", .{ code, reason, out.written().len }) catch return;
+        // axum: a String body is text/plain; charset=utf-8, a 405 names the allowed methods
+        const allow: []const u8 = if (code == 405) "allow: GET,HEAD\r\n" else "";
+        const ct: []const u8 = if (code == 200 or code == 500) "content-type: text/plain; charset=utf-8\r\n" else "";
+        const head = std.fmt.bufPrint(&hb, "HTTP/1.1 {d} {s}\r\n{s}{s}content-length: {d}\r\nconnection: close\r\n\r\n", .{ code, reason, ct, allow, out.written().len }) catch return;
         h2.sock.writeAll(fd, head) catch return;
+        if (head_only) return;
         h2.sock.writeAll(fd, out.written()) catch return;
     }
 };
+
+/// mysten-metrics `start_prometheus_server`: one axum route, `GET /metrics` (HEAD too, as axum's
+/// `get`), the registry in the text format; any other path 404 with no body, another method on
+/// /metrics 405.
+pub fn metricsRoute(reg: *metrics.Registry, method: []const u8, path: []const u8, w: *std.Io.Writer) u16 {
+    if (!std.mem.eql(u8, path, "/metrics")) return 404;
+    if (!std.mem.eql(u8, method, "GET") and !std.mem.eql(u8, method, "HEAD")) return 405;
+    reg.render(w) catch {
+        w.writeAll("unable to encode metrics") catch {};
+        return 500;
+    };
+    return 200;
+}
 
 test "listen addresses parse from multiaddrs and host:port" {
     const a = try parseListen("/ip4/127.0.0.1/tcp/8080");

@@ -14,8 +14,17 @@
 //! readers on other threads (API, checkpoint builder) need no copy. Reads take a short spin
 //! lock; writers are serialized by a mutex held across the fsync.
 //!
-//! Localnet scale: the whole object history lives in memory. A long-running validator needs
-//! pruning and an on-disk index (the node store), which this file does not do.
+//! Pruning (run/pruner.zig, sui-core authority_store_pruner.rs): `pruneObjects` drops object
+//! versions (the range deletes of `prune_objects_and_indexes`) and `pruneTxs` the data, effects
+//! and events of transactions (`prune_checkpoints`), each as a durable record replayed at open,
+//! with the pruned-checkpoint watermarks. Pruned bytes stay in memory while the store is open
+//! (slices handed out stay valid). Disk comes back while running, as RocksDB compaction gives it
+//! back to sui-node without a restart: `reclaim` (the pruner calls it after each tick) rewrites the
+//! log with what is left (`compact`) once a quarter of it is pruned bytes; the next `open` that
+//! replays a prune does the same, so memory comes back at restart.
+//!
+//! Scale: the object history the pruner keeps lives in memory; an on-disk index is the node
+//! store's, which this file does not use.
 const std = @import("std");
 const Io = std.Io;
 const types = @import("types");
@@ -54,6 +63,9 @@ pub const TxRecord = struct {
     written: []const []const u8,
     /// Deleted and wrapped objects (`changed_objects` with no output object).
     removed: []const Removed = &.{},
+    /// BCS SenderSignedData of a user transaction (the `transactions` table); null for system
+    /// transactions, whose SenderSignedData is the data with no signatures (`ssdOf`).
+    ssd_bcs: ?[]const u8 = null,
 };
 
 pub const Executed = struct {
@@ -64,11 +76,27 @@ pub const Executed = struct {
     /// `executed_epoch` of the effects (V2; 0 when they do not decode): sui-core's
     /// `executed_transaction_digests` key and `executed_transactions_to_checkpoint` epoch.
     epoch: u64 = 0,
+    ssd_bcs: ?[]const u8 = null,
+
+    /// The stored transaction (`get_transaction_block`) as BCS SenderSignedData: the user
+    /// transaction as sequenced, or for a system transaction (stored without one)
+    /// `VerifiedTransaction::new_system_transaction`'s: one SenderSignedTransaction with
+    /// `Intent::sui_transaction()` and no signatures.
+    pub fn ssdOf(e: *const Executed, arena: Allocator) Allocator.Error![]const u8 {
+        if (e.ssd_bcs) |b| return b;
+        const out = try arena.alloc(u8, 4 + e.td_bcs.len + 1);
+        out[0..4].* = .{ 1, 0, 0, 0 };
+        @memcpy(out[4..][0..e.td_bcs.len], e.td_bcs);
+        out[out.len - 1] = 0;
+        return out;
+    }
 };
 
 pub const ExecStore = struct {
     gpa: Allocator,
     io: Io,
+    /// The db directory `open` was given ("" for an in-memory store).
+    db: []const u8 = "",
     file: ?Io.File = null,
     end: u64 = 0,
     /// Serializes writers (held across the fsync).
@@ -94,10 +122,36 @@ pub const ExecStore = struct {
     genesis_seeded: bool = false,
     /// Torn tail bytes cut at open (diagnostics).
     cut_at_open: u64 = 0,
+    /// The highest checkpoint whose overwritten object versions and tombstones were pruned
+    /// (perpetual `get_highest_pruned_checkpoint`, 0 for none) and the highest whose
+    /// transactions were (the checkpoint store's HighestPruned watermark; null for none).
+    pruned_objects_ckpt: u64 = 0,
+    pruned_txs_ckpt: ?u64 = null,
+    /// Prune records replayed at open (the log holds bytes a compaction drops).
+    replayed_prunes: u64 = 0,
+    /// Log bytes a compaction would drop: pruned objects and transactions, prune records.
+    dead_bytes: u64 = 0,
 
-    /// Opens (creating) `<db>/validator/exec/exec.log` and rebuilds the indexes from it.
+    /// Opens (creating) `<db>/validator/exec/exec.log` and rebuilds the indexes from it. A log
+    /// with prune records is compacted first (rewritten with what is left), then opened again.
     pub fn open(gpa: Allocator, io: Io, db: []const u8) !ExecStore {
-        var s: ExecStore = .{ .gpa = gpa, .io = io, .arena = .init(gpa) };
+        var s = try openOnce(gpa, io, db);
+        if (s.replayed_prunes == 0) return s;
+        const before = s.end;
+        const img = s.compact() catch |e| {
+            std.log.warn("exec store: compaction failed ({s}); the log keeps its pruned bytes", .{@errorName(e)});
+            return s;
+        };
+        img.file.close(io);
+        s.close();
+        var c = try openOnce(gpa, io, db);
+        std.log.info("exec store: compacted {d} -> {d} bytes", .{ before, c.end });
+        c.replayed_prunes = 0;
+        return c;
+    }
+
+    fn openOnce(gpa: Allocator, io: Io, db: []const u8) !ExecStore {
+        var s: ExecStore = .{ .gpa = gpa, .io = io, .arena = .init(gpa), .db = db };
         errdefer s.freeIndexes();
         const dir = try std.fs.path.join(gpa, &.{ db, "validator", "exec" });
         defer gpa.free(dir);
@@ -337,6 +391,13 @@ pub const ExecStore = struct {
 
     const tag_tx: u8 = 1;
     const tag_key: u8 = 2;
+    /// `tag_tx` followed by the SenderSignedData slice.
+    const tag_tx_ssd: u8 = 3;
+    const tag_prune: u8 = 4;
+    const tag_objs: u8 = 5;
+    const prune_objects: u8 = 0;
+    const prune_txs: u8 = 1;
+    const prune_marks: u8 = 2;
 
     fn applyRecord(s: *ExecStore, payload: []const u8) Error!void {
         var r: Rd = .{ .b = payload };
@@ -350,7 +411,57 @@ pub const ExecStore = struct {
                 const d = (try r.take(32))[0..32].*;
                 try s.keys.put(s.gpa, k, d);
             },
-            tag_tx => {
+            tag_prune => {
+                const kind = try r.byte();
+                const ckpt = try r.int(u64);
+                switch (kind) {
+                    prune_objects => {
+                        const n = try r.int(u32);
+                        for (0..n) |_| {
+                            const id = (try r.take(32))[0..32].*;
+                            const lo = try r.int(u64);
+                            const hi = try r.int(u64);
+                            _ = s.dropVersions(&id, lo, hi);
+                        }
+                        s.pruned_objects_ckpt = @max(s.pruned_objects_ckpt, ckpt);
+                        s.replayed_prunes += 1;
+                    },
+                    prune_txs => {
+                        const n = try r.int(u32);
+                        for (0..n) |_| _ = s.txs.remove((try r.take(32))[0..32].*);
+                        s.pruned_txs_ckpt = @max(s.pruned_txs_ckpt orelse 0, ckpt);
+                        s.replayed_prunes += 1;
+                    },
+                    prune_marks => {
+                        s.pruned_objects_ckpt = @max(s.pruned_objects_ckpt, ckpt);
+                        if (try r.byte() == 1) s.pruned_txs_ckpt = @max(s.pruned_txs_ckpt orelse 0, try r.int(u64));
+                    },
+                    else => return error.Corrupt,
+                }
+                if (r.at != payload.len) return error.Corrupt;
+            },
+            tag_objs => {
+                const nw = try r.int(u32);
+                for (0..nw) |_| {
+                    const raw = try a.dupe(u8, try r.slice());
+                    const v = ObjectView.parse(raw) catch return error.Corrupt;
+                    try s.objects.put(s.gpa, objKey(&v.id, v.version), raw);
+                    try s.addVersion(v.id, .{ .version = v.version, .kind = .live });
+                }
+                const nr = try r.int(u32);
+                for (0..nr) |_| {
+                    const id = (try r.take(32))[0..32].*;
+                    const ver = try r.int(u64);
+                    const kind: VersionKind = switch (try r.byte()) {
+                        1 => .deleted,
+                        2 => .wrapped,
+                        else => return error.Corrupt,
+                    };
+                    try s.addVersion(id, .{ .version = ver, .kind = kind });
+                }
+                if (r.at != payload.len) return error.Corrupt;
+            },
+            tag_tx, tag_tx_ssd => {
                 const digest = (try r.take(32))[0..32].*;
                 const nk = try r.int(u32);
                 for (0..nk) |_| {
@@ -379,9 +490,10 @@ pub const ExecStore = struct {
                     };
                     try s.addVersion(id, .{ .version = ver, .kind = kind });
                 }
+                const ssd: ?[]const u8 = if (tag == tag_tx_ssd) try a.dupe(u8, try r.slice()) else null;
                 if (r.at != payload.len) return error.Corrupt;
                 const epoch = try s.indexMarkers(&digest, td, fx);
-                try s.txs.put(s.gpa, digest, .{ .td_bcs = td, .effects_bcs = fx, .events_bcs = evs, .effects_digest = types.digest.effectsDigest(fx), .epoch = epoch });
+                try s.txs.put(s.gpa, digest, .{ .td_bcs = td, .effects_bcs = fx, .events_bcs = evs, .effects_digest = types.digest.effectsDigest(fx), .epoch = epoch, .ssd_bcs = ssd });
             },
             else => return error.Corrupt,
         }
@@ -473,6 +585,199 @@ pub const ExecStore = struct {
         return epoch;
     }
 
+    /// Drops the versions of `id` in [lo, hi] (live ones with their bytes, removals too): the
+    /// pruner's range delete. Caller holds `lock`. Returns how many went.
+    fn dropVersions(s: *ExecStore, id: *const Id, lo: u64, hi: u64) usize {
+        const l = s.history.getPtr(id.*) orelse return 0;
+        var w: usize = 0;
+        for (l.items) |v| {
+            if (v.version >= lo and v.version <= hi) {
+                if (s.objects.fetchRemove(objKey(id, v.version))) |kv| s.dead_bytes += kv.value.len + 4;
+                continue;
+            }
+            l.items[w] = v;
+            w += 1;
+        }
+        const n = l.items.len - w;
+        l.shrinkRetainingCapacity(w);
+        if (w == 0) {
+            l.deinit(s.gpa);
+            _ = s.history.remove(id.*);
+        }
+        return n;
+    }
+
+    // ------------------------------------------------------------------ pruning
+
+    pub const PruneRange = struct { id: Id, lo: u64, hi: u64 };
+
+    /// `prune_objects_and_indexes` of the checkpoints up to `ckpt`: drops every version of each
+    /// range (overwritten versions; for a tombstone everything up to it), durably, and moves the
+    /// objects watermark. Returns the versions dropped.
+    pub fn pruneObjects(s: *ExecStore, ckpt: u64, ranges: []const PruneRange) Error!usize {
+        s.wmu.lockUncancelable(s.io);
+        defer s.wmu.unlock(s.io);
+        var w: std.ArrayList(u8) = .empty;
+        defer w.deinit(s.gpa);
+        try w.append(s.gpa, tag_prune);
+        try w.append(s.gpa, prune_objects);
+        try putInt(s.gpa, &w, u64, ckpt);
+        try putInt(s.gpa, &w, u32, @intCast(ranges.len));
+        for (ranges) |rg| {
+            try w.appendSlice(s.gpa, &rg.id);
+            try putInt(s.gpa, &w, u64, rg.lo);
+            try putInt(s.gpa, &w, u64, rg.hi);
+        }
+        try s.append(w.items);
+        s.dead_bytes += 8 + w.items.len;
+        s.lock.lock();
+        defer s.lock.unlock();
+        var n: usize = 0;
+        for (ranges) |rg| n += s.dropVersions(&rg.id, rg.lo, rg.hi);
+        s.pruned_objects_ckpt = @max(s.pruned_objects_ckpt, ckpt);
+        return n;
+    }
+
+    /// `prune_checkpoints` of the checkpoints up to `ckpt`: drops the data, effects and events
+    /// of `digests`, durably, and moves the HighestPruned watermark.
+    pub fn pruneTxs(s: *ExecStore, ckpt: u64, digests: []const Id) Error!void {
+        s.wmu.lockUncancelable(s.io);
+        defer s.wmu.unlock(s.io);
+        var w: std.ArrayList(u8) = .empty;
+        defer w.deinit(s.gpa);
+        try w.append(s.gpa, tag_prune);
+        try w.append(s.gpa, prune_txs);
+        try putInt(s.gpa, &w, u64, ckpt);
+        try putInt(s.gpa, &w, u32, @intCast(digests.len));
+        for (digests) |d| try w.appendSlice(s.gpa, &d);
+        try s.append(w.items);
+        s.dead_bytes += 8 + w.items.len;
+        s.lock.lock();
+        defer s.lock.unlock();
+        for (digests) |d| if (s.txs.fetchRemove(d)) |kv| {
+            const x = kv.value;
+            s.dead_bytes += x.td_bcs.len + x.effects_bcs.len + (if (x.events_bcs) |e| e.len else 0) + (if (x.ssd_bcs) |b| b.len else 0);
+        };
+        s.pruned_txs_ckpt = @max(s.pruned_txs_ckpt orelse 0, ckpt);
+    }
+
+    pub fn highestPrunedObjects(s: *ExecStore) u64 {
+        s.lock.lock();
+        defer s.lock.unlock();
+        return s.pruned_objects_ckpt;
+    }
+
+    pub fn highestPrunedTxs(s: *ExecStore) ?u64 {
+        s.lock.lock();
+        defer s.lock.unlock();
+        return s.pruned_txs_ckpt;
+    }
+
+    /// Gives the disk of pruned bytes back while the store is open (sui-core: RocksDB compaction
+    /// and `compact_next_sst_file`, no restart): when a quarter or more of the log is dead,
+    /// rewrites it (`compact`) and appends to the new file from then on. Readers are unaffected
+    /// (they read the indexes, which stay as they are). Returns the sizes before and after, or
+    /// null when nothing was done.
+    pub fn reclaim(s: *ExecStore) !?[2]u64 {
+        s.wmu.lockUncancelable(s.io);
+        defer s.wmu.unlock(s.io);
+        if (s.file == null or s.dead_bytes == 0 or s.dead_bytes * 4 < s.end) return null;
+        const before = s.end;
+        const img = try s.compact();
+        // the old handle is the replaced file; the new one was open before the rename
+        s.file.?.close(s.io);
+        s.file = img.file;
+        s.end = img.len;
+        s.dead_bytes = 0;
+        return .{ before, img.len };
+    }
+
+    /// Rewrites the log with what the indexes hold (no prune records, no dropped bytes): every
+    /// executed transaction without objects, the keys, the objects and removals, the watermarks.
+    /// Written beside the log, synced, renamed over it; returns the new file, still open, and
+    /// its length. The caller holds `wmu` or has no other thread yet (`open`): the indexes only
+    /// change under `wmu`, so they are read here without `lock`.
+    fn compact(s: *ExecStore) !struct { file: Io.File, len: u64 } {
+        const dir = try std.fs.path.join(s.gpa, &.{ s.db, "validator", "exec" });
+        defer s.gpa.free(dir);
+        const path = try std.fs.path.join(s.gpa, &.{ dir, "exec.log" });
+        defer s.gpa.free(path);
+        const tmp = try std.fs.path.join(s.gpa, &.{ dir, "exec.log.compact" });
+        defer s.gpa.free(tmp);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(s.gpa);
+        try out.appendSlice(s.gpa, magic);
+        var rec: std.ArrayList(u8) = .empty;
+        defer rec.deinit(s.gpa);
+        {
+            var it = s.txs.iterator();
+            while (it.next()) |e| {
+                rec.clearRetainingCapacity();
+                const x = e.value_ptr;
+                const p = try encodeTx(s.gpa, &.{ .digest = e.key_ptr.*, .td_bcs = x.td_bcs, .effects_bcs = x.effects_bcs, .events_bcs = x.events_bcs, .written = &.{}, .ssd_bcs = x.ssd_bcs });
+                defer s.gpa.free(p);
+                try frame(s.gpa, &out, p);
+            }
+        }
+        {
+            var it = s.keys.iterator();
+            while (it.next()) |e| {
+                var buf: [1 + 33 + 32]u8 = undefined;
+                buf[0] = tag_key;
+                buf[1..34].* = e.key_ptr.*;
+                buf[34..66].* = e.value_ptr.*;
+                try frame(s.gpa, &out, &buf);
+            }
+        }
+        {
+            // objects in records of about 64 MiB: the live versions, then the removals
+            const budget: usize = 64 << 20;
+            var objs: std.ArrayList([]const u8) = .empty;
+            defer objs.deinit(s.gpa);
+            var rems: std.ArrayList(Removed) = .empty;
+            defer rems.deinit(s.gpa);
+            var size: usize = 0;
+            var it = s.history.iterator();
+            while (it.next()) |e| {
+                for (e.value_ptr.items) |v| {
+                    if (v.kind == .live) {
+                        const raw = s.objects.get(objKey(e.key_ptr, v.version)) orelse continue;
+                        try objs.append(s.gpa, raw);
+                        size += raw.len + 4;
+                    } else {
+                        try rems.append(s.gpa, .{ .id = e.key_ptr.*, .version = v.version, .kind = v.kind });
+                        size += 41;
+                    }
+                    if (size >= budget) {
+                        try objsRecord(s.gpa, &out, &rec, objs.items, rems.items);
+                        objs.clearRetainingCapacity();
+                        rems.clearRetainingCapacity();
+                        size = 0;
+                    }
+                }
+            }
+            if (objs.items.len + rems.items.len > 0) try objsRecord(s.gpa, &out, &rec, objs.items, rems.items);
+        }
+        {
+            rec.clearRetainingCapacity();
+            try rec.append(s.gpa, tag_prune);
+            try rec.append(s.gpa, prune_marks);
+            try putInt(s.gpa, &rec, u64, s.pruned_objects_ckpt);
+            if (s.pruned_txs_ckpt) |c| {
+                try rec.append(s.gpa, 1);
+                try putInt(s.gpa, &rec, u64, c);
+            } else try rec.append(s.gpa, 0);
+            try frame(s.gpa, &out, rec.items);
+        }
+        const cwd = Io.Dir.cwd();
+        const f = try cwd.createFile(s.io, tmp, .{ .read = true, .truncate = true });
+        errdefer f.close(s.io);
+        try f.writePositionalAll(s.io, out.items, 0);
+        try f.sync(s.io);
+        try cwd.rename(tmp, cwd, path, s.io);
+        return .{ .file = f, .len = out.items.len };
+    }
+
     fn addVersion(s: *ExecStore, id: Id, v: Version) Allocator.Error!void {
         const gop = try s.history.getOrPut(s.gpa, id);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
@@ -487,6 +792,29 @@ pub const ExecStore = struct {
         try l.insert(s.gpa, i, v);
     }
 };
+
+/// Appends one framed record (length, offset-seeded checksum, payload) to a log image.
+fn frame(gpa: Allocator, out: *std.ArrayList(u8), payload: []const u8) Allocator.Error!void {
+    const len: u32 = @intCast(payload.len);
+    const at = out.items.len;
+    try putInt(gpa, out, u32, len);
+    try putInt(gpa, out, u32, checksum(at, len, payload));
+    try out.appendSlice(gpa, payload);
+}
+
+fn objsRecord(gpa: Allocator, out: *std.ArrayList(u8), rec: *std.ArrayList(u8), objs: []const []const u8, rems: []const Removed) Allocator.Error!void {
+    rec.clearRetainingCapacity();
+    try rec.append(gpa, ExecStore.tag_objs);
+    try putInt(gpa, rec, u32, @intCast(objs.len));
+    for (objs) |o| try putSlice(gpa, rec, o);
+    try putInt(gpa, rec, u32, @intCast(rems.len));
+    for (rems) |x| {
+        try rec.appendSlice(gpa, &x.id);
+        try putInt(gpa, rec, u64, x.version);
+        try rec.append(gpa, @intFromEnum(x.kind));
+    }
+    try frame(gpa, out, rec.items);
+}
 
 fn checksum(offset: u64, len: u32, payload: []const u8) u32 {
     var c = std.hash.Crc32.init();
@@ -562,7 +890,7 @@ pub fn keyBytes(key: Key) [33]u8 {
 fn encodeTx(gpa: Allocator, rec: *const TxRecord) Allocator.Error![]u8 {
     var w: std.ArrayList(u8) = .empty;
     errdefer w.deinit(gpa);
-    try w.append(gpa, ExecStore.tag_tx);
+    try w.append(gpa, if (rec.ssd_bcs != null) ExecStore.tag_tx_ssd else ExecStore.tag_tx);
     try w.appendSlice(gpa, &rec.digest);
     try putInt(gpa, &w, u32, @intCast(rec.keys.len));
     for (rec.keys) |k| try w.appendSlice(gpa, &keyBytes(k));
@@ -580,6 +908,7 @@ fn encodeTx(gpa: Allocator, rec: *const TxRecord) Allocator.Error![]u8 {
         try putInt(gpa, &w, u64, x.version);
         try w.append(gpa, @intFromEnum(x.kind));
     }
+    if (rec.ssd_bcs) |b| try putSlice(gpa, &w, b);
     return w.toOwnedSlice(gpa);
 }
 

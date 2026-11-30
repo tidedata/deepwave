@@ -36,11 +36,17 @@ pub fn sha3_256(c: *Ctx, _: []const TyArg, args: []Value) Error!Outcome {
 // ---- bcs ------------------------------------------------------------------------------------
 
 pub fn to_bytes(c: *Ctx, tys: []const TyArg, args: []Value) Error!Outcome {
+    if (!c.chargeLayout(tys[0])) return c.oog();
     const layout = tys[0].layout orelse {
         _ = c.charge(c.p("bcs_failure_cost"));
         return c.abort(abi.NFE_BCS_SERIALIZATION_FAILURE);
     };
-    _ = layout;
+    if (c.popt("bcs_per_input_abstract_unit_cost")) |per_in| {
+        // `Reference::abstract_memory_size(include_vector_size=true, traverse_references=true)`
+        // adds REFERENCE_SIZE (8) around the dereferenced value.
+        const size = 8 +| abi.abstractSize(&args[0], layout, .{ .include_vector_size = true });
+        if (!c.charge(per_in *| size)) return c.oog();
+    }
     const bytes = try types.layout.encodeAlloc(c.arena, &args[0]);
     if (!c.charge(c.p("bcs_per_byte_serialized_cost") *| @max(@as(u64, bytes.len), c.p("bcs_legacy_min_output_size_cost")))) return c.oog();
     return c.ok1Bytes(bytes);
@@ -233,11 +239,20 @@ pub fn keep_range(c: *Ctx, _: []const TyArg, args: []Value) Error!Outcome {
     return c.ok0();
 }
 
-pub fn copy_range(c: *Ctx, _: []const TyArg, args: []Value) Error!Outcome {
+pub fn copy_range(c: *Ctx, tys: []const TyArg, args: []Value) Error!Outcome {
     if (!c.charge(c.p("vector_copy_range_base_cost"))) return c.oog();
     const j = args[2].u64;
     const i = args[1].u64;
     const v = try args[0].items(c.arena);
+    if (c.popt("vector_copy_range_per_abstract_memory_unit_cost")) |per_unit| {
+        if (validRange(v.len, i, j)) {
+            const el = tys[0].traversal() orelse return Ctx.invariant();
+            const sub_l: abi.Layout = .{ .vector = el };
+            const sub_v: Value = .{ .vector = v[@intCast(i)..@intCast(j)] };
+            const size = abi.abstractSize(&sub_v, &sub_l, .{ .include_vector_size = true });
+            if (!c.charge(per_unit *| size)) return c.oog();
+        }
+    }
     if (!validRange(v.len, i, j)) return c.abort(INDEX_OUT_OF_BOUNDS);
     return c.ok1(.{ .vector = v[@intCast(i)..@intCast(j)] });
 }

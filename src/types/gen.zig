@@ -298,6 +298,7 @@ pub const EndOfEpochTransactionKind = union(enum) {
     AddressAliasStateCreate: void,
     WriteAccumulatorStorageCost: WriteAccumulatorStorageCost,
     ForwardingAddressRegistryCreate: void,
+    FreezeListCreate: void,
 };
 
 pub const Event = struct {
@@ -361,6 +362,7 @@ pub const ExecutionErrorKind = union(enum) {
     InvalidLinkage: void,
     InsufficientFundsForWithdraw: void,
     NonExclusiveWriteInputObjectModified: struct { id: ObjectID, pub const bcs_no_depth = true; },
+    TransactionExpired: void,
 };
 
 pub const ExecutionFailure = struct {
@@ -775,6 +777,7 @@ pub const WithdrawFrom = union(enum) {
     Sender: void,
     Sponsor: void,
     SenderAllowance: struct { funder: SuiAddress, allowance: ObjectID, pub const bcs_no_depth = true; },
+    FrozenAddress: struct { seized_from: SuiAddress, seize_auth: ObjectID, pub const bcs_no_depth = true; },
 };
 
 pub const WithdrawalTypeArg = union(enum) {

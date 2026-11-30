@@ -68,14 +68,29 @@ pub fn pathOnly(path: []const u8) []const u8 {
     return if (std.mem.indexOfScalar(u8, path, '?')) |q| path[0..q] else path;
 }
 
-/// `threshold_seconds` of `GET /health?threshold_seconds=N`.
-pub fn healthThreshold(path: []const u8) ?u32 {
-    const q = std.mem.indexOfScalar(u8, path, '?') orelse return null;
+/// Query parameters of `GET /health[?threshold_seconds=N&max_history_lag_seconds=M]`.
+pub const HealthQuery = struct {
+    threshold_seconds: ?u32 = null,
+    max_history_lag_seconds: ?u32 = null,
+};
+
+pub fn healthQuery(path: []const u8) HealthQuery {
+    var out: HealthQuery = .{};
+    const q = std.mem.indexOfScalar(u8, path, '?') orelse return out;
     var it = std.mem.splitScalar(u8, path[q + 1 ..], '&');
     while (it.next()) |kv| {
-        if (std.mem.startsWith(u8, kv, "threshold_seconds=")) return std.fmt.parseInt(u32, kv["threshold_seconds=".len..], 10) catch null;
+        if (std.mem.startsWith(u8, kv, "threshold_seconds=")) {
+            out.threshold_seconds = std.fmt.parseInt(u32, kv["threshold_seconds=".len..], 10) catch null;
+        } else if (std.mem.startsWith(u8, kv, "max_history_lag_seconds=")) {
+            out.max_history_lag_seconds = std.fmt.parseInt(u32, kv["max_history_lag_seconds=".len..], 10) catch null;
+        }
     }
-    return null;
+    return out;
+}
+
+/// `threshold_seconds` of `GET /health?threshold_seconds=N`.
+pub fn healthThreshold(path: []const u8) ?u32 {
+    return healthQuery(path).threshold_seconds;
 }
 
 fn num(arena: Allocator, v: u64) ![]const u8 {

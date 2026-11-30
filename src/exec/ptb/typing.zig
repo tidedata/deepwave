@@ -377,7 +377,7 @@ pub fn loadTag(p: *Ptb, at: ?usize, tag: *const types.TypeTag) Error!Ty {
 /// v3 static (env.rs `load_struct_tag`) checks the arity before loading the arguments.
 fn loadStruct(p: *Ptb, at: ?usize, st: *const types.StructTag) Error!Ty {
     const dt = try datatypeByDefining(p, &st.address.@"0", st.module.@"0", st.name.@"0");
-    const arity_first = versions.cutOf(p.cfg) != .v4;
+    const arity_first = versions.executionVersion(p.cfg) < 4;
     if (arity_first and dt.n_type_params != st.type_args.len) return tyArgFail(p, at, .arity);
     const args = try p.arena.alloc(Ty, st.type_args.len);
     for (st.type_args, args) |*a, *o| o.* = try loadTag(p, at, a);
@@ -656,6 +656,7 @@ pub fn load(p: *Ptb, srcs: []const ?ObjSource) Error!void {
                         owner = sa.funder.@"0";
                         allowance = sa.allowance.@"0".@"0";
                     },
+                    .FrozenAddress => return p.diag.unsupported("frozen address withdrawal"),
                 }
                 const ty = if (allowance == null)
                     try frameworkOf(p, "funds_accumulator", "Withdrawal", bal)
@@ -982,7 +983,7 @@ pub fn loadFunction(p: *Ptb, mc: *const types.ProgrammableMoveCall) Error!*Call 
     if (vpkg.refused != null) return p.diag.unsupported("package refused by the loader");
     // exec-history: every cut before the latest (v3 static here, the dynamic cuts through
     // versions/dynamic.zig) links a call as v3 `compute_call_linkage_` / `set_link_context`.
-    const v3 = versions.executionVersion(p.cfg) < versions.latest;
+    const v3 = versions.executionVersion(p.cfg) < 4;
     // v3: a missing module is the old VM's LINKER_ERROR from `load_module` in
     // `check_visibility_and_signature`, which `convert_vm_error` makes
     // VMVerificationOrDeserializationError (dynamic cuts; mainnet 181014257 tx[3] calls
@@ -1483,7 +1484,7 @@ fn frameworkCall(p: *Ptb, module: []const u8, name: []const u8, ty_args: []const
 /// `move_call_parameters`: the TxContext kind of parameter `pi`. exec-history: before
 /// `flexible_tx_context_positions` (v3) only the last parameter can be the implicit TxContext.
 fn paramCtxKind(p: *const Ptb, call: *const Call, t: Ty, pi: usize) TxCtxKind {
-    if (!p.cfg.feature_flags.flexible_tx_context_positions and versions.executionVersion(p.cfg) < versions.latest and pi + 1 != call.params.len) return .none;
+    if (!p.cfg.feature_flags.flexible_tx_context_positions and versions.executionVersion(p.cfg) < 4 and pi + 1 != call.params.len) return .none;
     return txContextKind(t);
 }
 
@@ -2268,7 +2269,7 @@ fn privateEntry(p: *Ptb) Error!void {
             try arg_cliques.append(a, .{ arg.idx, v.clique });
         }
         // exec-history: before `restrict_hot_or_not_entry_functions` (v3) only private counts
-        const non_public = if (versions.executionVersion(p.cfg) < versions.latest and !p.cfg.feature_flags.restrict_hot_or_not_entry_functions) (if (c.call) |call| call.visibility == .Private else false) else (if (c.call) |call| call.visibility != .Public else false);
+        const non_public = if (versions.executionVersion(p.cfg) < 4 and !p.cfg.feature_flags.restrict_hot_or_not_entry_functions) (if (c.call) |call| call.visibility == .Private else false) else (if (c.call) |call| call.visibility != .Public else false);
         // `is_entry && is_non_public && !Mode::allow_arbitrary_values()`
         if (c.call) |call| if (call.is_entry and non_public and !p.skip_checks) {
             for (arg_cliques.items) |ac| if (C.isHot(parent.items, temps.items, ac[1]))

@@ -7,10 +7,16 @@ mod denycfg;
 mod signing;
 mod validity;
 mod verifier;
+mod verifier_corpus;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: zui-truth-validity <validity|denycfg|signing|verifier> <out.txt.zst>";
+    let usage = "usage: zui-truth-validity <validity|denycfg|signing|verifier> <out.txt.zst>\n       zui-truth-validity verifier-corpus <packs dir> <out dir>";
+    if let [_, cmd, packs, out] = args.as_slice()
+        && cmd == "verifier-corpus"
+    {
+        return verifier_corpus::run(packs, out);
+    }
     let (cmd, out) = match args.as_slice() {
         [_, cmd, out] => (cmd.as_str(), out.as_str()),
         _ => anyhow::bail!(usage),

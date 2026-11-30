@@ -85,7 +85,8 @@ Leave `--live-capacity` and `--memtable-versions` unset for a restore.
 | `--sync none\|data\|full` | durability (default `data`: one fdatasync per checkpoint) |
 | `--retention-epochs N` | sui-node `num-epochs-to-retain-for-checkpoints` (default 2) |
 | `--object-retention-epochs N` | sui-node `num-epochs-to-retain` for superseded object versions (default 1) |
-| `--age-out` | free data below the retention floors by punching holes in sealed segments (default off) |
+| `--age-out [on\|off\|defer]` | free data below the retention floors by punching holes in sealed segments (default off; `edge` sets `defer`) |
+| `--reclaim on\|off` | relocate dense aged segments (such as a restored live set) once dead share reaches `ZUI_RECLAIM_DEAD_PCT` (default 50%), punching stretches as they move and deleting the segment at the end (default off; `edge` sets `on`) |
 | `--no-smooth` | prune whole epochs at once (default: smoothed over the epoch, as sui-node) |
 | `--no-compress`, `--compress-threads N` | write segments uncompressed; threads compressing chunks (default min(4, cores)) |
 | `--chunk-cache-mb N` | decoded-chunk cache (1024 MiB) |
@@ -101,7 +102,7 @@ Leave `--live-capacity` and `--memtable-versions` unset for a restore.
 | `--serve ADDR` | `sui.rpc.v2` gRPC over h2c, gRPC-web over HTTP/1.1, and `/health`, e.g. `0.0.0.0:9000` |
 | `--serve-tls ADDR`, `--serve-tls-cert FILE`, `--serve-tls-key FILE` | the same over TLS 1.3. Without a cert, a self-signed P-256 certificate for localhost |
 | `--rpc KEY=VALUE` | `grpc-timeout-ms`, `max-connection-age-secs`, `max-connection-age-grace-secs`, `subscription-watermark-interval`, `subscription-max-subscribers` |
-| `--rpc-release 1.83\|1.84\|N` | which sui-node release's protocol config fields GetEpoch lists |
+| `--rpc-release 1.83\|1.84\|1.85\|N` | which sui-node release's protocol config fields GetEpoch lists |
 | `--indexes`, `--no-indexes` | StateService indexes (owned objects, balances, dynamic fields, coin info) |
 | `--rpc-index-dir PATH`, `--ledger-history-dir PATH` | index locations (default under DIR) |
 | `--ledger-history KEY=VALUE` | ListTransactions, ListEvents and ListCheckpoints limits |

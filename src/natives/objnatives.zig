@@ -140,7 +140,9 @@ pub fn receive_impl(c: *Ctx, tys: []const TyArg, args: []Value) Error!Outcome {
     const child_id = args[1].@"struct"[0].address;
     const parent = args[0].address;
     const tag = structTag(t) orelse return Ctx.invariant();
+    if (!c.chargeLayout(t)) return c.oog();
     const layout = t.layout orelse return c.abort(E_BCS_SERIALIZATION_FAILURE_T);
+    if (!c.chargeLayout(t)) return c.oog();
     const ann = t.annotated orelse return c.abort(E_BCS_SERIALIZATION_FAILURE_T);
     const v = switch (try rt(c).receiveObject(c.arena, c.cfg, parent, child_id, version, layout, ann, tag)) {
         .err => |e| return Ctx.vmErr(e),
@@ -220,7 +222,9 @@ const Got = union(enum) { out: Outcome, loaded: objrt.Loaded, layout: *const Lay
 fn getOrFetch(c: *Ctx, t: TyArg, parent: Id, child: Id, ty_cost_per_byte: u64) Error!struct { Outcome, ?objrt.Loaded, ?*const Layout } {
     if (!c.charge(ty_cost_per_byte *| abi.typeSize(t.tag))) return .{ c.oog(), null, null };
     const tag = structTag(t) orelse return .{ Ctx.invariant(), null, null };
+    if (!c.chargeLayout(t)) return .{ c.oog(), null, null };
     const layout = t.layout orelse return .{ c.abort(E_BCS_SERIALIZATION_FAILURE), null, null };
+    if (!c.chargeLayout(t)) return .{ c.oog(), null, null };
     const ann = t.annotated orelse return .{ c.abort(E_BCS_SERIALIZATION_FAILURE), null, null };
     return switch (try rt(c).getOrFetch(c.arena, c.cfg, parent, child, layout, ann, tag)) {
         .err => |e| .{ Ctx.vmErr(e), null, null },
@@ -241,7 +245,8 @@ pub fn add_child_object(c: *Ctx, tys: []const TyArg, args: []Value) Error!Outcom
     if (!c.charge(c.p("dynamic_field_add_child_object_type_cost_per_byte") *| abi.typeSize(t.tag))) return c.oog();
     const tag = structTag(t) orelse return Ctx.invariant();
     if (!c.charge(c.p("dynamic_field_add_child_object_struct_tag_cost_per_byte") *| abi.structAbstractSize(&tag.@"struct"))) return c.oog();
-    // generate_df_type_layouts: the layout is computed and dropped (None is not an error)
+    // dynamic_field.rs: `context.type_to_type_layout(&child_ty)?;` (charges layout cost, drops layout)
+    if (!c.chargeLayout(t)) return c.oog();
     if (try rt(c).addChild(c.arena, c.cfg, parent, child_id, tag, child)) |e| return Ctx.vmErr(e);
     return c.ok0();
 }
@@ -465,6 +470,7 @@ pub fn read_setting_impl(c: *Ctx, tys: []const TyArg, args: []Value) Error!Outco
     const name = args[1].address;
     const config = args[0].address;
     const field_tag = structTag(tys[0]) orelse return Ctx.invariant();
+    if (!c.chargeLayout(tys[0])) return c.oog();
     const field_layout = tys[0].layout orelse return c.abort(2); // E_BCS_SERIALIZATION_FAILURE
     const v_walk = value_ty.traversal() orelse return Ctx.invariant();
     // Option<Value> = struct { vec: vector<Value> }

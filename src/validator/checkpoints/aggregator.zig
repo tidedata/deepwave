@@ -25,6 +25,7 @@ const iface = @import("../iface.zig");
 const messages = @import("../messages.zig");
 const create = @import("create.zig");
 const store_mod = @import("store.zig");
+const b58 = @import("serve").b58;
 
 pub const Error = error{ OutOfMemory, Io };
 
@@ -52,6 +53,48 @@ pub const Cert = struct {
     /// Serialized RoaringBitmap of signer indices (the committee's sorted order).
     bitmap: []u8,
 };
+
+/// One entry of `MultiStakeAggregator::get_all_unique_values`: a digest, who signed it, their stake.
+pub const DigestVotes = struct { digest: [32]u8, authorities: []const [96]u8, stake: u64 };
+
+/// What `check_for_split_brain` hands `diagnose_split_brain`.
+pub const SplitBrain = struct {
+    seq: u64,
+    /// BCS of the local summary.
+    summary: []const u8,
+    local_digest: [32]u8,
+    uncommitted_stake: u64,
+    /// Ordered by digest, as Rust's BTreeMap.
+    values: []const DigestVotes,
+};
+
+/// Called on the aggregation thread at every split-brain outcome; `info` lives only during the
+/// call.
+pub const SplitBrainHook = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, info: *const SplitBrain) void,
+};
+
+/// The `debug_fatal!` text of `check_for_split_brain`: the digests by stake, highest first (a
+/// stable sort of the digest-ordered map), each as `"CheckpointDigest(<base58>) (total stake: N)"`
+/// inside a `Vec<String>` Debug.
+pub fn splitBrainMessage(arena: std.mem.Allocator, info: *const SplitBrain) std.mem.Allocator.Error![]const u8 {
+    const by_stake = try arena.dupe(DigestVotes, info.values);
+    std.sort.insertion(DigestVotes, by_stake, {}, struct {
+        fn lt(_: void, x: DigestVotes, y: DigestVotes) bool {
+            return x.stake > y.stake;
+        }
+    }.lt);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.print("Split brain detected in checkpoint signature aggregation for checkpoint {d}. Remaining stake: {d}, Digests by stake: [", .{ info.seq, info.uncommitted_stake }) catch return error.OutOfMemory;
+    for (by_stake, 0..) |v, i| {
+        var b: [b58.max_len_32]u8 = undefined;
+        w.print("{s}\"CheckpointDigest({s}) (total stake: {d})\"", .{ if (i == 0) "" else ", ", b58.encode32(&b, &v.digest), v.stake }) catch return error.OutOfMemory;
+    }
+    w.writeByte(']') catch return error.OutOfMemory;
+    return out.written();
+}
 
 pub const Outcome = struct {
     cert: ?Cert = null,
@@ -176,6 +219,27 @@ pub const SignatureAggregator = struct {
         var m: u64 = 0;
         for (a.groups.items) |g| m = @max(m, g.stake);
         return m;
+    }
+
+    /// `uncommitted_stake`: the stake of the authorities that have not voted.
+    pub fn uncommittedStake(a: *const SignatureAggregator) u64 {
+        return a.committee.total_stake -% a.totalVotes();
+    }
+
+    /// `get_all_unique_values`, ordered by digest.
+    pub fn uniqueValues(a: *const SignatureAggregator, arena: std.mem.Allocator) Error![]DigestVotes {
+        const out = try arena.alloc(DigestVotes, a.groups.items.len);
+        for (a.groups.items, out) |g, *o| {
+            const names = try arena.alloc([96]u8, g.votes.items.len);
+            for (g.votes.items, names) |x, *n| n.* = a.committee.members[x.idx].name;
+            o.* = .{ .digest = g.digest, .authorities = names, .stake = g.stake };
+        }
+        std.mem.sort(DigestVotes, out, {}, struct {
+            fn lt(_: void, x: DigestVotes, y: DigestVotes) bool {
+                return std.mem.order(u8, &x.digest, &y.digest) == .lt;
+            }
+        }.lt);
+        return out;
     }
 
     /// `quorum_unreachable`: not enough uncommitted stake left for any digest to reach quorum.
@@ -362,6 +426,8 @@ pub const Aggregator = struct {
     committee: *const checkpoint.Committee,
     store: store_mod.Store,
     sink: iface.CertifiedSink,
+    /// `diagnose_split_brain` (null: split brains are only counted).
+    split_brain_hook: ?SplitBrainHook = null,
 
     lock: store_mod.SpinLock = .{},
     inbox: std.ArrayList(Vote) = .empty,
@@ -402,6 +468,14 @@ pub const Aggregator = struct {
                 if (c.* <= 1) _ = a.per_authority.remove(v.authority) else c.* -= 1;
             }
         }
+    }
+
+    /// `check_for_split_brain` after the counter: hand the votes to the diagnostics (best effort).
+    fn reportSplitBrain(a: *Aggregator, arena: std.mem.Allocator, cur: *const SignatureAggregator, h: SplitBrainHook) void {
+        const values = cur.uniqueValues(arena) catch return;
+        const summary = (a.store.builtSummary(arena, cur.seq) catch return) orelse return;
+        const info: SplitBrain = .{ .seq = cur.seq, .summary = summary, .local_digest = cur.digest, .uncommitted_stake = cur.uncommittedStake(), .values = values };
+        h.f(h.ctx, &info);
     }
 
     /// iface.CheckpointSignatureSink: a sequenced signature from a peer (or from ourselves).
@@ -545,6 +619,7 @@ pub const Aggregator = struct {
                 if (out.split_brain) {
                     a.split_brain_count += 1;
                     a.split_brain_seq = cur.seq;
+                    if (a.split_brain_hook) |h| reportSplitBrain(a, arena, cur, h);
                 }
                 if (out.remote_fork) a.remote_fork_count += 1;
                 if (out.cert) |cert| {
@@ -720,6 +795,24 @@ test "a split vote never certifies and is reported as split brain" {
     try testing.expect(o4.cert == null);
     try testing.expect(o4.split_brain);
     try testing.expect(agg.quorumUnreachable());
+
+    // what diagnose_split_brain receives, and the debug_fatal! text
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const vals = try agg.uniqueValues(ar.allocator());
+    try testing.expectEqual(@as(usize, 2), vals.len);
+    try testing.expect(std.mem.order(u8, &vals[0].digest, &vals[1].digest) == .lt);
+    for (vals) |v| {
+        try testing.expectEqual(@as(u64, 5000), v.stake);
+        try testing.expectEqual(@as(usize, 2), v.authorities.len);
+    }
+    try testing.expectEqual(@as(u64, 0), agg.uncommittedStake());
+    const info: SplitBrain = .{ .seq = 12, .summary = mine, .local_digest = agg.digest, .uncommitted_stake = 0, .values = vals };
+    const msg = try splitBrainMessage(ar.allocator(), &info);
+    var b0: [b58.max_len_32]u8 = undefined;
+    var b1: [b58.max_len_32]u8 = undefined;
+    const want = try std.fmt.allocPrint(ar.allocator(), "Split brain detected in checkpoint signature aggregation for checkpoint 12. Remaining stake: 0, Digests by stake: [\"CheckpointDigest({s}) (total stake: 5000)\", \"CheckpointDigest({s}) (total stake: 5000)\"]", .{ b58.encode32(&b0, &vals[0].digest), b58.encode32(&b1, &vals[1].digest) });
+    try testing.expectEqualStrings(want, msg);
 }
 
 test "a peer's certificate certifies the built checkpoint only when it matches and verifies" {

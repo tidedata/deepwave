@@ -150,6 +150,8 @@ pub const Run = struct {
     /// `argument_updates` / `tracked_results` do, so gas and effects are unchanged.
     track: bool = false,
     tracked: std.ArrayList(CommandResult) = .empty,
+    /// `Inputs.timings`: per-command durations (`commandsTimed`).
+    timings: ?*Timings = null,
 
     fn heap(r: *Run) vm_value.Heap {
         return r.sess.heap;
@@ -471,9 +473,58 @@ fn collectUids(arena: Allocator, v: Value, l: *const objrt.ALayout, in_uid: bool
     }
 }
 
+/// sui-types `ExecutionTiming`s of one execution, coalesced as sui-adapter's
+/// `IndexedExecutionTimings::into_coalesced`: one entry per original command index up to the
+/// last one that ran (commands injected during typing add to the command they belong to), the
+/// last entry an Abort when a command failed. Empty when no command ran.
+pub const Timings = struct {
+    /// Monotonic nanoseconds.
+    now: *const fn () u64 = monotonicNs,
+    /// Durations in nanoseconds by original command index; `ns[0..len]` are the timings.
+    ns: []u64 = &.{},
+    len: usize = 0,
+    /// `ns[len - 1]` is `ExecutionTiming::Abort`.
+    abort: bool = false,
+
+    pub fn monotonicNs() u64 {
+        var ts: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(.MONOTONIC, &ts);
+        return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    }
+
+    pub fn slice(t: *const Timings) []const u64 {
+        return t.ns[0..t.len];
+    }
+};
+
 pub fn commands(r: *Run) Error!void {
+    if (r.timings) |t| if (r.p.pt.commands.len != 0) return commandsTimed(r, t);
     for (r.p.cmds.items, 0..) |*c, ci| {
         command(r, c) catch |e| {
+            if (e == error.Fail and r.diag().fail.command == null) r.diag().fail.command = r.p.annot(ci);
+            return e;
+        };
+    }
+}
+
+/// `commands` with sui-adapter's per-command timing (`execute_inner`): one clock read per
+/// command boundary; an annotated index past the original commands counts for the last one.
+fn commandsTimed(r: *Run, t: *Timings) Error!void {
+    const n = r.p.pt.commands.len;
+    t.ns = try r.arena.alloc(u64, n);
+    @memset(t.ns, 0);
+    t.len = 0;
+    t.abort = false;
+    var prev = t.now();
+    for (r.p.cmds.items, 0..) |*c, ci| {
+        const res = command(r, c);
+        const now = t.now();
+        const idx = @min(@as(usize, r.p.annot(ci)), n - 1);
+        t.ns[idx] +|= now -| prev;
+        t.len = @max(t.len, idx + 1);
+        prev = now;
+        res catch |e| {
+            t.abort = true;
             if (e == error.Fail and r.diag().fail.command == null) r.diag().fail.command = r.p.annot(ci);
             return e;
         };
@@ -845,7 +896,7 @@ pub fn finish(r: *Run) Error!Results {
         if (isCoinTag(&st)) |ct| if (!isSui(ct)) {
             // exec-history: v3 takes `get_owner_address` only under `use_coin_party_owner`,
             // `get_address_owner_address` (address owners only) before it
-            const party_owner = versions.executionVersion(r.p.cfg) >= versions.latest or r.p.cfg.feature_flags.use_coin_party_owner;
+            const party_owner = versions.executionVersion(r.p.cfg) >= 4 or r.p.cfg.feature_flags.use_coin_party_owner;
             const oaddr: ?[32]u8 = switch (w.owner) {
                 .address => |a| a,
                 .object => |a| if (party_owner) a else null,

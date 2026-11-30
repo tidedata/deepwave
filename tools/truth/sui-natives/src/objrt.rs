@@ -117,7 +117,7 @@ const FTAB: &str = "0x2::dynamic_field::Field<u64, 0x2::table::Table<u64, u64>>"
 const FCFG: &str = "0x2::dynamic_field::Field<u64, 0x2::config::Setting<u64>>";
 
 pub(crate) fn push(g: &mut Gen, group: &str, id: impl Into<String>, pv: u64, env: ObjEnv, calls: Vec<Call>) {
-    g.items.entry(group.to_string()).or_default().push(Item { id: id.into(), pv, ctx: None, calls, env: Some(env) });
+    g.items.entry(group.to_string()).or_default().push(Item { id: id.into(), pv, chain: 0, ctx: None, calls, env: Some(env) });
 }
 
 /// P1: an address-owned input object at version 10 (root version for its children).

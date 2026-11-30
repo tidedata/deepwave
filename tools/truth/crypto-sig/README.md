@@ -13,6 +13,7 @@ source tools/env.sh
 T=$CARGO_TARGET_DIR/release/zui-truth-sig
 $T vectors  $ZUI_CORPUS/vectors/sig-vectors/upstream/wycheproof $ZUI_CORPUS/vectors/sig-vectors/vectors.jsonl
 $T uservec  $ZUI_CORPUS/vectors/sig-vectors/user.jsonl
+$T mldsavec tools/truth/crypto-sig/data $ZUI_CORPUS/vectors/sig-vectors/mldsa65.jsonl
 $T zkvec    $ZUI_CORPUS $ZUI_CORPUS/vectors/sig-corpus/aux-src $ZUI_CORPUS/vectors/sig-vectors/zk   # ~6 s
 $T corpus   $ZUI_CORPUS $ZUI_CORPUS/vectors/sig-corpus          # ~12 s on 16 threads (reads vectors/sig-corpus/aux-src/)
 $T scan     $ZUI_CORPUS                                         # survey: pinned alias versions, zkLogin txs
@@ -74,6 +75,26 @@ fields, the enum-object form of `type`, challenge encodings; plus user-signature
 MLDSA65 keys, weights, thresholds, duplicate keys, bitmaps, roaring container forms, base64 key
 forms), each with `-mut` (bit flips, truncation, extension) and `-author` (wrong author)
 variants. zkLogin signatures themselves are not generated (zk lane).
+
+## vectors/sig-vectors/mldsa65.jsonl (suite sig-vectors; PARITY G34)
+
+ML-DSA-65 as sui-types and fastcrypto-pq verify it (pure FIPS 204, empty context, over the
+Blake2b256 intent digest; keys and signatures are length-checked only). fastcrypto-pq and
+mysten-mldsa-native-rs 0.2.0 are the same at da61cd4 (1.83.1) and 0a26327 (1.84).
+
+| op | fields | compared |
+|---|---|---|
+| `mldsa65_verify` | `pk`, `msg`, `sig`, `v` (`pk:InvalidInput`, `sig:InvalidInput`, `verify:InvalidSignature`); `wy`, `ctx_len` informational | verdict |
+| `user_sig` | as in user.jsonl, `accept_mldsa65_in_multisig` both ways | verdict and address |
+
+Sources: Wycheproof `mldsa_65_verify_test.json` (210 cases, data/SOURCE; a case with a context
+is verified with the empty one, as the trait layer does), fastcrypto-pq's @noble/post-quantum
+interop vectors, and 24 seeded keys signing with seeded hedging randomness: valid, a bit flipped
+in c~, z and each hint part, hint switch-over points past omega or decreasing, unsorted indices,
+a non-zero pad, z at the norm bound, wrong key and message, key and signature lengths. User
+signatures: flag 7 single signatures (`mldsa-single`) and MultiSig / MultiSigLegacy
+(`mldsa-multisig`, `mldsa-legacy`) mixing ML-DSA-65 with Ed25519, secp256k1 and secp256r1
+members, a foreign key signing, signatures in the other kind's slot, with the usual mutations.
 
 ## vectors/sig-corpus/<seq>.jsonl.zst (suite sig-corpus)
 

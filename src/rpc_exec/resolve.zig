@@ -797,6 +797,8 @@ fn parseFunds(arena: Allocator, msg: []const u8) DecodeError!union(enum) { ok: t
     var source: u64 = 0;
     var funder: []const u8 = "";
     var allowance: []const u8 = "";
+    var seized_from: []const u8 = "";
+    var seize_auth: []const u8 = "";
     var r = proto.Reader.init(msg);
     while (try r.next()) |f| switch (f.number) {
         1 => amount = try proto.Reader.varintOf(f),
@@ -804,6 +806,8 @@ fn parseFunds(arena: Allocator, msg: []const u8) DecodeError!union(enum) { ok: t
         3 => source = try proto.Reader.varintOf(f),
         4 => funder = try proto.Reader.stringOf(f),
         5 => allowance = try proto.Reader.stringOf(f),
+        6 => seized_from = try proto.Reader.stringOf(f),
+        7 => seize_auth = try proto.Reader.stringOf(f),
         else => {},
     };
     const amt = amount orelse return .{ .err = .{ .bad = .{ .field = "amount", .description = "", .reason = .field_missing } } };
@@ -818,6 +822,10 @@ fn parseFunds(arena: Allocator, msg: []const u8) DecodeError!union(enum) { ok: t
         3 => .{ .SenderAllowance = .{
             .funder = .{ .@"0" = parseSuiAddress(funder) orelse return .{ .err = .{ .bad = .{ .field = "funder", .description = "invalid funder: " ++ sui_address_parse_error, .reason = .field_invalid } } } },
             .allowance = .{ .@"0" = .{ .@"0" = parseObjectId(allowance) orelse return .{ .err = .{ .bad = .{ .field = "allowance", .description = "invalid allowance: " ++ object_id_parse_error, .reason = .field_invalid } } } } },
+        } },
+        4 => .{ .FrozenAddress = .{
+            .seized_from = .{ .@"0" = parseSuiAddress(seized_from) orelse return .{ .err = .{ .bad = .{ .field = "seized_from", .description = "invalid seized_from: " ++ sui_address_parse_error, .reason = .field_invalid } } } },
+            .seize_auth = .{ .@"0" = .{ .@"0" = parseObjectId(seize_auth) orelse return .{ .err = .{ .bad = .{ .field = "seize_auth", .description = "invalid seize_auth: " ++ object_id_parse_error, .reason = .field_invalid } } } } },
         } },
         else => .Sender,
     };
@@ -1081,7 +1089,7 @@ fn resolveArg(arena: Allocator, state: State, pkgs: *Pkgs, uses: *const ArgUses,
     };
     const raw = state.latest(&id) orelse return .{ .err = (try notFound(arena, &id)).err };
     const v = ObjectView.parse(raw) catch return .{ .err = (try notFound(arena, &id)).err };
-    if (kind == 3) return shared(arena, pkgs, uses, commands, idx, raw, &v);
+    if (kind == 3) return shared(arena, pkgs, uses, commands, idx, raw, &v, statedSharedMutability(in));
     if (kind == 2 or kind == 4) {
         return switch (try checkRef(arena, raw, &v, in.version, digest)) {
             .ok => |r| .{ .ok = .{ .Object = if (kind == 2) .{ .ImmOrOwnedObject = r } else .{ .Receiving = r } } },
@@ -1105,7 +1113,7 @@ fn resolveArg(arena: Allocator, state: State, pkgs: *Pkgs, uses: *const ArgUses,
             .err => |e| .{ .err = e },
         },
         1 => .{ .err = .{ .status = .{ .code = code_invalid_argument, .message = try std.fmt.allocPrint(arena, "object {s} is object owned and cannot be used as an input", .{checks.hex(&id).s()}) } } },
-        else => shared(arena, pkgs, uses, commands, idx, raw, &v),
+        else => shared(arena, pkgs, uses, commands, idx, raw, &v, null),
     };
 }
 
@@ -1142,35 +1150,54 @@ fn invalidInput() ArgResult {
     return .{ .err = .{ .status = .{ .code = code_invalid_argument, .message = "invalid unresolved input argument" } } };
 }
 
+/// `stated_shared_mutability` (sui-rpc-api PR #28721): `mutability` enum takes precedence over
+/// the legacy `mutable` bool.
+fn statedSharedMutability(in: *const PInput) ?types.SharedObjectMutability {
+    return switch (in.mutability orelse 0) {
+        1 => .Immutable,
+        2 => .Mutable,
+        3 => .NonExclusiveWrite,
+        else => if (in.mutable) |m| (if (m) .Mutable else .Immutable) else null,
+    };
+}
+
 /// `resolve_shared_input_with_object`.
-fn shared(arena: Allocator, pkgs: *Pkgs, uses: *const ArgUses, commands: []const types.Command, idx: usize, raw: []const u8, v: *const ObjectView) Allocator.Error!ArgResult {
+fn shared(arena: Allocator, pkgs: *Pkgs, uses: *const ArgUses, commands: []const types.Command, idx: usize, raw: []const u8, v: *const ObjectView, stated_mutability: ?types.SharedObjectMutability) Allocator.Error!ArgResult {
     const owner = bcs.decode(types.Owner, arena, raw[v.owner_at..v.prev_tx_at]) catch return .{ .err = .{ .status = .{ .code = code_internal, .message = "invalid owner" } } };
     const isv: u64 = switch (owner) {
         .Shared => |s| s.initial_shared_version.@"0",
         .ConsensusAddressOwner => |c| c.start_version.@"0",
+        .Party => |p| p.start_version.@"0",
         else => return .{ .err = .{ .status = .{ .code = code_invalid_argument, .message = try std.fmt.allocPrint(arena, "object {s} is not a shared or consensus object", .{checks.hex(&v.id).s()}) } } },
     };
-    var mutable = false;
-    for (uses.of(idx)) |u| {
-        const c = &commands[u.cmd];
-        switch (c.*) {
-            .MoveCall => |*m| if (u.pos) |pos| {
-                const t = switch (try pkgs.param(m, pos)) {
-                    .ok => |t| t,
-                    .err => |e| return .{ .err = e },
-                };
-                const n = t.tok[0];
-                if (n.tag == .MutableReference or n.tag == .Datatype or n.tag == .DatatypeInstantiation or n.tag == .TypeParameter) mutable = true;
-            },
-            .SplitCoins, .MergeCoins, .MakeMoveVec => mutable = true,
-            else => {},
+    const mutability: types.SharedObjectMutability = if (stated_mutability) |m| m else blk: {
+        var mutable = false;
+        for (uses.of(idx)) |u| {
+            const c = &commands[u.cmd];
+            switch (c.*) {
+                .MoveCall => |*m| if (u.pos) |pos| {
+                    const t = switch (try pkgs.param(m, pos)) {
+                        .ok => |t| t,
+                        .err => |e| return .{ .err = e },
+                    };
+                    const n = t.tok[0];
+                    if (n.tag == .MutableReference or n.tag == .Datatype or n.tag == .DatatypeInstantiation or n.tag == .TypeParameter) mutable = true;
+                },
+                .SplitCoins, .MergeCoins, .MakeMoveVec => mutable = true,
+                // `null` is the recipient address; non-null is a transferred object by value.
+                .TransferObjects => if (u.pos != null) {
+                    mutable = true;
+                },
+                else => {},
+            }
+            if (mutable) break;
         }
-        if (mutable) break;
-    }
+        break :blk if (mutable) .Mutable else .Immutable;
+    };
     return .{ .ok = .{ .Object = .{ .SharedObject = .{
         .id = .{ .@"0" = .{ .@"0" = v.id } },
         .initial_shared_version = .{ .@"0" = isv },
-        .mutability = if (mutable) .Mutable else .Immutable,
+        .mutability = mutability,
     } } } };
 }
 

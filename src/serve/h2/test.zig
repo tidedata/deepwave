@@ -142,6 +142,59 @@ test "unary echo, trailers-only error, unimplemented" {
     try testing.expect(std.mem.indexOf(u8, frames.items[0].payload, "\x0b" ++ "grpc-status\x0212") != null);
 }
 
+fn before(hay: []const u8, a: []const u8, b: []const u8) bool {
+    const i = std.mem.indexOf(u8, hay, a) orelse return false;
+    const j = std.mem.indexOf(u8, hay, b) orelse return false;
+    return i < j;
+}
+
+test "grpc_only (validator port): grpc-path-req then date, no full node headers" {
+    // Mysten 1.84 validator (zui-truth-valapi ZUI_VALAPI_HEADERS=1): `content-type,
+    // grpc-path-req: /sui.validator.Validator/ValidatorHealth, date`; trailers-only:
+    // `content-type, grpc-status, grpc-message, grpc-path-req, date`
+    var echo: Echo = .{};
+    var c = try h2.Conn.init(testing.allocator, .{ .grpc_only = true }, .{ .ctx = &echo, .call = Echo.call, .method = Echo.method });
+    defer c.deinit();
+    try open(&c);
+    var in: std.ArrayList(u8) = .empty;
+    defer in.deinit(testing.allocator);
+    var hb: std.ArrayList(u8) = .empty;
+    defer hb.deinit(testing.allocator);
+    var frames: std.ArrayList(Out) = .empty;
+    defer frames.deinit(testing.allocator);
+    const path_hdr = "\x0dgrpc-path-req\x07/t/Echo";
+
+    try requestHeaders(&hb, "/t/Echo");
+    try frame(&in, 1, 4, 1, hb.items);
+    try frame(&in, 0, 1, 1, &.{ 0, 0, 0, 0, 1, 'a' });
+    try c.feed(in.items);
+    try parseOut(c.pending(), &frames);
+    var head: ?[]const u8 = null;
+    for (frames.items) |f| if (f.t == 1 and f.sid == 1 and f.flags & 1 == 0) {
+        head = f.payload;
+    };
+    const h = head.?;
+    try testing.expect(before(h, "content-type", path_hdr));
+    try testing.expect(before(h, path_hdr, "\x04date"));
+    for ([_][]const u8{ "x-sui", "access-control", "server-timing", "vary" }) |n|
+        try testing.expect(std.mem.indexOf(u8, h, n) == null);
+    c.consumed(c.pending().len);
+
+    in.clearRetainingCapacity();
+    hb.clearRetainingCapacity();
+    frames.clearRetainingCapacity();
+    try requestHeaders(&hb, "/t/Fail");
+    try frame(&in, 1, 4, 3, hb.items);
+    try frame(&in, 0, 1, 3, &.{ 0, 0, 0, 0, 0 });
+    try c.feed(in.items);
+    try parseOut(c.pending(), &frames);
+    const t = frames.items[frames.items.len - 1].payload;
+    try testing.expect(before(t, "grpc-status", "grpc-message"));
+    try testing.expect(before(t, "grpc-message", "\x0dgrpc-path-req\x07/t/Fail"));
+    try testing.expect(before(t, "grpc-path-req", "\x04date"));
+    try testing.expect(std.mem.indexOf(u8, t, "x-sui") == null);
+}
+
 test "large response waits for WINDOW_UPDATE and splits at the frame size" {
     const big = try testing.allocator.alloc(u8, 200_000);
     defer testing.allocator.free(big);

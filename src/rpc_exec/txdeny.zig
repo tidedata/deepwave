@@ -329,7 +329,7 @@ fn writeIdList(w: *std.Io.Writer, l: []const Id, ind: usize) !void {
     try w.writeByte(']');
 }
 
-fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
+pub fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
     for (s) |ch| switch (ch) {
         '"' => try w.writeAll("\\\""),
@@ -345,7 +345,7 @@ fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
 }
 
-fn writeRules(w: *std.Io.Writer, r: *const Rules, ind: usize) !void {
+pub fn writeRules(w: *std.Io.Writer, r: *const Rules, ind: usize) !void {
     const in = ind + 2;
     try w.writeAll("{\n");
     try pad(w, in);

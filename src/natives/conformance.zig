@@ -484,13 +484,22 @@ fn checkResults(c: *harness.Check, a: std.mem.Allocator, want: J, rt: *abi.Objec
     c.eql("settlement output", jU64(settle[1]), r.settlement_output_sui);
 }
 
+/// An item's `"chain"`: absent is mainnet (every file before the off-mainnet groups); "testnet";
+/// "devnet" is Rust's `Chain::Unknown`, whose protocol config the devnet-only features follow.
+fn chainOf(j: ?J) protocol.Chain {
+    const s = (j orelse return .mainnet).string;
+    if (std.mem.eql(u8, s, "testnet")) return .testnet;
+    if (std.mem.eql(u8, s, "devnet")) return .unknown;
+    return .mainnet;
+}
+
 fn runItem(w: *harness.Ctx, genesis: *Genesis, line: []const u8) !void {
     const a = w.scratch();
     const d = try std.json.parseFromSliceLeaky(J, a, line, .{});
     const id = d.object.get("id").?.string;
     if (!w.selected(id)) return;
     const pv = jU64(d.object.get("pv").?);
-    const cfg = protocol.get(pv, .mainnet) catch return w.fail(id, "protocol version {d}", .{pv});
+    const cfg = protocol.get(pv, chainOf(d.object.get("chain"))) catch return w.fail(id, "protocol version {d}", .{pv});
     var tx = try txFrom(d.object.get("ctx").?);
     var rt: abi.ObjectRuntime = .{ .epoch = tx.epoch };
     if (d.object.get("env")) |e| try (try loadEnv(a, e, genesis)).runtime(a, &rt);
@@ -593,7 +602,7 @@ const BenchCall = struct {
     write: ?struct { layout: *const abi.Layout, bytes: []u8 } = null,
 };
 
-const BenchItem = struct { calls: []BenchCall, pv: u64, tx: abi.TxContext, env: ?Env };
+const BenchItem = struct { calls: []BenchCall, pv: u64, chain: protocol.Chain = .mainnet, tx: abi.TxContext, env: ?Env };
 
 const BenchState = struct {
     items: []BenchItem,
@@ -629,7 +638,7 @@ fn benchPass(s: *BenchState) !void {
         var tx = it.tx;
         var rt: abi.ObjectRuntime = .{ .epoch = tx.epoch };
         if (it.env) |*e| try e.runtime(a, &rt);
-        const cfg = protocol.get(it.pv, .mainnet) catch unreachable;
+        const cfg = protocol.get(it.pv, it.chain) catch unreachable;
         var nc = abi.Ctx.init(a, cfg, 0, &tx, &rt);
         for (it.calls) |*cl| {
             const args = try a.alloc(abi.Value, cl.bytes.len);
@@ -673,7 +682,7 @@ fn benchNatives(ctx: *harness.Ctx) !void {
                 for (calls, cj) |*c, j| c.* = try prepareBench(ka, j);
                 n_calls += cj.len;
                 const env: ?Env = if (d.object.get("env")) |e| try loadEnv(ka, e, &genesis) else null;
-                try items.append(ka, .{ .calls = calls, .pv = jU64(d.object.get("pv").?), .tx = try txFrom(d.object.get("ctx").?), .env = env });
+                try items.append(ka, .{ .calls = calls, .pv = jU64(d.object.get("pv").?), .chain = chainOf(d.object.get("chain")), .tx = try txFrom(d.object.get("ctx").?), .env = env });
             }
         }
         if (n_calls == 0) continue;
@@ -690,12 +699,12 @@ fn benchBody(ctx: *harness.Ctx, ka: std.mem.Allocator, scratch: *std.heap.ArenaA
     for (items) |*it| for (it.calls) |*cl| {
         const args = try ka.alloc(abi.Value, cl.bytes.len);
         for (args, cl.layouts, cl.bytes) |*v, l, b| v.* = try types.layout.decodePacked(ka, l, b);
-        try bs.calls.append(ka, .{ .call = cl, .args = args, .pv = it.pv, .tx = it.tx });
+        try bs.calls.append(ka, .{ .call = cl, .args = args, .pv = it.pv, .chain = it.chain, .tx = it.tx });
     };
     try ctx.benchPasses(name, "call", n_calls, &bs, bodyPass);
 }
 
-const BodyCall = struct { call: *const BenchCall, args: []abi.Value, pv: u64, tx: abi.TxContext };
+const BodyCall = struct { call: *const BenchCall, args: []abi.Value, pv: u64, chain: protocol.Chain, tx: abi.TxContext };
 const BodyState = struct { calls: std.ArrayList(BodyCall), arena: *std.heap.ArenaAllocator };
 
 /// The native alone on pre-decoded arguments (these groups never write their arguments).
@@ -705,7 +714,7 @@ fn bodyPass(s: *BodyState) !void {
         const a = s.arena.allocator();
         var tx = bc.tx;
         var rt: abi.ObjectRuntime = .{ .epoch = tx.epoch };
-        const cfg = protocol.get(bc.pv, .mainnet) catch unreachable;
+        const cfg = protocol.get(bc.pv, bc.chain) catch unreachable;
         var nc = abi.Ctx.init(a, cfg, 0, &tx, &rt);
         nc.enter(bc.call.budget);
         std.mem.doNotOptimizeAway(try bc.call.f(&nc, bc.call.tys, bc.args));

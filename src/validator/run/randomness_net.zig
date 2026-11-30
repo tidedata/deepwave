@@ -332,6 +332,35 @@ pub const RandomnessNet = struct {
         return .{ .status = status };
     }
 
+    /// Admin port (sui-node admin.rs randomness routes, through the event loop's lock).
+    pub fn adminPartials(self: *RandomnessNet, arena: Allocator, round: u64) ![]u8 {
+        self.lock();
+        defer self.unlock();
+        return self.collector.adminPartials(arena, round);
+    }
+
+    /// Committee index of an AuthorityName (`authority_info`), or null.
+    pub fn indexOfName(self: *const RandomnessNet, name: *const [96]u8) ?u16 {
+        for (self.opts.peers) |p| if (std.mem.eql(u8, &p.name, name)) return p.index;
+        return null;
+    }
+
+    pub fn adminInjectPartial(self: *RandomnessNet, peer: u16, round: u64, sigs: []const tbls.PartialSignature) !void {
+        self.lock();
+        defer self.unlock();
+        defer self.cv.broadcast(self.io);
+        try self.collector.adminInjectPartial(peer, round, sigs);
+        self.afterChange();
+    }
+
+    pub fn adminInjectFull(self: *RandomnessNet, round: u64, sig: group.G1P) signatures.Collector.InjectFullError!void {
+        self.lock();
+        defer self.unlock();
+        defer self.cv.broadcast(self.io);
+        try self.collector.adminInjectFull(round, sig);
+        self.afterChange();
+    }
+
     /// The aggregated signature of `round` (48 bytes) when this net holds it for `epoch`.
     pub fn fullSig(self: *RandomnessNet, epoch: u64, round: u64) ?[48]u8 {
         self.lock();

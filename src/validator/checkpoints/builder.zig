@@ -27,6 +27,13 @@ const create = @import("create.zig");
 const store_mod = @import("store.zig");
 const state_acc = @import("state_acc.zig");
 const output_mod = @import("output.zig");
+const fork_dump = @import("fork_dump.zig");
+const log = std.log.scoped(.checkpoint_builder);
+
+/// Rust's error!/fatal! texts at error level (warn in unit tests, which fail on logged errors).
+fn forkLog(comptime fmt: []const u8, args: anytype) void {
+    if (@import("builtin").is_test) log.warn(fmt, args) else log.err(fmt, args);
+}
 
 pub const Error = error{
     /// Effects or digests are not there yet: call again later. Nothing was written.
@@ -356,17 +363,22 @@ pub const Builder = struct {
 
         // 5: write. A re-derived checkpoint must equal what was built before.
         const seq = details.checkpoint_seq;
-        // A certified digest that differs from ours is a fork. `last_built` is not advanced, so
-        // the check repeats on every retry (sticky) and nothing is built on top of the fork.
-        if (b.store.certifiedDigest(seq)) |cd| {
-            if (!std.mem.eql(u8, &cd, &created.summary_digest)) {
-                b.store.recordFork(seq, created.summary_digest, cd);
-                return error.Fork;
-            }
-        }
+        // A re-derived sequence that differs from what was built before, or a certified digest
+        // that differs from ours, is a fork (`write_checkpoints`, then `check_for_checkpoint_fork`,
+        // with their texts). `last_built` is not advanced, so the check repeats on every retry
+        // (sticky) and nothing is built on top of the fork.
         if (b.store.locallyComputedDigest(seq)) |prev| {
             if (!std.mem.eql(u8, &prev, &created.summary_digest)) {
                 b.store.recordFork(seq, prev, null);
+                if (fork_dump.previouslyBuiltText(arena, seq, &prev, &created.summary_digest)) |t| forkLog("{s}", .{t}) else |_| {}
+                return error.Fork;
+            }
+        }
+        if (b.store.certifiedDigest(seq)) |cd| {
+            if (!std.mem.eql(u8, &cd, &created.summary_digest)) {
+                b.logLocalFork(arena, seq, &created);
+                b.store.recordFork(seq, created.summary_digest, cd);
+                forkLog("Local checkpoint fork detected for sequence number: {d}", .{seq});
                 return error.Fork;
             }
         }
@@ -393,6 +405,20 @@ pub const Builder = struct {
             .contents_bcs = created.contents_bcs,
             .num_txs = created.num_txs,
         };
+    }
+
+    /// `check_for_checkpoint_fork`'s error!: the certified summary and its contents (looked up by
+    /// its content digest; Rust has just stored the local ones, so a shared digest finds them)
+    /// against the local summary and contents.
+    fn logLocalFork(b: *Builder, arena: std.mem.Allocator, seq: u64, created: anytype) void {
+        const cert = (b.store.certifiedBytes(arena, seq) catch null) orelse return;
+        const vs = fork_dump.summaryOfCertified(arena, cert) catch return;
+        const vsum = bcs.decode(types.CheckpointSummary, arena, vs) catch return;
+        const vdig = vsum.content_digest.@"0".@"0";
+        const local_cdig = types.digest.checkpointContentsDigest(created.contents_bcs);
+        const vc: ?[]const u8 = if (std.mem.eql(u8, &vdig, &local_cdig)) created.contents_bcs else b.store.contentsByDigest(arena, vdig) catch null;
+        const t = fork_dump.localForkTextOpt(arena, vs, vc, created.summary_bcs, created.contents_bcs) catch return;
+        forkLog("{s}", .{t});
     }
 
     /// The transactions of `AuthorityState::create_and_execute_advance_epoch_tx`'s observation

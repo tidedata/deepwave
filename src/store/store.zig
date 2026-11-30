@@ -249,6 +249,31 @@ pub const Config = struct {
     /// no read-ahead before a step, and one live-table lookup per object record under `age_mu`.
     /// Either way the same records become holes and the same bytes are written.
     age_serial: bool = false,
+    /// Reclaim (`relocStep`, lane ager-reclaim-live): an aged compressed segment that segment
+    /// cleaning leaves because it is dense (the restored live set) is relocated in place of
+    /// being kept forever. Its live records are copied into the current segment a slice at a
+    /// time; once a durable live-table flush names the copies, the swept stretch becomes holes
+    /// through the ager's rewrite (sidecar, age log, punch after the grace period), so the disk
+    /// the copies take is given back as they are written; when the sweep is done and no link
+    /// in the object window can name a record left in it, the segment is deleted.
+    reclaim: bool = false,
+    /// A segment is relocated only when at least this share (percent) of its non-hole record
+    /// bytes is dead (estimated from `reclaim_sample_chunks` chunks and the live count). A
+    /// segment the ager has already punched is mostly live and relocating it frees little for
+    /// a full copy of its live set; without this bar the relocated live set would be copied
+    /// again every time the segment it landed in aged out. 0: every dense aged segment.
+    reclaim_dead_pct: u64 = 50,
+    reclaim_sample_chunks: u32 = 32,
+    /// Logical bytes swept between two punches (each waits for a live-table flush).
+    reclaim_stretch_bytes: u64 = 256 << 20,
+    /// Records one step judges at most (each costs a live-table lookup, a random read on a cold
+    /// table), and records per second over all steps (0: no cap). The node's cleaning pace
+    /// (a share of the writer's idle time) bounds the steps' time on top.
+    reclaim_step_records: u32 = 2048,
+    reclaim_rps: u64 = 1000,
+    /// Locations a stretch keeps (restored versions a link in the object window still reads):
+    /// past this many the stretch ends at the next group (bounds memory).
+    reclaim_keep_max: u64 = 1 << 18,
 };
 
 pub const ObjKey = struct { id: [32]u8, version: u64 };
@@ -341,8 +366,78 @@ pub const PruneReport = struct {
     /// history window still names them (their bytes are counted in `bytes_carried`).
     versions_carried: u64 = 0,
     ns: u64 = 0,
+    /// Reclaim (`relocStep`): live objects and tombstones copied out of a dense aged segment
+    /// and their record bytes, logical bytes of it turned into holes, segments deleted.
+    reloc_objects: u64 = 0,
+    reloc_bytes: u64 = 0,
+    reloc_punched: u64 = 0,
+    reloc_segments: u64 = 0,
     /// cleanStep: nothing to do.
     idle: bool = false,
+};
+
+/// A swept stretch of a reclaim target: `[lo, hi)` of segment `e`, punched once the live
+/// table is durable at generation `need_gen`; `keep` (sorted) are the records that stay.
+const RelocRange = struct { e: u64, lo: u64, hi: u64, keep: []u64, need_gen: u64 };
+
+/// Reclaim of a dense aged segment (`Store.relocStep`), writer-owned.
+const Reloc = struct {
+    /// The target (null: none), the next group to sweep, the group being swept (a copy) and
+    /// the next record in it.
+    e: ?u64 = null,
+    off: u64 = 0,
+    g: std.ArrayList(u8) = .empty,
+    loaded: bool = false,
+    glen: u64 = 0,
+    commit_off: u64 = 0,
+    p: u64 = 0,
+    /// The open stretch: its start and the records it keeps.
+    lo: u64 = 0,
+    keep: std.ArrayList(u64) = .empty,
+    /// Swept stretches waiting for their punch, oldest first, and the punch's next group.
+    pend: std.ArrayList(RelocRange) = .empty,
+    pc: u64 = 0,
+    /// The epoch the sweep reached the segment's end in: the segment goes once no link of an
+    /// epoch up to it is in the (durable) object window.
+    done_epoch: ?u64 = null,
+    /// A reclaim in progress at open (`index/<e>.rlc`): resumed without the dead-share bar.
+    resume_e: ?u64 = null,
+    resume_off: u64 = 0,
+    /// Next slot of the two-slot `index/<e>.rlc` mark file (ping-pong so a crash during
+    /// `relocMark` leaves the previous mark intact).
+    mark_slot: u1 = 0,
+    /// Rate cap: records the steps may still judge, and when that was last topped up.
+    tokens: u64 = 0,
+    tok_ns: u64 = 0,
+    /// The target's estimated dead share (percent) when it was chosen.
+    dead_pct: u64 = 0,
+    /// Totals since open (read by the node's retention line).
+    objects: std.atomic.Value(u64) = .init(0),
+    bytes: std.atomic.Value(u64) = .init(0),
+    punched: std.atomic.Value(u64) = .init(0),
+    segments: std.atomic.Value(u64) = .init(0),
+
+    fn clearTarget(r: *Reloc, gpa: std.mem.Allocator) void {
+        for (r.pend.items) |x| gpa.free(x.keep);
+        r.pend.clearRetainingCapacity();
+        r.keep.clearRetainingCapacity();
+        r.g.clearAndFree(gpa);
+        r.e = null;
+        r.off = 0;
+        r.loaded = false;
+        r.p = 0;
+        r.lo = 0;
+        r.pc = 0;
+        r.done_epoch = null;
+        r.dead_pct = 0;
+    }
+
+    fn deinit(r: *Reloc, gpa: std.mem.Allocator) void {
+        for (r.pend.items) |x| gpa.free(x.keep);
+        r.pend.deinit(gpa);
+        r.keep.deinit(gpa);
+        r.g.deinit(gpa);
+    }
 };
 
 const Clean = struct {
@@ -895,6 +990,9 @@ const Ager = struct {
     set_kept: u64 = 0,
     maybe: std.ArrayList(u64) = .empty,
     total: std.ArrayList(u64) = .empty,
+    /// Set by the writer around a reclaim punch (`relocPunch`, under `age_mu`): records of
+    /// this range are judged by the writer's sweep (`relocDrop`), not by the ager's rule.
+    reloc: ?*const RelocRange = null,
 
     fn deinit(a: *Ager, gpa: std.mem.Allocator) void {
         a.warm.deinit(gpa);
@@ -1373,6 +1471,8 @@ pub const Store = struct {
     /// only). Their slots stay published for live-table reads; they have no runs.
     aged: std.ArrayList(u64) = .empty,
     clean: Clean = .{},
+    /// Reclaim of a dense aged segment (`relocStep`).
+    rl: Reloc = .{},
     has_segment: bool = false,
     cur_epoch: u64 = 0,
     /// Append offset in the current segment (block aligned).
@@ -1740,6 +1840,7 @@ pub const Store = struct {
         s.ager.pending.deinit(gpa, s.backend, false);
         s.ager.deinit(gpa);
         gpa.free(s.clean.counts);
+        s.rl.deinit(gpa);
         gpa.free(s.buf);
         gpa.free(s.segs);
         gpa.free(s.ep_ring);
@@ -2134,6 +2235,64 @@ pub const Store = struct {
         if (s.backend.exists(sideName(&nb, e))) try s.backend.remove(sideName(&nb, e));
         if (s.backend.exists(ageName(&nb, e))) try s.backend.remove(ageName(&nb, e));
         if (s.backend.exists(zdName(&nb, e))) try s.backend.remove(zdName(&nb, e));
+        if (s.backend.exists(rlcName(&nb, e))) try s.backend.remove(rlcName(&nb, e));
+    }
+
+    /// `index/<e>.rlc`: a reclaim of aged segment `e` is in progress and has punched everything
+    /// before `off` (`relocMark`). Older builds ignore the file (an unknown name in index/).
+    fn rlcName(buf: []u8, e: u64) []const u8 {
+        return std.fmt.bufPrint(buf, "index/{d:0>8}.rlc", .{e}) catch unreachable;
+    }
+
+    const RlcFile = extern struct {
+        magic: [8]u8 = "ZUIRLC01".*,
+        epoch: u64,
+        off: u64,
+        sum: u64 = 0,
+
+        fn calc(f: RlcFile, seed: u64) u64 {
+            var c = f;
+            c.sum = 0;
+            return cs.hash(seed ^ 0x726c63, std.mem.asBytes(&c));
+        }
+    };
+
+    /// Writes the reclaim mark of segment `e` to the alternating slot (synced; a torn write
+    /// leaves the other slot intact, so a crash never loses the mark of a reclaim in progress).
+    fn relocMark(s: *Store, e: u64, off: u64) Error!void {
+        var nb: [64]u8 = undefined;
+        const name = rlcName(&nb, e);
+        const created = !s.backend.exists(name);
+        const f = try s.backend.openFile(name, true);
+        defer s.backend.closeFile(f);
+        var m: RlcFile = .{ .epoch = e, .off = off };
+        m.sum = m.calc(s.seed);
+        const slot: u64 = s.rl.mark_slot;
+        s.rl.mark_slot ^= 1;
+        try s.backend.write(f, slot * @sizeOf(RlcFile), std.mem.asBytes(&m));
+        try s.backend.sync(f);
+        if (created) try s.backend.syncDir();
+    }
+
+    const RelocMark = struct { off: u64, next_slot: u1 };
+
+    /// Open: the highest intact reclaim mark of an aged segment across its two slots, if any.
+    fn relocReadMark(s: *Store, e: u64) ?RelocMark {
+        var nb: [64]u8 = undefined;
+        const name = rlcName(&nb, e);
+        if (!s.backend.exists(name)) return null;
+        const f = s.backend.openFile(name, false) catch return null;
+        defer s.backend.closeFile(f);
+        var best: ?RelocMark = null;
+        for (0..2) |slot| {
+            var m: RlcFile = undefined;
+            s.backend.read(f, @as(u64, slot) * @sizeOf(RlcFile), std.mem.asBytes(&m)) catch continue;
+            if (!std.mem.eql(u8, &m.magic, "ZUIRLC01") or m.epoch != e or m.sum != m.calc(s.seed)) continue;
+            if (best == null or m.off >= best.?.off) {
+                best = .{ .off = m.off, .next_slot = @as(u1, @intCast(slot)) ^ 1 };
+            }
+        }
+        return best;
     }
 
     // ------------------------------------------------------------------ compressed segments
@@ -4000,6 +4159,15 @@ pub const Store = struct {
         }
         std.mem.sort(u64, s.aged.items, {}, std.sort.asc(u64));
         s.clean.due = s.aged.items.len > 0;
+        // A reclaim the last process was in: picked up where its last punch ended.
+        for (s.aged.items) |e| if (s.relocReadMark(e)) |rm| {
+            const slot = s.slotOf(e).?;
+            if (slot.comp.load(.acquire) == null or rm.off > slot.end.load(.monotonic)) continue;
+            s.rl.resume_e = e;
+            s.rl.resume_off = rm.off;
+            s.rl.mark_slot = rm.next_slot;
+            break;
+        };
 
         // Index files: runs of retained epochs (checked below), the live table named by meta.
         const RunFile = struct { epoch: u64, run: u64 };
@@ -4033,7 +4201,7 @@ pub const Store = struct {
                             continue;
                         }
                         // A dir file, sidecar or age log whose segment is gone (deleted first).
-                        for ([_][]const u8{ ".dir", ".side", ".age", ".zd" }) |ext| if (std.mem.endsWith(u8, n, ext)) {
+                        for ([_][]const u8{ ".dir", ".side", ".age", ".zd", ".rlc" }) |ext| if (std.mem.endsWith(u8, n, ext)) {
                             const e = std.fmt.parseInt(u64, n[0 .. n.len - ext.len], 10) catch break;
                             if (std.mem.indexOfScalar(u64, segs, e) == null) try s.backend.remove(full);
                         };
@@ -4777,7 +4945,10 @@ pub const Store = struct {
             .idle => {
                 if (!s.clean.due or s.aged.items.len == 0) {
                     s.clean.due = false;
-                    rep.idle = true;
+                    // Nothing sparse to clean: a dense segment's reclaim goes on.
+                    if (s.rl.e != null) {
+                        if (!try s.relocStep(budget, deadline, &rep)) rep.idle = true;
+                    } else rep.idle = true;
                 } else {
                     s.clean.due = false;
                     try s.startCount();
@@ -4874,6 +5045,7 @@ pub const Store = struct {
         var best: ?usize = null;
         var best_ppm: u64 = std.math.maxInt(u64);
         for (s.aged.items, 0..) |e, i| {
+            if (s.rl.e == e or (s.cfg.reclaim and s.rl.resume_e == e)) continue; // being reclaimed
             const slot = s.slotOf(e) orelse continue;
             const size = @max(slot.end.load(.monotonic), 1);
             const live_b = s.clean.counts[i] *| s.cfg.clean_record_bytes;
@@ -4888,7 +5060,10 @@ pub const Store = struct {
             s.clean.target = s.aged.items[i];
             s.clean.off = 0;
             s.clean.phase = .sweep;
-        } else s.clean.phase = .idle;
+        } else {
+            s.clean.phase = .idle;
+            if (s.cfg.reclaim and s.rl.e == null) try s.relocChoose();
+        }
     }
 
     /// Writes one carried copy of `o` into the open carry batch.
@@ -5179,6 +5354,8 @@ pub const Store = struct {
         s.unpublishSlot(slot, true);
         try s.removeEpochFiles(e, n);
         try s.backend.syncDir();
+        if (s.rl.e == e) s.rl.clearTarget(s.gpa);
+        if (s.rl.resume_e == e) s.rl.resume_e = null;
         if (s.agedIndex(e)) |i| _ = s.aged.orderedRemove(i);
         if (s.clean.phase == .count) s.clean.phase = .idle;
         rep.segments_dropped += 1;
@@ -5287,6 +5464,478 @@ pub const Store = struct {
             b += slot.end.load(.monotonic);
         };
         return .{ .count = s.aged.items.len, .bytes = b };
+    }
+
+    /// Bytes the aged segments and their sidecars hold on disk (st_blocks), or null when the
+    /// ager holds its lock (writer; the caller tries again later).
+    pub fn agedDisk(s: *Store) ?u64 {
+        if (!s.age_mu.tryLock()) return null;
+        defer s.age_mu.unlock();
+        var b: u64 = 0;
+        for (s.aged.items) |e| if (s.slotOf(e)) |slot| {
+            b += s.backend.allocated(slot.fd) catch 0;
+            if (slot.comp.load(.acquire)) |c| if (c.side_fd) |f| {
+                b += s.backend.allocated(f) catch 0;
+            };
+        };
+        return b;
+    }
+
+    /// Bytes segment `e` and its sidecar hold on disk (st_blocks); null: no such segment.
+    /// Writer or a quiet store (tests, tools).
+    pub fn segmentAllocated(s: *Store, e: u64) ?u64 {
+        const slot = s.slotOf(e) orelse return null;
+        s.age_mu.lock();
+        defer s.age_mu.unlock();
+        var b: u64 = s.backend.allocated(slot.fd) catch 0;
+        if (slot.comp.load(.acquire)) |c| if (c.side_fd) |f| {
+            b += s.backend.allocated(f) catch 0;
+        };
+        return b;
+    }
+
+    // ------------------------------------------------------------------ reclaim (relocation)
+    //
+    // Segment cleaning deletes an aged segment only when its live objects fill less than a
+    // quarter of it, so the segment a snapshot restore writes (the whole live set) is kept for
+    // as long as any of it lives, and the ager can only punch the records in it that died.
+    // Reclaim relocates such a segment instead, on the writer between checkpoints, in bounded
+    // steps (`Config.reclaim*`):
+    //   1. sweep: a group at a time, a slice of records per step (each a live-table lookup):
+    //      a record the live table names is copied into the current segment (`carryRec`, the
+    //      same carried records cleaning writes; the commit points the table at the copy), a
+    //      superseded version an in-window xref names gets a historical copy, a live tombstone is
+    //      copied (so no read changes), and a superseded restored version that a link in the
+    //      (durable) object window still reads stays where it is (`keep`);
+    //   2. punch: once a live-table flush that began after a stretch's last copy is durable
+    //      (`live_gen`), nothing the table names lies in the stretch, and the ager's rewrite
+    //      turns every record of it except the kept ones into holes (`relocDrop`; checkpoint
+    //      data by the ager's own floor rule) and punches the old frames after their grace
+    //      period. So the copies' disk is given back a stretch at a time, never the whole
+    //      segment at once. `index/<e>.rlc` records how far the punches went;
+    //   3. drop: when the sweep has reached the segment's end and no link of an epoch up to
+    //      then is in the durable object window, `finishSegment` deletes it.
+    // A crash anywhere leaves a consistent store: copies are acknowledged commit groups (a
+    // replay points the table at them again); holes are made only below a durable table that
+    // no longer names them, through the ager's ordered batch; a restart sweeps again from the
+    // mark, and judging a record twice copies nothing twice (the first copy is the table's).
+
+    /// Whether aged segment `e` may be reclaimed: compressed (holes need chunks), and the
+    /// durable object floor two epochs past it (the fast-start restore image of a store
+    /// restored at `e` is no longer used then: `fast_start.findImage`).
+    fn relocEligible(s: *const Store, e: u64) bool {
+        const slot = s.slotOf(e) orelse return false;
+        if (slot.comp.load(.acquire) == null) return false;
+        const ofe = @min(s.obj_floor_epoch.load(.acquire), s.dfloors.obj_epoch.load(.acquire));
+        const oldest = @min(s.oldest_epoch.load(.acquire), s.dfloors.oldest.load(.acquire));
+        return e + 1 < ofe and e < oldest;
+    }
+
+    /// Estimated dead share (percent) of the non-hole record bytes of aged segment `e`, which
+    /// holds `live` live objects (the count pass): `reclaim_sample_chunks` chunks spread over
+    /// the segment give the object records per logical byte and their mean size. Null: nothing
+    /// could be read.
+    fn relocSample(s: *Store, e: u64, live: u64) Error!?u64 {
+        const slot = s.slotOf(e) orelse return null;
+        const c = slot.comp.load(.acquire) orelse return null;
+        const d = c.dir.load(.acquire);
+        const es = d.slice();
+        if (es.len == 0) return null;
+        const k: usize = @max(1, @min(es.len, s.cfg.reclaim_sample_chunks));
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(s.gpa);
+        var sampled: u64 = 0;
+        var recs: u64 = 0;
+        var rec_bytes: u64 = 0;
+        var other: u64 = 0;
+        for (0..k) |j| {
+            const en = es[j * es.len / k];
+            buf.clearRetainingCapacity();
+            s.chunkInto(c, en, &buf) catch |err| switch (err) {
+                error.Corrupt, error.ShortRead => continue,
+                else => return err,
+            };
+            sampled += en.ll;
+            const g = buf.items;
+            var p: usize = 0;
+            while (p + format.short_len <= g.len) {
+                const h = format.short(g[p..]);
+                const n = format.lenOf(h.kind, h.size);
+                if (n == 0 or p + n > g.len or h.kind == .commit) break;
+                switch (h.kind) {
+                    .hole => {},
+                    .object, .object_c => if (h.flags & format.flag_historical == 0) {
+                        recs += 1;
+                        rec_bytes += n;
+                    } else {
+                        other += n;
+                    },
+                    else => other += n,
+                }
+                p += n;
+            }
+        }
+        if (sampled == 0) return null;
+        const size: u128 = slot.end.load(.monotonic);
+        const nonhole: u128 = @as(u128, rec_bytes + other) * size / sampled;
+        if (nonhole == 0) return 100;
+        if (recs == 0) return if (live == 0) 100 else 0;
+        const live_bytes: u128 = @as(u128, live) * rec_bytes / recs;
+        const live_pct: u64 = @intCast(@min(100, live_bytes * 100 / nonhole));
+        return 100 - live_pct;
+    }
+
+    /// After a count pass found nothing sparse: the reclaim the last process was in, else the
+    /// oldest eligible aged segment whose dead share reaches `reclaim_dead_pct`.
+    fn relocChoose(s: *Store) Error!void {
+        const rl = &s.rl;
+        if (rl.resume_e) |e| {
+            rl.resume_e = null;
+            if (s.agedIndex(e) != null and s.relocEligible(e)) {
+                const end = s.slotOf(e).?.end.load(.monotonic);
+                return s.relocStart(e, @min(rl.resume_off, end), 0);
+            }
+        }
+        if (s.clean.counts.len != s.aged.items.len) return;
+        for (s.aged.items, 0..) |e, i| {
+            if (!s.relocEligible(e)) continue;
+            const pct = (try s.relocSample(e, s.clean.counts[i])) orelse continue;
+            if (pct < s.cfg.reclaim_dead_pct) continue;
+            rl.mark_slot = 0;
+            return s.relocStart(e, 0, pct);
+        }
+    }
+
+    fn relocStart(s: *Store, e: u64, off: u64, pct: u64) Error!void {
+        const rl = &s.rl;
+        rl.clearTarget(s.gpa);
+        rl.e = e;
+        rl.off = off;
+        rl.lo = off;
+        rl.pc = off;
+        rl.dead_pct = pct;
+        try s.relocMark(e, off);
+    }
+
+    /// One reclaim step (writer, between checkpoints): a punch of a durable stretch, then a
+    /// slice of the sweep, then the segment's deletion once it is all done. Returns whether it
+    /// did anything (false: it waits for a flush, the object floor, the rate cap or the ager's
+    /// pause).
+    fn relocStep(s: *Store, budget: u64, deadline: u64, rep: *PruneReport) Error!bool {
+        const e = s.rl.e orelse return false;
+        if (s.slotOf(e) == null or s.agedIndex(e) == null) {
+            s.rl.clearTarget(s.gpa);
+            return false;
+        }
+        var did = try s.relocPunch(@max(budget, block), deadline, rep);
+        if (did) s.rcuPoll();
+        if (!did or !pastDeadline(deadline)) {
+            if (try s.relocSweep(deadline, rep)) did = true;
+        }
+        if (s.rl.done_epoch) |de| if (s.rl.pend.items.len == 0 and !s.epochInObjWindowDurable(de)) {
+            try s.finishSegment(e, rep);
+            rep.reloc_segments += 1;
+            _ = s.rl.segments.fetchAdd(1, .monotonic);
+            s.clean.due = s.aged.items.len > 0;
+            did = true;
+        };
+        return did;
+    }
+
+    /// Sweep: judges up to `reclaim_step_records` records (and the rate cap) of the target from
+    /// where the last step stopped, copies what must outlive the segment, and closes a stretch
+    /// at a group end once it is `reclaim_stretch_bytes` long.
+    fn relocSweep(s: *Store, deadline: u64, rep: *PruneReport) Error!bool {
+        const rl = &s.rl;
+        const e = rl.e.?;
+        const slot = s.slotOf(e) orelse return false;
+        const end = slot.end.load(.acquire);
+        if (rl.done_epoch != null) return false;
+        // At most two stretches copied and not yet punched: the disk the copies take is bounded.
+        if (rl.pend.items.len >= 2) return false;
+        var allow: u64 = @max(1, s.cfg.reclaim_step_records);
+        if (s.cfg.reclaim_rps > 0) {
+            const now = clock.now();
+            const cap = @max(s.cfg.reclaim_rps, allow);
+            if (rl.tok_ns == 0) {
+                rl.tok_ns = now;
+                rl.tokens = allow;
+            } else {
+                const add = (now -| rl.tok_ns) *| s.cfg.reclaim_rps / std.time.ns_per_s;
+                if (add > 0) {
+                    rl.tokens = @min(cap, rl.tokens +| add);
+                    rl.tok_ns = now;
+                }
+            }
+            allow = @min(allow, rl.tokens);
+            if (allow == 0) return false;
+        }
+        var snap = s.snapshot();
+        defer snap.release();
+        const c1 = s.committed1.load(.monotonic);
+        const cseq = if (c1 == 0) 0 else c1 - 1;
+        var carrying = false;
+        errdefer if (carrying) s.abort(&s.batch);
+        var judged: u64 = 0;
+        var closing = false;
+        while (judged < allow) {
+            if (judged > 0 and pastDeadline(deadline)) break;
+            if (!rl.loaded) {
+                if (rl.off >= end) {
+                    closing = true;
+                    break;
+                }
+                if (slot.comp.load(.acquire)) |c| s.framesAhead(c, rl.off, @min(end, rl.off + (8 << 20)));
+                const g = (try s.groupAtE(slot, e, rl.off, end, null, false)) orelse {
+                    if (s.age_debug) s.debugGroup(slot, e, rl.off, end);
+                    return error.Corrupt;
+                };
+                rl.g.clearRetainingCapacity();
+                rl.g.appendSlice(s.gpa, g.g[0..g.len]) catch return error.OutOfMemory;
+                rl.glen = g.len;
+                rl.commit_off = g.commit_off;
+                rl.p = 0;
+                rl.loaded = true;
+            }
+            const gv = rl.g.items;
+            var q = rl.p;
+            var n: u64 = 0;
+            while (q < rl.commit_off and n < allow - judged) : (n += 1) {
+                const h = format.short(gv[q..]);
+                q += format.lenOf(h.kind, h.size);
+            }
+            s.clean.table_ahead += s.tableAhead(gv[rl.p..], q - rl.p);
+            try s.relocJudge(&snap, e, gv, rl.p, q, &carrying, cseq, rep);
+            judged += n;
+            rl.p = q;
+            if (rl.p >= rl.commit_off) {
+                rl.off += rl.glen;
+                rl.loaded = false;
+                if (rl.off - rl.lo >= s.cfg.reclaim_stretch_bytes or rl.keep.items.len >= s.cfg.reclaim_keep_max or rl.off >= end) {
+                    closing = true;
+                    break;
+                }
+            }
+        }
+        if (s.cfg.reclaim_rps > 0) rl.tokens -|= judged;
+        if (carrying) {
+            carrying = false;
+            try s.commit(&s.batch);
+        }
+        if (closing) {
+            if (rl.off > rl.lo) {
+                std.mem.sort(u64, rl.keep.items, {}, std.sort.asc(u64));
+                const keep = s.gpa.dupe(u64, rl.keep.items) catch return error.OutOfMemory;
+                errdefer s.gpa.free(keep);
+                // A flush that begins after the copies above covers them: the running one (if
+                // any) froze its pages before them.
+                const need = s.live_gen + @as(u64, if (s.flush != null) 2 else 1);
+                rl.pend.append(s.gpa, .{ .e = e, .lo = rl.lo, .hi = rl.off, .keep = keep, .need_gen = need }) catch return error.OutOfMemory;
+                rl.keep.clearRetainingCapacity();
+                rl.lo = rl.off;
+            }
+            if (rl.off >= end) {
+                rl.done_epoch = s.cur_epoch;
+                rl.g.clearAndFree(s.gpa);
+            }
+        }
+        return judged > 0 or closing;
+    }
+
+    /// The sweep's judgement of the records `[from, to)` of the target's group `gv` (at logical
+    /// `s.rl.off`): as `sweepUntil`, plus the records that must stay until the drop.
+    fn relocJudge(s: *Store, snap: *const Snapshot, e: u64, gv: []const u8, from: u64, to: u64, carrying: *bool, cseq: u64, rep: *PruneReport) Error!void {
+        const rl = &s.rl;
+        var p = from;
+        while (p < to) {
+            const h = format.short(gv[p..]);
+            const n = format.lenOf(h.kind, h.size);
+            defer p += n;
+            const l = format.loc(e, rl.off + p);
+            switch (h.kind) {
+                .object, .object_c => {
+                    // Fully checked before its id is trusted: a damaged id would miss its table
+                    // entry and the object would go with the segment.
+                    const rec = try format.validate(gv, p, l);
+                    const o = try s.objRec(rec);
+                    if (h.flags & format.flag_historical == 0) {
+                        const cur = s.lt().lookup(&o.id) orelse 0;
+                        if (cur & table.tomb == 0 and table.locOf(cur) == l) {
+                            try s.carryRec(carrying, cseq, .{ .obj = &o });
+                            rep.reloc_objects += 1;
+                            rep.reloc_bytes += rec.len;
+                            _ = rl.objects.fetchAdd(1, .monotonic);
+                            _ = rl.bytes.fetchAdd(rec.len, .monotonic);
+                            continue;
+                        }
+                        // Superseded, and still read by version through a link in the window
+                        // (no read set names it otherwise on an edge): it stays.
+                        if (h.kind == .object_c and o.version <= std.math.maxInt(i64) and s.linkAnchored(snap, &o.id, l)) {
+                            rl.keep.append(s.gpa, l) catch return error.OutOfMemory;
+                            continue;
+                        }
+                    }
+                    // Aux records go by the ager's own rule at the punch (`relocDrop`).
+                    if (o.version > std.math.maxInt(i64)) continue;
+                    if (s.xrefAnchor(snap, rec, &o, l)) |anchor| {
+                        try s.carryRec(carrying, cseq, .{ .hist = .{ .o = &o, .anchor = anchor } });
+                        rep.reloc_bytes += rec.len;
+                        _ = rl.bytes.fetchAdd(rec.len, .monotonic);
+                    }
+                },
+                .remove => {
+                    const rec = try format.validate(gv, p, l);
+                    if (rec.len < format.header_len + @sizeOf(format.RemoveFixed)) return error.Corrupt;
+                    const f = format.fixed(format.RemoveFixed, rec);
+                    const cur = s.lt().lookup(&f.id) orelse {
+                        // The table does not hold the object at all: the tombstone stays (a
+                        // rebuild must never bring an older version back), as the ager keeps it.
+                        rl.keep.append(s.gpa, l) catch return error.OutOfMemory;
+                        continue;
+                    };
+                    if (cur == l | table.tomb) {
+                        // Copied, never dropped: a read of the object answers as before.
+                        try s.carryRec(carrying, cseq, .{ .tomb = .{ .f = f, .seq = format.header(rec).seq } });
+                        rep.tombstones_carried += 1;
+                        rep.reloc_objects += 1;
+                        rep.reloc_bytes += rec.len;
+                        _ = rl.objects.fetchAdd(1, .monotonic);
+                        _ = rl.bytes.fetchAdd(rec.len, .monotonic);
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// Punch: once the head stretch's copies are in a durable live table, the ager's rewrite
+    /// turns its records into holes, about `budget` logical bytes per step (whole groups),
+    /// under `age_mu` like `finishSegment`. Returns whether it rewrote anything.
+    fn relocPunch(s: *Store, budget: u64, deadline: u64, rep: *PruneReport) Error!bool {
+        const rl = &s.rl;
+        if (rl.pend.items.len == 0) return false;
+        const st = &rl.pend.items[0];
+        if (s.live_gen < st.need_gen) return false;
+        // A snapshot being written reads object chains of an older checkpoint (agePause).
+        if (s.age_pause.load(.acquire) != 0) return false;
+        const e = st.e;
+        const slot = s.slotOf(e) orelse return false;
+        const c = slot.comp.load(.acquire) orelse return error.Corrupt;
+        const end = slot.end.load(.acquire);
+        if (rl.pc < st.lo) rl.pc = st.lo;
+        const pc0 = rl.pc;
+        s.age_yield.store(true, .release);
+        s.age_mu.lock();
+        defer s.age_mu.unlock();
+        s.age_yield.store(false, .release);
+        const a = &s.ager;
+        a.cp_floor = @min(s.cp_floor.load(.acquire), s.dfloors.cp.load(.acquire));
+        a.reloc = st;
+        defer a.reloc = null;
+        var snap = s.snapshot();
+        defer snap.release();
+        var arep: AgeReport = .{};
+        var read: u64 = 0;
+        while (rl.pc < st.hi and read < budget) {
+            if (read > 0 and pastDeadline(deadline)) break;
+            const ag = (try s.ageLoadGroupInto(&a.g, c, e, rl.pc, end)) orelse {
+                if (s.age_stop.load(.acquire)) break;
+                return error.Corrupt;
+            };
+            try s.ageRewrite(&snap, ag, true, true, &arep);
+            if (s.age_stop.load(.acquire)) break;
+            read += ag.len;
+            rl.pc += ag.len;
+        }
+        if (s.age_stop.load(.acquire)) {
+            // A close stops the ager: the half-planned batch is not written (as a stopped
+            // step's), and the next start sweeps from the mark.
+            s.ageAbort();
+            rl.pc = pc0;
+            return false;
+        }
+        try s.ageCommit();
+        s.ageHandoffLocked();
+        const lim = s.cfg.age_mem_bytes / 8;
+        if (a.g.capacity > lim) a.g.clearAndFree(s.gpa);
+        if (a.out.capacity > lim) a.out.clearAndFree(s.gpa);
+        rep.reloc_punched += read;
+        _ = rl.punched.fetchAdd(read, .monotonic);
+        if (rl.pc >= st.hi) {
+            const hi = st.hi;
+            s.gpa.free(st.keep);
+            _ = rl.pend.orderedRemove(0);
+            try s.relocMark(e, hi);
+        }
+        return read > 0;
+    }
+
+    /// The reclaim punch's rule for a record of its range (`Ager.reloc`): every object version,
+    /// tombstone, xref and link goes except the ones the sweep kept; damaged records stay. Null:
+    /// not the range's, or a kind the ager's rule decides (checkpoint data, aux records).
+    fn relocDrop(s: *Store, r: *const RelocRange, rec: []const u8, l: u64) ?bool {
+        if (format.epochOf(l) != r.e) return null;
+        const off = format.offsetOf(l);
+        if (off < r.lo or off >= r.hi) return null;
+        const h = format.short(rec);
+        const hl = format.hdrLen(h.kind);
+        if (hl + h.size > rec.len) return false;
+        const whole = rec[0 .. hl + h.size];
+        const kept = std.sort.binarySearch(u64, r.keep, l, struct {
+            fn cmp(k: u64, x: u64) std.math.Order {
+                return std.math.order(k, x);
+            }
+        }.cmp) != null;
+        switch (h.kind) {
+            .object, .object_c => {
+                if (format.checksum(l, whole) != h.checksum) return false;
+                const o = s.objRec(whole) catch return false;
+                if (o.version > std.math.maxInt(i64)) return null;
+                return !kept;
+            },
+            .remove => {
+                if (whole.len < format.header_len + @sizeOf(format.RemoveFixed) or format.checksum(l, whole) != h.checksum) return false;
+                return !kept;
+            },
+            .xref, .link => return true,
+            else => return null,
+        }
+    }
+
+    /// Where reclaim is (writer, or a quiet store), for the node's retention line and metrics.
+    pub const ReclaimProgress = struct {
+        target: ?u64 = null,
+        swept: u64 = 0,
+        size: u64 = 0,
+        punched_to: u64 = 0,
+        dead_pct: u64 = 0,
+        /// Stretches copied and waiting for a durable flush or their punch.
+        pending: u64 = 0,
+        /// The sweep is done; the segment waits for the object floor to pass its links.
+        waiting_floor: bool = false,
+        objects: u64 = 0,
+        bytes: u64 = 0,
+        punched: u64 = 0,
+        segments: u64 = 0,
+    };
+
+    pub fn reclaimProgress(s: *const Store) ReclaimProgress {
+        const rl = &s.rl;
+        var r: ReclaimProgress = .{
+            .objects = rl.objects.load(.monotonic),
+            .bytes = rl.bytes.load(.monotonic),
+            .punched = rl.punched.load(.monotonic),
+            .segments = rl.segments.load(.monotonic),
+        };
+        const e = rl.e orelse return r;
+        r.target = e;
+        r.swept = rl.off;
+        r.size = if (s.slotOf(e)) |slot| slot.end.load(.monotonic) else 0;
+        r.punched_to = if (rl.pend.items.len > 0) rl.pend.items[0].lo else rl.lo;
+        r.dead_pct = rl.dead_pct;
+        r.pending = rl.pend.items.len;
+        r.waiting_floor = rl.done_epoch != null and rl.pend.items.len == 0;
+        return r;
     }
 
     // ------------------------------------------------------------------ age-out (holes)
@@ -5597,6 +6246,8 @@ pub const Store = struct {
 
     /// Whether the record `rec` (padded) at `l` may become a hole. Damaged records stay.
     fn ageDrop(s: *Store, snap: *const Snapshot, rec: []const u8, l: u64, cp_ok: bool, seg_rule: bool) bool {
+        // A reclaim punch: the writer's sweep has judged this range (`relocDrop`).
+        if (s.ager.reloc) |r| if (s.relocDrop(r, rec, l)) |v| return v;
         const h = format.short(rec);
         const cp_floor = s.ager.cp_floor;
         const hl = format.hdrLen(h.kind);
@@ -5838,7 +6489,8 @@ pub const Store = struct {
         // With a live set over this group: where can an eighth go at all? A group (rewritten
         // whole) or a chunk whose records that could go are under an eighth of what counts is
         // not rewritten whatever the lookups say, so they are not made.
-        const filt = s.ageSetChunks(g, ag, &a.maybe, &a.total);
+        // (Not in a reclaim punch: the set predates the copies and still names the old records.)
+        const filt = a.reloc == null and s.ageSetChunks(g, ag, &a.maybe, &a.total);
         const whole_g = ag.len <= s.cfg.age_whole_group_bytes;
         if (filt and whole_g) {
             var m: u64 = 0;

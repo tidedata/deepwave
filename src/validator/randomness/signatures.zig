@@ -382,6 +382,45 @@ pub const Collector = struct {
         try c.events.append(c.gpa, .{ .ignore_peer = peer });
     }
 
+    // ------------------------------------------------------------------------- admin port
+
+    /// `admin_get_partial_signatures`: this validator's partial signatures of `round`, BCS
+    /// `Vec<RandomnessPartialSignature>`; empty bytes without DKG shares (Rust's `Vec::new()`).
+    pub fn adminPartials(c: *const Collector, arena: std.mem.Allocator, round: u64) Error![]u8 {
+        if (!c.ready or c.own_shares.len == 0) return arena.alloc(u8, 0);
+        const msg = tbls.roundMessage(round);
+        const own = try tbls.partialSignBatch(arena, c.own_shares, &msg);
+        var w = wire.Writer.init(arena);
+        try w.uleb(own.len);
+        for (own) |*p| try p.encode(&w);
+        return try w.toOwnedSlice();
+    }
+
+    /// `admin_inject_partial_signatures`: the peer's partial signatures of `round` at the current
+    /// epoch, stored without any validity check, then `maybe_aggregate_partial_signatures`.
+    pub fn adminInjectPartial(c: *Collector, peer: u16, round: u64, sigs: []const tbls.PartialSignature) Error!void {
+        if (!c.ready or peer >= c.ranges.len) {
+            // Rust keeps them for a later aggregation; without an output there is nothing to
+            // aggregate in this epoch
+            return;
+        }
+        const rs = try c.roundState(round);
+        if (rs.partials[peer]) |old| c.gpa.free(old);
+        rs.partials[peer] = try c.gpa.dupe(tbls.PartialSignature, sigs);
+        try c.maybeAggregate(c.epoch, round);
+    }
+
+    pub const InjectFullError = error{ BeforeDkg, InvalidSignature } || Error;
+
+    /// `admin_inject_full_signature`: verified against the DKG public key, then
+    /// `process_valid_full_signature` at the current epoch.
+    pub fn adminInjectFull(c: *Collector, round: u64, sig: G1P) InjectFullError!void {
+        if (!c.ready) return error.BeforeDkg;
+        const msg = tbls.roundMessage(round);
+        tbls.verify(c.vss_pk[0], &msg, sig) catch return error.InvalidSignature;
+        try c.processValidFull(c.epoch, round, sig);
+    }
+
     pub fn isBlocked(c: *const Collector, peer: u16) bool {
         return peer < c.blocked.len and c.blocked[peer];
     }

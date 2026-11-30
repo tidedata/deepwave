@@ -3,9 +3,10 @@
 //! 1.83.1, default `VerifierSigningConfig`) answered in tools/truth/validity (suite `verifier`),
 //! through rpc_exec.pkgverify.check, the call checker.checkInputs makes. The meter cases sit on
 //! the exact size where Rust starts to time out, so the error text (scope name, current, new and
-//! max units) pins deepwave's meter accounting to the unit. Those cases run with the regex reference
-//! safety sanity check out of the way (cfg `no-regex`); the cases that check decides
-//! (`default-regex`) are skipped, since deepwave does not run it.
+//! max units) pins deepwave's meter accounting to the unit. The `no-regex` cases run with the regex
+//! reference-safety sanity check's limit at `usize::MAX`, as Rust ran them; `default-regex` marks
+//! the cases that check decides (PARITY.md G37): its meter boundaries per graph shape, to the
+//! unit for function and module scope, and the regex pass after a classic rejection.
 const std = @import("std");
 const types = @import("types");
 const protocol = @import("protocol");
@@ -56,12 +57,7 @@ test "pkgverify: Mysten signing-time package verification vectors" {
         const id = f.next().?;
         const pv = try std.fmt.parseInt(u64, f.next().?, 10);
         const cfg_name = f.next().?;
-        // deepwave has no regex reference safety sanity check (PARITY.md G19 log): Rust decides
-        // these cases there, and deepwave answers what Rust answers without it
-        if (std.mem.eql(u8, cfg_name, "default-regex")) {
-            regex_cases += 1;
-            continue;
-        }
+        if (std.mem.eql(u8, cfg_name, "default-regex")) regex_cases += 1;
         const cmds_s = f.next().?;
         const want = try unesc(a, f.next().?);
 
@@ -87,7 +83,9 @@ test "pkgverify: Mysten signing-time package verification vectors" {
             .expiration = .None,
         };
         const cfg = try protocol.get(pv, .mainnet);
-        const got: []const u8 = if (try rpc_exec.pkgverify.check(a, cfg, &td)) |fail|
+        var limits = rpc_exec.pkgverify.signing_limits;
+        if (std.mem.eql(u8, cfg_name, "no-regex")) limits.sanity_check_with_regex_reference_safety = std.math.maxInt(usize);
+        const got: []const u8 = if (try rpc_exec.pkgverify.checkWithLimits(a, cfg, &td, limits)) |fail|
             try std.fmt.allocPrint(a, "err {s}", .{fail.message})
         else
             "ok";
@@ -102,7 +100,8 @@ test "pkgverify: Mysten signing-time package verification vectors" {
             std.debug.print("pkgverify {s}:\n  want {s}\n  got  {s}\n", .{ id, exp, got });
         }
     }
-    try std.testing.expect(cases >= 20);
-    try std.testing.expect(regex_cases <= 2);
+    std.debug.print("pkgverify vectors: {d} cases ({d} decided by the regex sanity check), {d} mismatches\n", .{ cases, regex_cases, failures });
+    try std.testing.expect(cases >= 59);
+    try std.testing.expect(regex_cases >= 9);
     try std.testing.expectEqual(@as(usize, 0), failures);
 }

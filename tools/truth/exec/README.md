@@ -15,7 +15,19 @@ $T objects $ZUI_CORPUS <archive gRPC url> $ZUI_CORPUS/vectors/exec-replay/object
 $T bench state-hash --iters N --list <file>             # harness baseline
 $T bench exec --iters N --list <file>                   # harness baseline
 $T funds-sched $ZUI_CORPUS ../../../src/validator/run/testdata/funds_sched.jsonl
+$T synth-conservation $ZUI_CORPUS ../../../src/exec/testdata/conservation.jsonl
+$T exec-time-obs ../../../src/validator/authority/testdata/exec_time_obs.jsonl
 ```
+
+`exec-time-obs` (src/exec_time, consumed by src/validator/authority/exec_time_vectors_test.zig):
+sui-core's `ExecutionTimeObserver` compiled from its own source (execution_time_estimator.rs
+included unmodified; the epoch store and SubmitToConsensus it names are shims, the metrics are
+sui-core's) and driven under tokio's paused clock through scripted clock advances, indebted-object
+updates and `record_local_observations_timing` calls. One line per scenario (config, every
+operation, and after each record the shared observation: generation minus the first, BCS keys,
+durations in ns, or null). Variants cover the utilization threshold, diff threshold, min interval,
+gas-price weighting, target utilization, LRU eviction and a rate-limit burst (governor's clock is
+real time: that case checks the burst count, and the tool asserts it ran in under a second).
 
 `funds-sched` (src/funds.rs, consumed by the deepwave `validator-funds` suite): certified transactions
 with funds withdrawals decided by sui-core's own funds withdraw scheduler (its sources compiled in,
@@ -94,6 +106,39 @@ whose `T` is a struct of a system package, the 0x403 per-type config fields and 
 
 deepwave's unit tests replay the file through the coin executor and the Move-call executor
 (`src/exec/ptb/deny_order_vectors.zig`).
+
+## synth-conservation (`src/exec/testdata/conservation.jsonl`, in the repository)
+
+`$T synth-conservation $ZUI_CORPUS <out.jsonl>`: the post-execution SUI conservation check
+(`InvariantChecker::check_conservation_invariants`: `check_sui_conserved` under
+`simple_conservation_checks`, then `check_address_balance_changes`) as Mysten's executor runs it
+(docs/PARITY.md G33). No Move transaction violates conservation (the check guards against
+executor bugs), and Mysten's source is not patched: each failing vector hands
+`execute_transaction_to_effects` a `SuiGasStatus` on which the tool already called
+`track_storage_mutation(phantom id, size, rebate)` (public API). The phantom rebate (or storage
+cost) reaches the summary and no object's storage rebate field matches it, so the check fails.
+Same line format as `synth-limits` plus `"inject":{"size","rebate"}` and `"panic"` (first line of
+the message, no effects) when Rust panicked. Synthetic objects (sender 0x55.., sponsor 0x56..,
+1000 SUI gas coins) at the newest corpus epoch and at protocol 137 (gas model 14, legacy):
+
+- bump-only (gas model 15): a phantom rebate or cost on a coin transfer, two smashed gas coins,
+  a Move call with an unused owned input and a read-only shared input, sponsored gas, gas from an
+  address balance, and the gas coin sent to an address balance: `Outcome::BumpOnly`
+  (InvariantViolation, zero gas summary, only the mutable inputs' versions bumped, no gas
+  object). In `smash-oog-rebate` the phantom rebate pays for storage that would otherwise run
+  out of gas, so it too ends in BumpOnly;
+- a Move abort and an out-of-gas transaction with the phantom: `handle_error` resets the storage
+  charges, the phantom with them, and the check passes;
+- address-balance gas and the gas coin sent to an address balance with no injection: the
+  address-balance change check over the gas charger's own events passes;
+- legacy (protocol 137): `run_conservation_checks` drops the writes, charges again and re-checks
+  against the first summary (still carrying the phantom): Rust panics ("SUI conservation fail in
+  tx block"; also the two-coin case, which the phantom keeps from running out of gas). A failing
+  transaction resets the phantom and passes, as above.
+
+Consumed by `exec-move-synth` (src/exec/ptb/synth_suite.zig, Move-call executor with
+`Inputs.inject_storage`): effects, events and written objects byte-equal; a Rust panic must be
+an `.unsupported` naming SUI conservation.
 
 ## bench
 

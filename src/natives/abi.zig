@@ -43,6 +43,9 @@ pub const TyArg = struct {
     shape: ?*const Layout = null,
     /// `type_to_fully_annotated_layout`; null where Rust gets `None` (or the native never asks).
     annotated: ?*const objrt.ALayout = null,
+    /// `VMDispatchTables::type_size_of(ty).layout_size`: expanded runtime layout node count.
+    /// 0 when unset by a unit test (falls back to counting `traversal()`).
+    layout_nodes: u64 = 0,
 
     pub fn runtimeTag(t: TyArg) *const TypeTag {
         return t.runtime_tag orelse t.tag;
@@ -51,6 +54,13 @@ pub const TyArg = struct {
     /// The layout a value of this type is walked with.
     pub fn traversal(t: TyArg) ?*const Layout {
         return t.layout orelse t.shape;
+    }
+
+    /// Expanded runtime layout node count for `layout_node_cost` charging.
+    pub fn layoutNodes(t: TyArg) u64 {
+        if (t.layout_nodes != 0) return t.layout_nodes;
+        if (t.traversal()) |l| return layoutNodeCount(l);
+        return 1;
     }
 };
 
@@ -170,6 +180,22 @@ pub const Ctx = struct {
         return @field(c.cfg.feature_flags, name);
     }
 
+    /// `NativeContext::charge_type_layout` (Protocol 143, `#28678`): charges
+    /// `coefficient * (n + excess * floor(sqrt(excess)))` where `excess = max(n - threshold, 0)`.
+    /// No-op when either parameter is absent (protocols before 143 or execution versions < 5).
+    pub fn chargeLayoutNodes(c: *Ctx, nodes: u64) bool {
+        if ((c.cfg.execution_version orelse 0) < 5) return true;
+        const coeff = c.popt("layout_node_cost") orelse return true;
+        const threshold = c.popt("layout_node_cost_large_layout_threshold") orelse return true;
+        const excess = nodes -| threshold;
+        const units = nodes +| (excess *| @as(u64, std.math.sqrt(excess)));
+        return c.charge(coeff *| units);
+    }
+
+    pub fn chargeLayout(c: *Ctx, t: TyArg) bool {
+        return c.chargeLayoutNodes(t.layoutNodes());
+    }
+
     /// `native_charge_gas_early_exit!` failure: the whole budget, NFE_OUT_OF_GAS.
     pub fn oog(c: *const Ctx) Outcome {
         return .{ .abort = .{ .cost = c.budget, .code = NFE_OUT_OF_GAS } };
@@ -254,6 +280,28 @@ pub fn typeSize(t: *const TypeTag) u64 {
         .@"struct" => |s| blk: {
             var acc: u64 = 1;
             for (s.type_args) |*a| acc +|= typeSize(a);
+            break :blk acc;
+        },
+        else => 1,
+    };
+}
+
+/// Expanded runtime layout node count of a `MoveTypeLayout` (primitives 1, vector 1 + elem,
+/// struct 1 + sum(fields), enum 1 + sum(1 + sum(variant fields))).
+pub fn layoutNodeCount(l: *const Layout) u64 {
+    return switch (l.*) {
+        .vector => |e| 1 +| layoutNodeCount(e),
+        .@"struct" => |s| blk: {
+            var acc: u64 = 1;
+            for (s.@"0") |*f| acc +|= layoutNodeCount(f);
+            break :blk acc;
+        },
+        .@"enum" => |e| blk: {
+            var acc: u64 = 1;
+            for (e.@"0") |vs| {
+                acc +|= 1;
+                for (vs) |*f| acc +|= layoutNodeCount(f);
+            }
             break :blk acc;
         },
         else => 1,

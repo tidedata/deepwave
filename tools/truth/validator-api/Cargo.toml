@@ -1,0 +1,38 @@
+[package]
+name = "zui-truth-valapi"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Golden vectors for the validator gRPC service (PARITY.md G25-G27): Mysten's own AuthorityServer answering real requests, built against tools/sui (1.83.1, or 1.84)"
+
+# Standalone workspace; ../../sui is the Mysten tree (tools/setup-sui.sh). Shared target dir (tools/env.sh).
+[workspace]
+
+[[bin]]
+name = "zui-truth-valapi"
+path = "src/main.rs"
+
+[dependencies]
+sui-types = { path = "../../sui/crates/sui-types" }
+sui-core = { path = "../../sui/crates/sui-core" }
+sui-config = { path = "../../sui/crates/sui-config" }
+sui-swarm-config = { path = "../../sui/crates/sui-swarm-config" }
+sui-protocol-config = { path = "../../sui/crates/sui-protocol-config" }
+consensus-core = { path = "../../sui/consensus/core" }
+consensus-types = { path = "../../sui/consensus/types" }
+consensus-config = { path = "../../sui/consensus/config" }
+serde = "1"
+prost = "0.14"
+tonic = "0.14"
+bcs = "0.1.4"
+hex = "0.4"
+rand = "0.8.5"
+zstd = "0.13.2"
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+
+[patch.crates-io]
+h2 = { git = "https://github.com/nickvikeras/h2", rev = "44260b15da7d6cf15c241295a2d27917c157f4c8" }
+
+[profile.release]
+debug = 1

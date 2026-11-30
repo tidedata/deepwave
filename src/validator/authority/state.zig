@@ -64,6 +64,8 @@ pub const ExecPayload = struct {
     td_bcs: ?[]const u8,
     digest: ?Id,
     owned: []const ObjRef,
+    /// BCS SenderSignedData of a user transaction (what TransactionInfo returns once it ran).
+    ssd_bcs: ?[]const u8 = null,
 };
 
 pub const AssignedRecord = struct {
@@ -295,7 +297,8 @@ fn encodeInto(w: *codec.Writer, b: *const Batch) !void {
             try w.u64_(s.version);
         }
         if (a.exec) |x| {
-            try w.u8_(1);
+            // 2: followed by the SenderSignedData (records written before it carry 1)
+            try w.u8_(if (x.ssd_bcs != null) 2 else 1);
             try w.u8_(x.kind);
             if (x.td_bcs) |t| {
                 try w.u8_(1);
@@ -311,6 +314,7 @@ fn encodeInto(w: *codec.Writer, b: *const Batch) !void {
                 try w.u64_(o.version);
                 try w.raw(&o.digest);
             }
+            if (x.ssd_bcs) |b2| try w.blob(b2);
         } else try w.u8_(0);
     }
     for (b.deferred_set.items) |d| {
@@ -573,7 +577,9 @@ pub const EpochState = struct {
                     const sys = try a.alloc(versions.SystemVersion, ny);
                     for (sys) |*x| x.* = .{ .id = try r.id(), .isv = try r.u64_(), .version = try r.u64_() };
                     var exec: ?ExecPayload = null;
-                    if ((try r.u8_()) == 1) {
+                    const has_exec = try r.u8_();
+                    if (has_exec > 2) return error.Corrupt;
+                    if (has_exec != 0) {
                         const kind = try r.u8_();
                         if (kind > 4) return error.Corrupt;
                         const td: ?[]const u8 = if ((try r.u8_()) == 1) try a.dupe(u8, try r.blob()) else null;
@@ -582,7 +588,8 @@ pub const EpochState = struct {
                         if (no > r.remaining()) return error.Corrupt;
                         const owned = try a.alloc(ObjRef, no);
                         for (owned) |*o| o.* = .{ .id = try r.id(), .version = try r.u64_(), .digest = try r.id() };
-                        exec = .{ .kind = kind, .td_bcs = td, .digest = dg, .owned = owned };
+                        const ssd: ?[]const u8 = if (has_exec == 2) try a.dupe(u8, try r.blob()) else null;
+                        exec = .{ .kind = kind, .td_bcs = td, .digest = dg, .owned = owned, .ssd_bcs = ssd };
                     }
                     s.assigned_seq += 1;
                     try s.assigned.put(gpa, key, .{ .key = key, .shared = shared, .system = sys, .exec = exec, .seq = s.assigned_seq });

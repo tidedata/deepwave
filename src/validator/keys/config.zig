@@ -41,9 +41,69 @@ pub const Consensus = struct {
     max_pending_transactions: usize = 20_000,
     listen_address: ?[]const u8 = null,
     external_address: ?[]const u8 = null,
+    /// `parameters.observer.server_port` (consensus-config `ObserverParameters`): the port sui-node
+    /// serves the consensus ObserverService on, None by default. deepwave does not serve it (run
+    /// warns); read so the operator is told instead of the key being dropped silently.
+    observer_server_port: ?u16 = null,
+    /// `parameters.observer.peers`: observer servers to follow (a ConsensusObserver full node's).
+    observer_peers: usize = 0,
 };
 
 pub const ChainProviders = struct { chain: []const u8, names: []const []const u8 };
+
+/// sui-config node.rs `ConsensusTransactionPoolConfig` (`consensus-transaction-pool`). deepwave runs
+/// the pool only: `enabled: false` (sui-node's push-mode admission queue) is read and ignored.
+pub const TxPool = struct {
+    enabled: bool = true,
+    max_pending_transactions: ?usize = null,
+    rate_limit_user_bytes: bool = true,
+    max_user_bytes_per_second: ?u64 = null,
+
+    /// `max_pending_transactions(consensus_config)`.
+    pub fn maxPending(t: TxPool, consensus_cfg: ?Consensus) usize {
+        return t.max_pending_transactions orelse if (consensus_cfg) |cc| cc.max_pending_transactions else 20_000;
+    }
+
+    /// `max_user_bytes_per_second(max_transactions_in_block_bytes)`.
+    pub fn maxUserBytesPerSecond(t: TxPool, max_transactions_in_block_bytes: u64) ?u64 {
+        if (!t.rate_limit_user_bytes) return null;
+        return t.max_user_bytes_per_second orelse max_transactions_in_block_bytes *| 2;
+    }
+};
+
+/// sui-config node.rs `AuthorityStorePruningConfig` (`authority-store-pruning-config`), the
+/// keys that drive the exec store pruner (run/pruner.zig); the RocksDB-only ones are read and
+/// kept for the operator but change nothing here.
+pub const Pruning = struct {
+    num_latest_epoch_dbs_to_retain: u64 = 3,
+    epoch_db_pruning_period_secs: u64 = 3600,
+    /// 0: aggressive; u64 max: objects are never pruned.
+    num_epochs_to_retain: u64 = 0,
+    pruning_run_delay_seconds: ?u64 = null,
+    max_checkpoints_in_batch: u64 = 10,
+    max_transactions_in_batch: u64 = 1000,
+    periodic_compaction_threshold_days: ?u64 = null,
+    num_epochs_to_retain_for_checkpoints: ?u64 = null,
+    killswitch_tombstone_pruning: bool = false,
+    smooth: bool = true,
+
+    /// `num_epochs_to_retain_for_checkpoints()`: below 2 rounds up to 2.
+    pub fn checkpointsRetention(p: Pruning) ?u64 {
+        const n = p.num_epochs_to_retain_for_checkpoints orelse return null;
+        return @max(n, 2);
+    }
+};
+
+/// sui-types traffic_control.rs `RemoteFirewallConfig` (`firewall-config`).
+pub const Firewall = struct {
+    remote_fw_url: []const u8,
+    destination_port: u16,
+    delegate_spam_blocking: bool = false,
+    delegate_error_blocking: bool = false,
+    drain_path: []const u8 = "/tmp/drain",
+    /// `TRAFFIC_SINK_TIMEOUT_SEC`.
+    drain_timeout_secs: u64 = 300,
+};
 
 pub const ValidatorConfig = struct {
     db_path: []const u8,
@@ -61,6 +121,10 @@ pub const ValidatorConfig = struct {
     p2p_external_address: ?[]const u8 = null,
     seed_peers: []const []const u8 = &.{},
     jwk_fetch_interval_seconds: u64 = 3600,
+    /// `recent-submission-dedup-window-ms`: how long a submitted transaction stays "recently
+    /// submitted" after its request ends (TransactionSubmitted).
+    recent_submission_dedup_window_ms: u64 = 1000,
+    tx_pool: TxPool = .{},
     /// `zklogin-oauth-providers` (`BTreeMap<Chain, BTreeSet<String>>`): provider names per chain
     /// ("Mainnet", "Testnet", "Unknown"). Null when the key is absent: sui-node's
     /// `default_zklogin_oauth_providers` (jwk/providers.zig `defaultProviderNames`).
@@ -72,6 +136,16 @@ pub const ValidatorConfig = struct {
     tx_deny: []const []const u8 = &.{},
     /// `peer-deny-sync-config` (sui-config PeerDenySyncConfig; validated when the manager starts).
     peer_deny_sync: deny_manager.SyncConfig = .{},
+    /// `certificate-deny-config.certificate-deny-list` (sui-config certificate_deny_config.rs):
+    /// transaction digests (Base58 in YAML) that execute as CertificateDenied.
+    cert_deny: []const [32]u8 = &.{},
+    /// `policy-config` as serve/traffic.zig `parseItems` items: none = absent (sui-node's default
+    /// `default_dos_protection_policy`), `off` = `policy-config: null` (no traffic controller).
+    policy_items: []const []const u8 = &.{},
+    /// What the `policy-config` reader ignored (the caller logs it).
+    policy_notes: []const yaml.Note = &.{},
+    firewall: ?Firewall = null,
+    pruning: Pruning = .{},
     /// Top-level keys this loader does not know (NodeConfig tolerates them; the caller warns).
     unknown_keys: []const []const u8 = &.{},
 
@@ -116,9 +190,9 @@ const known_keys = [_][]const u8{
     "run-with-range", "policy-config", "firewall-config", "execution-cache", "enable-soft-bundle",
     "enable-simulate-allowed-proposers", "enable-staggered-submission-signal",
     "verifier-signing-config", "enable-db-write-stall", "enable-db-sync-to-disk",
-    "execution-time-observer-config", "recent-submission-dedup-window-ms",
+    "execution-time-observer-config",
     "chain-override-for-testing", "validator-client-monitor-config", "fork-recovery",
-    "transaction-driver-config", "consensus-transaction-pool", "congestion-log", "address-prober",
+    "transaction-driver-config", "congestion-log", "address-prober",
 };
 
 pub fn load(gpa: std.mem.Allocator, io: std.Io, path: []const u8) Error!Loaded {
@@ -217,6 +291,10 @@ fn fromValue(a: std.mem.Allocator, root: yaml.Value) Error!ValidatorConfig {
             if (v.get("genesis-file-location")) |g| c.genesis_path = try str(g) else return error.BadConfig;
         } else if (std.mem.eql(u8, k, "jwk-fetch-interval-seconds")) {
             c.jwk_fetch_interval_seconds = try int(u64, v);
+        } else if (std.mem.eql(u8, k, "recent-submission-dedup-window-ms")) {
+            if (v != .null) c.recent_submission_dedup_window_ms = try int(u64, v);
+        } else if (std.mem.eql(u8, k, "consensus-transaction-pool")) {
+            if (v != .null) c.tx_pool = try txPool(v);
         } else if (std.mem.eql(u8, k, "zklogin-oauth-providers")) {
             if (v != .map) return error.BadConfig;
             const out = try a.alloc(ChainProviders, v.map.len);
@@ -253,6 +331,16 @@ fn fromValue(a: std.mem.Allocator, root: yaml.Value) Error!ValidatorConfig {
             c.tx_deny = try denyItems(a, v, true);
         } else if (std.mem.eql(u8, k, "peer-deny-sync-config")) {
             c.peer_deny_sync = try peerDenySync(a, v);
+        } else if (std.mem.eql(u8, k, "certificate-deny-config")) {
+            c.cert_deny = try certDeny(a, v);
+        } else if (std.mem.eql(u8, k, "policy-config")) {
+            const r = yaml.policyItems(a, v) catch return error.OutOfMemory;
+            c.policy_items = r.items;
+            c.policy_notes = r.notes;
+        } else if (std.mem.eql(u8, k, "firewall-config")) {
+            c.firewall = try firewall(v);
+        } else if (std.mem.eql(u8, k, "authority-store-pruning-config")) {
+            c.pruning = try pruning(v);
         } else {
             var known = false;
             for (known_keys) |kk| {
@@ -386,6 +474,90 @@ fn peerDenySync(a: std.mem.Allocator, v: yaml.Value) Error!deny_manager.SyncConf
     return c;
 }
 
+/// CertificateDenyConfig: `certificate-deny-list` (serde default empty) of TransactionDigest,
+/// Base58 of 32 bytes each; other keys ignored (no deny_unknown_fields). Duplicates collapse
+/// (`certificate_deny_set` is a HashSet).
+fn certDeny(a: std.mem.Allocator, v: yaml.Value) Error![]const [32]u8 {
+    if (v == .null) return &.{};
+    if (v != .map) return error.BadConfig;
+    const l = v.get("certificate-deny-list") orelse return &.{};
+    const items: []const yaml.Value = switch (l) {
+        .seq => |x| x,
+        .null => &.{},
+        else => return error.BadConfig,
+    };
+    var out: std.ArrayList([32]u8) = .empty;
+    for (items) |it| {
+        const b58 = @import("serve").b58;
+        const text = try str(it);
+        const d = b58.decode32(text) orelse return error.BadConfig;
+        // exactly 32 bytes (`decode32` zero-fills a shorter decode): the canonical text again
+        var back: [b58.max_len_32]u8 = undefined;
+        if (!std.mem.eql(u8, b58.encode32(&back, &d), text)) return error.BadConfig;
+        for (out.items) |x| {
+            if (std.mem.eql(u8, &x, &d)) break;
+        } else try out.append(a, d);
+    }
+    return out.items;
+}
+
+/// `authority-store-pruning-config` (serde defaults for absent keys; `periodic-compaction-
+/// threshold-days` absent is Some(1) through serde's default, null is None).
+fn pruning(v: yaml.Value) Error!Pruning {
+    var p: Pruning = .{};
+    if (v == .null) return p;
+    if (v != .map) return error.BadConfig;
+    p.periodic_compaction_threshold_days = 1;
+    const U = struct {
+        fn opt(x: ?yaml.Value) Error!?u64 {
+            const y = x orelse return null;
+            if (y == .null) return null;
+            return try int(u64, y);
+        }
+    };
+    if (v.get("num-latest-epoch-dbs-to-retain")) |x| p.num_latest_epoch_dbs_to_retain = try int(u64, x);
+    if (v.get("epoch-db-pruning-period-secs")) |x| p.epoch_db_pruning_period_secs = try int(u64, x);
+    if (v.get("num-epochs-to-retain")) |x| p.num_epochs_to_retain = try int(u64, x);
+    p.pruning_run_delay_seconds = try U.opt(v.get("pruning-run-delay-seconds"));
+    if (v.get("max-checkpoints-in-batch")) |x| p.max_checkpoints_in_batch = try int(u64, x);
+    if (v.get("max-transactions-in-batch")) |x| p.max_transactions_in_batch = try int(u64, x);
+    if (v.get("periodic-compaction-threshold-days")) |x| p.periodic_compaction_threshold_days = try U.opt(x);
+    p.num_epochs_to_retain_for_checkpoints = try U.opt(v.get("num-epochs-to-retain-for-checkpoints"));
+    if (v.get("killswitch-tombstone-pruning")) |x| p.killswitch_tombstone_pruning = try boolean(x);
+    if (v.get("smooth")) |x| p.smooth = try boolean(x);
+    return p;
+}
+
+/// `firewall-config` (null: none). `remote-fw-url` and `destination-port` are required.
+fn firewall(v: yaml.Value) Error!?Firewall {
+    if (v == .null) return null;
+    if (v != .map) return error.BadConfig;
+    var f: Firewall = .{
+        .remote_fw_url = try str(v.get("remote-fw-url") orelse return error.BadConfig),
+        .destination_port = try int(u16, v.get("destination-port") orelse return error.BadConfig),
+    };
+    if (v.get("delegate-spam-blocking")) |x| f.delegate_spam_blocking = try boolean(x);
+    if (v.get("delegate-error-blocking")) |x| f.delegate_error_blocking = try boolean(x);
+    if (v.get("drain-path")) |x| f.drain_path = try str(x);
+    if (v.get("drain-timeout-secs")) |x| f.drain_timeout_secs = try int(u64, x);
+    return f;
+}
+
+fn txPool(v: yaml.Value) Error!TxPool {
+    var t: TxPool = .{};
+    if (v.get("enabled")) |x| t.enabled = try boolean(x);
+    if (v.get("max-pending-transactions")) |x| if (x != .null) {
+        t.max_pending_transactions = try int(usize, x);
+    };
+    if (v.get("rate-limit-user-bytes")) |x| t.rate_limit_user_bytes = try boolean(x);
+    if (v.get("max-user-bytes-per-second")) |x| if (x != .null) {
+        t.max_user_bytes_per_second = try int(u64, x);
+        // "consensus transaction pool max_user_bytes_per_second must be > 0"
+        if (t.max_user_bytes_per_second.? == 0) return error.BadConfig;
+    };
+    return t;
+}
+
 fn consensus(v: yaml.Value) Error!Consensus {
     var c: Consensus = .{ .db_path = "" };
     c.db_path = try str(v.get("db-path") orelse return error.BadConfig);
@@ -403,6 +575,15 @@ fn consensus(v: yaml.Value) Error!Consensus {
     };
     if (v.get("external-address")) |x| if (x != .null) {
         c.external_address = try str(x);
+    };
+    // consensus_config::Parameters is snake_case (no serde rename)
+    if (v.get("parameters")) |p| if (p != .null) if (p.get("observer")) |o| if (o != .null) {
+        if (o.get("server_port")) |x| if (x != .null) {
+            c.observer_server_port = try int(u16, x);
+        };
+        if (o.get("peers")) |x| if (x == .seq) {
+            c.observer_peers = x.seq.len;
+        };
     };
     return c;
 }
@@ -459,6 +640,9 @@ test "validator.yaml loads known keys, defaults and reports unknown ones" {
         \\  db-path: /db/consensus
         \\  db-retention-epochs: 2
         \\  listen-address: /ip4/127.0.0.1/udp/8081
+        \\  parameters:
+        \\    observer:
+        \\      server_port: 9184
         \\p2p-config:
         \\  listen-address: 127.0.0.1:8084
         \\  seed-peers:
@@ -482,6 +666,8 @@ test "validator.yaml loads known keys, defaults and reports unknown ones" {
     try std.testing.expect(c.account_key == null);
     try std.testing.expectEqual(@as(u64, 2), c.consensus.?.db_retention_epochs);
     try std.testing.expectEqual(@as(usize, 20_000), c.consensus.?.max_pending_transactions);
+    try std.testing.expectEqual(@as(?u16, 9184), c.consensus.?.observer_server_port);
+    try std.testing.expectEqual(@as(usize, 0), c.consensus.?.observer_peers);
     try std.testing.expectEqual(@as(u64, 2500), c.overload.max_txn_age_in_queue_ms);
     try std.testing.expectEqual(@as(u32, 80), c.overload.max_load_shedding_percentage);
     try std.testing.expectEqual(@as(usize, 1), c.seed_peers.len);
@@ -624,4 +810,133 @@ test "validator.yaml: transaction-deny-config and peer-deny-sync-config" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     try std.testing.expect((try s.validate(ar.allocator())) == null);
+}
+
+test "validator.yaml: certificate-deny-config (Base58 TransactionDigests)" {
+    const text =
+        \\db-path: /tmp/db
+        \\certificate-deny-config:
+        \\  certificate-deny-list:
+        \\    - 11111111111111111111111111111111
+        \\    - 11111111111111111111111111111112
+        \\    - 11111111111111111111111111111111
+    ;
+    var l = try parse(std.testing.allocator, text);
+    defer l.deinit();
+    try std.testing.expectEqual(@as(usize, 2), l.cfg.cert_deny.len);
+    try std.testing.expectEqual(@as([32]u8, @splat(0)), l.cfg.cert_deny[0]);
+    var one: [32]u8 = @splat(0);
+    one[31] = 1;
+    try std.testing.expectEqual(one, l.cfg.cert_deny[1]);
+    // absent, empty and null lists are the empty set (serde default)
+    var e = try parse(std.testing.allocator, "db-path: /x\ncertificate-deny-config: {}\n");
+    defer e.deinit();
+    try std.testing.expectEqual(@as(usize, 0), e.cfg.cert_deny.len);
+    // a digest that is not Base58 of 32 bytes fails like serde
+    try std.testing.expectError(error.BadConfig, parse(std.testing.allocator, "db-path: /x\ncertificate-deny-config:\n  certificate-deny-list: [abc]\n"));
+}
+
+test "validator.yaml: policy-config and firewall-config" {
+    const text =
+        \\db-path: /tmp/db
+        \\policy-config:
+        \\  client-id-source: socket-addr
+        \\  connection-blocklist-ttl-sec: 120
+        \\  dry-run: false
+        \\  spam-policy-type:
+        \\    freq-threshold:
+        \\      client-threshold: 10
+        \\      window-size-secs: 5
+        \\      update-interval-secs: 1
+        \\firewall-config:
+        \\  remote-fw-url: http://127.0.0.1:65000
+        \\  destination-port: 8080
+        \\  delegate-spam-blocking: true
+    ;
+    var l = try parse(std.testing.allocator, text);
+    defer l.deinit();
+    const want = [_][]const u8{ "client-id-source=socket-addr", "connection-blocklist-ttl-sec=120", "dry-run=false", "spam-policy-type=freq-threshold", "spam-policy-type.client-threshold=10", "spam-policy-type.window-size-secs=5", "spam-policy-type.update-interval-secs=1" };
+    try std.testing.expectEqual(want.len, l.cfg.policy_items.len);
+    for (want, l.cfg.policy_items) |w, g| try std.testing.expectEqualStrings(w, g);
+    const fw = l.cfg.firewall.?;
+    try std.testing.expectEqualStrings("http://127.0.0.1:65000", fw.remote_fw_url);
+    try std.testing.expectEqual(@as(u16, 8080), fw.destination_port);
+    try std.testing.expect(fw.delegate_spam_blocking and !fw.delegate_error_blocking);
+    try std.testing.expectEqualStrings("/tmp/drain", fw.drain_path);
+    try std.testing.expectEqual(@as(u64, 300), fw.drain_timeout_secs);
+    // absent: the default DoS policy (no items); null: the kill switch
+    var d = try parse(std.testing.allocator, "db-path: /x\n");
+    defer d.deinit();
+    try std.testing.expectEqual(@as(usize, 0), d.cfg.policy_items.len);
+    var n = try parse(std.testing.allocator, "db-path: /x\npolicy-config: null\n");
+    defer n.deinit();
+    try std.testing.expectEqualStrings("off", n.cfg.policy_items[0]);
+    // firewall-config without its required fields fails like serde
+    try std.testing.expectError(error.BadConfig, parse(std.testing.allocator, "db-path: /x\nfirewall-config:\n  destination-port: 1\n"));
+}
+
+test "validator.yaml: authority-store-pruning-config" {
+    var l = try parse(std.testing.allocator,
+        \\db-path: /tmp/db
+        \\authority-store-pruning-config:
+        \\  num-latest-epoch-dbs-to-retain: 3
+        \\  epoch-db-pruning-period-secs: 3600
+        \\  num-epochs-to-retain: 1
+        \\  max-checkpoints-in-batch: 5
+        \\  max-transactions-in-batch: 1000
+        \\  num-epochs-to-retain-for-checkpoints: 1
+        \\  killswitch-tombstone-pruning: true
+    );
+    defer l.deinit();
+    const p = l.cfg.pruning;
+    try std.testing.expectEqual(@as(u64, 1), p.num_epochs_to_retain);
+    try std.testing.expectEqual(@as(u64, 5), p.max_checkpoints_in_batch);
+    try std.testing.expectEqual(@as(?u64, 2), p.checkpointsRetention());
+    try std.testing.expectEqual(@as(?u64, 1), p.periodic_compaction_threshold_days);
+    try std.testing.expect(p.killswitch_tombstone_pruning and p.smooth);
+    var d = try parse(std.testing.allocator, "db-path: /x\n");
+    defer d.deinit();
+    try std.testing.expectEqual(@as(u64, 0), d.cfg.pruning.num_epochs_to_retain);
+    try std.testing.expectEqual(@as(?u64, null), d.cfg.pruning.checkpointsRetention());
+}
+
+test "consensus-transaction-pool and recent-submission-dedup-window-ms" {
+    const gpa = std.testing.allocator;
+    {
+        var l = try parse(gpa, "db-path: /db\n");
+        defer l.deinit();
+        try std.testing.expectEqual(@as(u64, 1000), l.cfg.recent_submission_dedup_window_ms);
+        try std.testing.expectEqual(@as(usize, 20_000), l.cfg.tx_pool.maxPending(l.cfg.consensus));
+        try std.testing.expectEqual(@as(?u64, 2 * 512 * 1024), l.cfg.tx_pool.maxUserBytesPerSecond(512 * 1024));
+    }
+    {
+        var l = try parse(gpa,
+            \\db-path: /db
+            \\recent-submission-dedup-window-ms: 2500
+            \\consensus-config:
+            \\  db-path: /db/consensus
+            \\  max-pending-transactions: 300
+            \\consensus-transaction-pool:
+            \\  rate-limit-user-bytes: false
+            \\
+        );
+        defer l.deinit();
+        try std.testing.expectEqual(@as(u64, 2500), l.cfg.recent_submission_dedup_window_ms);
+        try std.testing.expectEqual(@as(usize, 300), l.cfg.tx_pool.maxPending(l.cfg.consensus));
+        try std.testing.expectEqual(@as(?u64, null), l.cfg.tx_pool.maxUserBytesPerSecond(512 * 1024));
+        try std.testing.expectEqual(@as(usize, 0), l.cfg.unknown_keys.len);
+    }
+    {
+        var l = try parse(gpa,
+            \\db-path: /db
+            \\consensus-transaction-pool:
+            \\  max-pending-transactions: 7
+            \\  max-user-bytes-per-second: 1000
+            \\
+        );
+        defer l.deinit();
+        try std.testing.expectEqual(@as(usize, 7), l.cfg.tx_pool.maxPending(null));
+        try std.testing.expectEqual(@as(?u64, 1000), l.cfg.tx_pool.maxUserBytesPerSecond(512 * 1024));
+    }
+    try std.testing.expectError(error.BadConfig, parse(gpa, "db-path: /db\nconsensus-transaction-pool:\n  max-user-bytes-per-second: 0\n"));
 }

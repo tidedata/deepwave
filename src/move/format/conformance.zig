@@ -7,7 +7,9 @@
 //!   vectors/move-binary/packs/pack-NNN.mvp   modules, each u32 LE length + bytes
 //!   vectors/move-binary/truth/pack-NNN.jsonl line i = module i: {"h","items":[{"pv","de"}]}
 //!   vectors/move-verify/truth/pack-NNN.jsonl line i = module i: {"h","items":[{"pv","move","sui","units"}]}
-//! An item is one (module, protocol version) pair.
+//!   vectors/move-regex/truth/pack-NNN.txt.zst  line i = module i: the regex reference-safety
+//!     sanity check per function (tools/truth/validity `verifier-corpus`)
+//! An item is one (module, protocol version) pair (move-regex: one module at protocol 141).
 const std = @import("std");
 const harness = @import("harness");
 const ff = @import("file_format.zig");
@@ -38,6 +40,12 @@ pub const suites = [_]harness.Suite{
             .{ .name = "verify", .argv = &.{ "{release}/zui-truth-move-format", "bench", "verify" } },
         },
         .inputs = .{ .dir = "vectors/move-binary/packs", .suffix = ".mvp" },
+    },
+    .{
+        .name = "move-regex",
+        .lane = "move-format",
+        .doc = "regex reference-safety sanity check (signing, protocol 141) per function of every module: verdict and the regex meter's units, adds and add sequence hash equal Rust",
+        .run = runRegex,
     },
 };
 
@@ -455,4 +463,94 @@ fn benchVerify(ctx: *harness.Ctx) !void {
             }
         }
     }.f);
+}
+
+// ---------------------------------------------------------------------------------------------
+// move-regex (PARITY.md G37)
+
+const RegexState = struct { cfg: Config };
+
+/// Protocol 141 as signing configures it (`verifier_config(Some(limits_for_signing()))`,
+/// `binary_config(Some(true))`): the execution config of configs.jsonl with the signing limits.
+/// At 141 additional_borrow_checks and deprecate_global_storage_ops are already on.
+fn runRegex(ctx: *harness.Ctx) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(ctx.gpa);
+    defer arena_state.deinit();
+    const configs = try loadConfigs(ctx, arena_state.allocator());
+    var cfg = (configs.get(141) orelse return error.NoConfig141).*;
+    cfg.verifier.max_back_edges_per_function = 10_000;
+    cfg.verifier.max_back_edges_per_module = 10_000;
+    cfg.verifier.sanity_check_with_regex_reference_safety = 2_200_000;
+    cfg.verifier.additional_borrow_checks = true;
+    cfg.verifier.deprecate_global_storage_ops = true;
+    cfg.binary.deprecate_global_storage_ops = true;
+    const state: RegexState = .{ .cfg = cfg };
+    try ctx.forEachFile("vectors/move-regex/truth", ".txt.zst", &state, regexPack);
+}
+
+fn regexPack(state: *const RegexState, ctx: *harness.Ctx, name: []const u8) !void {
+    const a = ctx.scratch();
+    const pack = packName(name);
+    const truth = try ctx.readZstd(try std.fmt.allocPrint(a, "vectors/move-regex/truth/{s}", .{name}), 1 << 30);
+    const pack_bytes = try ctx.readFile(try std.fmt.allocPrint(a, "vectors/move-binary/packs/{s}.mvp", .{pack}), 1 << 30);
+    const modules = try splitPack(a, pack_bytes);
+    var item_arena: std.heap.ArenaAllocator = .init(ctx.gpa);
+    defer item_arena.deinit();
+    var scratch: std.heap.ArenaAllocator = .init(ctx.gpa);
+    defer scratch.deinit();
+    var it = std.mem.splitScalar(u8, truth, '\n');
+    var i: usize = 0;
+    while (it.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        if (ctx.done()) return;
+        defer i += 1;
+        if (i >= modules.len) return error.TruthPackMismatch;
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse return error.BadTruth;
+        const id = line[0..tab];
+        if (!ctx.selected(id)) continue;
+        _ = item_arena.reset(.retain_capacity);
+        checkRegexItem(ctx, item_arena.allocator(), &scratch, id, modules[i], &state.cfg, line[tab + 1 ..]);
+    }
+    if (i != modules.len) return error.TruthPackMismatch;
+}
+
+fn checkRegexItem(ctx: *harness.Ctx, arena: std.mem.Allocator, scratch: *std.heap.ArenaAllocator, id: []const u8, bytes: []const u8, cfg: *const Config, want: []const u8) void {
+    // a Rust panic on a malformed module: nothing to compare
+    if (std.mem.eql(u8, want, "panic")) return ctx.skip(id, "Rust verifier panicked");
+    var c = ctx.check(id);
+    defer _ = c.finish();
+    const m = switch (deser.deserialize(arena, bytes, &cfg.binary) catch return c.failf("out of memory", .{})) {
+        .ok => |m| m,
+        .err => |e| {
+            if (!std.mem.eql(u8, want, "d")) c.failf("rust deserializes, zig fails with {s}", .{@tagName(e.major)});
+            return;
+        },
+    };
+    if (std.mem.eql(u8, want, "d")) return c.failf("rust fails to deserialize, zig deserializes", .{});
+    var out: std.ArrayList(vf.RegexTrace) = .empty;
+    const pre = vf.regexTrace(arena, scratch, &cfg.verifier, &m, &out) catch return c.failf("out of memory", .{});
+    if (std.mem.startsWith(u8, want, "u ")) {
+        const major = std.fmt.parseInt(u64, want[2..], 10) catch return c.failf("bad truth {s}", .{want});
+        if (pre) |e| {
+            if (@intFromEnum(e.major) != major) c.failf("before code units: rust status {d}, zig {d} ({s})", .{ major, @intFromEnum(e.major), @tagName(e.major) });
+        } else c.failf("rust fails before code units (status {d}), zig passes", .{major});
+        return;
+    }
+    if (pre) |e| return c.failf("rust passes the checks before code units, zig fails with {s}", .{@tagName(e.major)});
+    var recs = std.mem.splitScalar(u8, want, ';');
+    var k: usize = 0;
+    while (recs.next()) |rec| {
+        // a module without functions has an empty record list
+        if (rec.len == 0) continue;
+        defer k += 1;
+        if (k >= out.items.len) return c.failf("rust has {d}+ functions, zig stopped after {d}", .{ k + 1, out.items.len });
+        const z = out.items[k];
+        var zbuf: [128]u8 = undefined;
+        const zs = if (z.major) |s|
+            std.fmt.bufPrint(&zbuf, "{d}:{d}:{d}:{d}:{x}", .{ z.fidx, @intFromEnum(s), z.units, z.adds, z.hash }) catch unreachable
+        else
+            std.fmt.bufPrint(&zbuf, "{d}:ok:{d}:{d}:{x}", .{ z.fidx, z.units, z.adds, z.hash }) catch unreachable;
+        if (!std.mem.eql(u8, rec, zs)) return c.failf("function record\n  rust {s}\n  zig  {s}{s}", .{ rec, zs, if (z.major) |s| @tagName(s) else "" });
+    }
+    if (k != out.items.len) c.failf("rust has {d} function records, zig {d}", .{ k, out.items.len });
 }

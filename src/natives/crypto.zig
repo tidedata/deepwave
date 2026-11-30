@@ -622,31 +622,98 @@ pub fn check_zklogin_issuer_internal(c: *Ctx, _: []const TyArg, args: []Value) E
 
 // ---- natives that are off on mainnet ----------------------------------------------------------
 //
-// `vdf` (enable_vdf) and `rangeproofs` (enable_verify_bulletproofs_ristretto255) are enabled only
-// on chains other than mainnet and testnet (vdf) or other than mainnet (bulletproofs), at every
-// protocol version. On mainnet they abort NOT_SUPPORTED before charging anything. deepwave implements
-// that path; with the flag on (devnet configs) they are not implemented and return an invariant
-// violation rather than a made-up answer.
-
-pub fn vdf_verify_internal(c: *Ctx, _: []const TyArg, _: []Value) Error!Outcome {
-    if (!c.flag("enable_vdf")) return c.abort(1); // NOT_SUPPORTED_ERROR
-    return Ctx.invariant();
-}
-
-pub fn hash_to_input_internal(c: *Ctx, _: []const TyArg, _: []Value) Error!Outcome {
-    if (!c.flag("enable_vdf")) return c.abort(1); // NOT_SUPPORTED_ERROR
-    return Ctx.invariant();
-}
+// `rangeproofs` (enable_verify_bulletproofs_ristretto255: every chain but mainnet from 127, devnet
+// from 122) and `vdf` (enable_vdf: chains other than mainnet and testnet, from 49). With the flag
+// off they abort NOT_SUPPORTED before charging anything.
 
 /// The pre-DST entry: disabled in Rust at every version (no Move declaration reaches it).
 pub fn verify_bulletproofs_ristretto255(c: *Ctx, _: []const TyArg, _: []Value) Error!Outcome {
     return c.abort(0); // NOT_SUPPORTED
 }
 
-pub fn verify_bulletproofs_with_dst_ristretto255(c: *Ctx, _: []const TyArg, _: []Value) Error!Outcome {
-    if (!c.flag("enable_verify_bulletproofs_ristretto255")) return c.abort(0); // NOT_SUPPORTED
-    return Ctx.invariant();
+const BP_NOT_SUPPORTED: u64 = 0;
+const BP_INVALID_PROOF: u64 = 1;
+const BP_INVALID_RANGE: u64 = 2;
+const BP_INVALID_BATCH_SIZE: u64 = 3;
+/// rangeproofs.rs `DEFAULT_MAX_TOTAL_BITS` (max_bulletproofs_total_bits unset: before 137).
+const BP_DEFAULT_MAX_TOTAL_BITS: u64 = 512;
+
+/// rangeproofs.rs `verify_bulletproofs_with_dst_ristretto255(proof, bits, commitments, dst)`:
+/// base cost, proof size and format, range, batch size, then the per-bit cost and the
+/// verification (sig.bulletproofs).
+pub fn verify_bulletproofs_with_dst_ristretto255(c: *Ctx, _: []const TyArg, args: []Value) Error!Outcome {
+    if (!c.flag("enable_verify_bulletproofs_ristretto255")) return c.abort(BP_NOT_SUPPORTED);
+    const max_total_bits = c.popt("max_bulletproofs_total_bits") orelse BP_DEFAULT_MAX_TOTAL_BITS;
+    switch (chargeOpt(c, c.popt("verify_bulletproofs_ristretto255_base_cost"))) {
+        .ok => {},
+        .oog => return c.oog(),
+        .missing => return Ctx.invariant(),
+    }
+    const proof_bytes = try abi.bytesOf(c.arena, args[0]);
+    if (proof_bytes.len > sig.bulletproofs.serializedSize(max_total_bits)) return c.abort(BP_INVALID_PROOF);
+    const proof = sig.bulletproofs.parse(proof_bytes) orelse return c.abort(BP_INVALID_PROOF);
+    const bits: u64 = args[1].u8;
+    if (bits != 8 and bits != 16 and bits != 32 and bits != 64) return c.abort(BP_INVALID_RANGE);
+    const commitments = try abi.vecOfBytesOf(c.arena, args[2]);
+    const length: u64 = commitments.len;
+    const total_bits = length * bits;
+    if (length == 0 or !std.math.isPowerOfTwo(length) or total_bits > max_total_bits) return c.abort(BP_INVALID_BATCH_SIZE);
+    const per_bit = c.popt("verify_bulletproofs_ristretto255_cost_per_bit_and_commitment") orelse return Ctx.invariant();
+    if (!c.charge(per_bit *| total_bits)) return c.oog();
+    // PedersenCommitment(RistrettoPoint::from_trusted_byte_array): 32 bytes that decompress,
+    // else INTERNAL_TYPE_ERROR (the framework only passes Element<ristretto255::G> bytes).
+    const cs = try c.arena.alloc([32]u8, commitments.len);
+    for (commitments, cs) |b, *o| {
+        if (b.len != 32) return Ctx.err(.INTERNAL_TYPE_ERROR, null);
+        if (sig.ristretto255.Ristretto.decode(b[0..32]) == null) return Ctx.err(.INTERNAL_TYPE_ERROR, null);
+        o.* = b[0..32].*;
+    }
+    const dst = try abi.bytesOf(c.arena, args[3]);
+    // Scratch outside the transaction arena: one verification needs at most ~0.6 MB (1024 bits),
+    // freed before returning, so repeated calls do not grow the arena.
+    const scratch = try std.heap.page_allocator.alloc(u8, sig.bulletproofs.scratchLen(@intCast(bits), cs.len));
+    defer std.heap.page_allocator.free(scratch);
+    const ok = sig.bulletproofs.verify(&proof, cs, @intCast(bits), dst, scratch);
+    return c.ok1(.{ .bool = ok });
 }
+
+pub fn vdf_verify_internal(c: *Ctx, _: []const TyArg, args: []Value) Error!Outcome {
+    if (!c.flag("enable_vdf")) return c.abort(VDF_NOT_SUPPORTED);
+    switch (chargeOpt(c, c.popt("vdf_verify_vdf_cost"))) {
+        .ok => {},
+        .oog => return c.oog(),
+        .missing => return Ctx.invariant(),
+    }
+    const input = try abi.bytesOf(c.arena, args[0]);
+    const output = try abi.bytesOf(c.arena, args[1]);
+    const proof = try abi.bytesOf(c.arena, args[2]);
+    const iterations = args[3].u64;
+    // Scratch outside the transaction arena (a few hundred KB, freed on return).
+    return switch (try sig.vdf.verifyBcs(std.heap.smp_allocator, input, output, proof, iterations)) {
+        .invalid_input => c.abort(VDF_INVALID_INPUT),
+        .ok => |v| c.ok1(.{ .bool = v }),
+        // A Rust panic (process abort under panic = abort); unreachable for group elements.
+        .rust_panic => Ctx.invariant(),
+    };
+}
+
+pub fn hash_to_input_internal(c: *Ctx, _: []const TyArg, args: []Value) Error!Outcome {
+    if (!c.flag("enable_vdf")) return c.abort(VDF_NOT_SUPPORTED);
+    switch (chargeOpt(c, c.popt("vdf_hash_to_input_cost"))) {
+        .ok => {},
+        .oog => return c.oog(),
+        .missing => return Ctx.invariant(),
+    }
+    const message = try abi.bytesOf(c.arena, args[0]);
+    return switch (try sig.vdf.hashToInputBcs(std.heap.smp_allocator, c.arena, message)) {
+        .invalid_input => c.abort(VDF_INVALID_INPUT),
+        .ok => |out| c.ok1Bytes(out),
+        .rust_panic => Ctx.invariant(),
+    };
+}
+
+const VDF_INVALID_INPUT: u64 = 0;
+const VDF_NOT_SUPPORTED: u64 = 1;
 
 test "groth16 v142 check_groth16_pvk_length: a key for n inputs is n + 1 G1 points" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -670,4 +737,160 @@ test "groth16 v142 check_groth16_pvk_length: a key for n inputs is n + 1 G1 poin
         try std.testing.expectEqual(@as(u64, 0), out.abort.code); // INVALID_VERIFYING_KEY
         try std.testing.expect(out.abort.cost > 0);
     }
+}
+
+const NativeTest = struct {
+    arena_state: std.heap.ArenaAllocator,
+    tx: abi.TxContext = .{ .sender = @splat(1), .digest = @splat(2), .epoch = 1, .epoch_timestamp_ms = 0, .rgp = 1, .gas_price = 1, .gas_budget = 1, .sponsor = null },
+    rt: abi.ObjectRuntime = .{},
+
+    fn ctx(t: *NativeTest, version: u64, chain: protocol.Chain) !Ctx {
+        return abi.Ctx.init(t.arena_state.allocator(), try protocol.get(version, chain), 1_000_000_000, &t.tx, &t.rt);
+    }
+
+    fn hex(t: *NativeTest, h: []const u8) !Value {
+        const out = try t.arena_state.allocator().alloc(u8, h.len / 2);
+        _ = try std.fmt.hexToBytes(out, h);
+        return .{ .bytes = out };
+    }
+};
+
+test "vdf natives v142: NOT_SUPPORTED on mainnet and testnet before any charge; devnet verdicts and gas" {
+    var t: NativeTest = .{ .arena_state = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    defer t.arena_state.deinit();
+    const tv = sig.vdf.test_vectors;
+    const input = try t.hex(tv.input);
+    const output = try t.hex(tv.output);
+    const proof = try t.hex(tv.proof);
+    for ([_]protocol.Chain{ .mainnet, .testnet }) |ch| {
+        var c = try t.ctx(142, ch);
+        var args = [_]Value{ input, output, proof, .{ .u64 = 100 } };
+        const out = try vdf_verify_internal(&c, &.{}, &args);
+        try std.testing.expectEqual(@as(u64, VDF_NOT_SUPPORTED), out.abort.code);
+        try std.testing.expectEqual(@as(u64, 0), out.abort.cost);
+        var args1 = [_]Value{.{ .bytes = "seed" }};
+        const out1 = try hash_to_input_internal(&c, &.{}, &args1);
+        try std.testing.expectEqual(@as(u64, VDF_NOT_SUPPORTED), out1.abort.code);
+    }
+    {
+        var c = try t.ctx(142, .unknown);
+        var args = [_]Value{ input, output, proof, .{ .u64 = 100 } };
+        const out = try vdf_verify_internal(&c, &.{}, &args);
+        try std.testing.expectEqual(@as(u64, 1500), out.ok.cost);
+        try std.testing.expect(out.ok.rets[0].bool);
+    }
+    {
+        var c = try t.ctx(142, .unknown);
+        var args = [_]Value{ input, output, proof, .{ .u64 = 101 } };
+        const out = try vdf_verify_internal(&c, &.{}, &args);
+        try std.testing.expect(!out.ok.rets[0].bool);
+    }
+    {
+        var c = try t.ctx(142, .unknown);
+        var args = [_]Value{ .{ .bytes = &.{ 0xab, 0xcd } }, output, proof, .{ .u64 = 100 } };
+        const out = try vdf_verify_internal(&c, &.{}, &args);
+        try std.testing.expectEqual(@as(u64, VDF_INVALID_INPUT), out.abort.code);
+        try std.testing.expectEqual(@as(u64, 1500), out.abort.cost);
+    }
+    {
+        var c = try t.ctx(142, .unknown);
+        var args = [_]Value{.{ .bytes = "seed" }};
+        const out = try hash_to_input_internal(&c, &.{}, &args);
+        try std.testing.expectEqual(@as(u64, 100), out.ok.cost);
+        try std.testing.expectEqualSlices(u8, (try t.hex(tv.seed_expected)).bytes, out.ok.rets[0].bytes);
+    }
+}
+
+test "verify_bulletproofs_with_dst_ristretto255 v142: gating, abort order and per-bit gas" {
+    var t: NativeTest = .{ .arena_state = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    defer t.arena_state.deinit();
+    const a = t.arena_state.allocator();
+    const reg = sig.bulletproofs.regression;
+    const proof = try t.hex(reg.proof_hex);
+    const cs = try a.alloc(Value, reg.commitments_hex.len);
+    for (cs, reg.commitments_hex) |*o, h| o.* = try t.hex(h);
+    const dst: Value = .{ .bytes = "test" };
+    const base: u64 = 23866;
+    const per_bit: u64 = 621;
+    {
+        var c = try t.ctx(142, .mainnet);
+        var args = [_]Value{ proof, .{ .u8 = 32 }, .{ .vector = cs }, dst };
+        const out = try verify_bulletproofs_with_dst_ristretto255(&c, &.{}, &args);
+        try std.testing.expectEqual(@as(u64, BP_NOT_SUPPORTED), out.abort.code);
+        try std.testing.expectEqual(@as(u64, 0), out.abort.cost);
+    }
+    {
+        var c = try t.ctx(142, .unknown);
+        var args = [_]Value{ proof, .{ .u8 = 32 }, .{ .vector = cs }, dst };
+        const out = try verify_bulletproofs_with_dst_ristretto255(&c, &.{}, &args);
+        try std.testing.expect(out.ok.rets[0].bool);
+        try std.testing.expectEqual(base + per_bit * 256, out.ok.cost);
+    }
+    {
+        // A valid proof for other bits: verifies false, charged for 8 x 64 bits.
+        var c = try t.ctx(142, .unknown);
+        var args = [_]Value{ proof, .{ .u8 = 64 }, .{ .vector = cs }, dst };
+        const out = try verify_bulletproofs_with_dst_ristretto255(&c, &.{}, &args);
+        try std.testing.expect(!out.ok.rets[0].bool);
+        try std.testing.expectEqual(base + per_bit * 512, out.ok.cost);
+    }
+    {
+        var c = try t.ctx(142, .unknown);
+        var args = [_]Value{ proof, .{ .u8 = 7 }, .{ .vector = cs }, dst };
+        const out = try verify_bulletproofs_with_dst_ristretto255(&c, &.{}, &args);
+        try std.testing.expectEqual(@as(u64, BP_INVALID_RANGE), out.abort.code);
+        try std.testing.expectEqual(base, out.abort.cost);
+    }
+    {
+        var c = try t.ctx(142, .unknown);
+        var args = [_]Value{ proof, .{ .u8 = 32 }, .{ .vector = cs[0..3] }, dst };
+        const out = try verify_bulletproofs_with_dst_ristretto255(&c, &.{}, &args);
+        try std.testing.expectEqual(@as(u64, BP_INVALID_BATCH_SIZE), out.abort.code);
+    }
+    {
+        // 64 x 32 bits is over max_bulletproofs_total_bits (1024).
+        const many = try a.alloc(Value, 64);
+        for (many, 0..) |*o, i| o.* = cs[i % cs.len];
+        var c = try t.ctx(142, .unknown);
+        var args = [_]Value{ proof, .{ .u8 = 32 }, .{ .vector = many }, dst };
+        const out = try verify_bulletproofs_with_dst_ristretto255(&c, &.{}, &args);
+        try std.testing.expectEqual(@as(u64, BP_INVALID_BATCH_SIZE), out.abort.code);
+    }
+    {
+        const long = try a.alloc(u8, sig.bulletproofs.serializedSize(1024) + 32);
+        @memset(long, 0);
+        var c = try t.ctx(142, .unknown);
+        var args = [_]Value{ .{ .bytes = long }, .{ .u8 = 32 }, .{ .vector = cs }, dst };
+        const out = try verify_bulletproofs_with_dst_ristretto255(&c, &.{}, &args);
+        try std.testing.expectEqual(@as(u64, BP_INVALID_PROOF), out.abort.code);
+        try std.testing.expectEqual(base, out.abort.cost);
+    }
+    {
+        const bad = try a.dupe(Value, cs);
+        const ff32: [32]u8 = @splat(0xff);
+        bad[0] = .{ .bytes = &ff32 };
+        var c = try t.ctx(142, .unknown);
+        var args = [_]Value{ proof, .{ .u8 = 32 }, .{ .vector = bad }, dst };
+        const out = try verify_bulletproofs_with_dst_ristretto255(&c, &.{}, &args);
+        try std.testing.expectEqual(abi.StatusCode.INTERNAL_TYPE_ERROR, out.err.status);
+    }
+}
+
+test "off-mainnet crypto gating (sui-protocol-config 1.84): vdf and ML-DSA devnet only, bulletproofs not on mainnet" {
+    for ([_]u64{ 141, 142 }) |v| {
+        const m = try protocol.get(v, .mainnet);
+        const t = try protocol.get(v, .testnet);
+        const d = try protocol.get(v, .unknown);
+        try std.testing.expect(!m.feature_flags.enable_vdf and !t.feature_flags.enable_vdf and d.feature_flags.enable_vdf);
+        try std.testing.expect(!m.feature_flags.mldsa65_auth and !t.feature_flags.mldsa65_auth and d.feature_flags.mldsa65_auth);
+        try std.testing.expect(!m.feature_flags.enable_verify_bulletproofs_ristretto255);
+        try std.testing.expect(t.feature_flags.enable_verify_bulletproofs_ristretto255 and d.feature_flags.enable_verify_bulletproofs_ristretto255);
+        try std.testing.expectEqual(@as(?u64, 1024), d.max_bulletproofs_total_bits);
+    }
+    // ML-DSA from 139 on devnet; bulletproofs on devnet from 122, testnet from 127.
+    try std.testing.expect(!(try protocol.get(138, .unknown)).feature_flags.mldsa65_auth);
+    try std.testing.expect((try protocol.get(139, .unknown)).feature_flags.mldsa65_auth);
+    try std.testing.expect(!(try protocol.get(121, .unknown)).feature_flags.enable_verify_bulletproofs_ristretto255);
+    try std.testing.expect((try protocol.get(122, .unknown)).feature_flags.enable_verify_bulletproofs_ristretto255);
+    try std.testing.expect(!(try protocol.get(126, .testnet)).feature_flags.enable_verify_bulletproofs_ristretto255);
 }

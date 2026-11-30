@@ -14,6 +14,8 @@
 //!   bench <name> --iters N --list <file>  time Rust on the calls listed (one calls.jsonl path)
 //!   cut <v0|v1|v2|v3> <pv> <vectors_dir>  re-run the protocol-141 calls on an older execution cut
 //!                                         (src/cut.rs), writing under move-vm-{gas,trace}/cuts/<vN>/
+//!   arena corpus|synth <corpus> <vectors> the JIT package arena (src/arena.rs), under move-vm-arena/
+//!   arena bump <out.jsonl> <n>            random allocation sequences on the package arena
 //!
 //! Output formats: README.md next to this file.
 use anyhow::{Context, Result, anyhow, bail};
@@ -71,6 +73,7 @@ const SYNTH_SEEDS_PER_FN: usize = 15;
 const TRACE_EVERY: usize = 7;
 const TRACE_MAX_INS: u64 = 20_000;
 
+mod arena;
 mod cut;
 
 fn main() -> Result<()> {
@@ -86,6 +89,7 @@ fn main() -> Result<()> {
         Some("run") => cmd_run(&args[2..]),
         Some("bench") => cmd_bench(&args[2..]),
         Some("cut") => cut::cmd_cut(&args[2..]),
+        Some("arena") => arena::cmd_arena(&args[2..]),
         Some("cut-trace") => cut::cmd_cut_trace(&args[2..]),
         _ => bail!("usage: zui-truth-move-vm build <corpus> <vectors> | run <vectors> <id> | bench <name> --iters N --list <file> | cut <v0|v1|v2|v3> <pv> <vectors>"),
     }

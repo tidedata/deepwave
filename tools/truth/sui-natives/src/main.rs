@@ -20,6 +20,8 @@ mod zkl;
 mod vm;
 #[cfg(feature = "sui_184")]
 mod v142;
+#[cfg(feature = "sui_184")]
+mod offmain;
 
 use anyhow::{Context, Result, anyhow};
 use fastcrypto::traits::{KeyPair as _, Signer, ToFromBytes};
@@ -35,13 +37,17 @@ const BIG: u64 = 1_000_000_000_000;
 // The built-in framework's protocol version (the tree's MAX_PROTOCOL_VERSION).
 #[cfg(not(feature = "sui_184"))]
 const PV_MAX: u64 = 141;
-#[cfg(feature = "sui_184")]
+#[cfg(all(feature = "sui_184", not(feature = "sui_185")))]
 const PV_MAX: u64 = 142;
+#[cfg(feature = "sui_185")]
+const PV_MAX: u64 = 144;
 const PV_MIN_V4: u64 = 119;
 
 struct Item {
     id: String,
     pv: u64,
+    /// 0 mainnet, 1 testnet, 2 devnet (`Chain::Unknown`): the protocol config the item runs under.
+    chain: u8,
     ctx: Option<Ctx>,
     calls: Vec<Call>,
     env: Option<vm::ObjEnv>,
@@ -88,7 +94,12 @@ impl Gen {
         self.push_full(group, id, PV_MAX, None, calls)
     }
     fn push_full(&mut self, group: &str, id: String, pv: u64, ctx: Option<Ctx>, calls: Vec<Call>) {
-        self.items.entry(group.to_string()).or_default().push(Item { id, pv, ctx, calls, env: None });
+        self.items.entry(group.to_string()).or_default().push(Item { id, pv, chain: 0, ctx, calls, env: None });
+    }
+    /// An item under another chain's protocol config (off-mainnet natives).
+    #[allow(dead_code)]
+    fn push_on(&mut self, group: &str, id: String, pv: u64, chain: u8, calls: Vec<Call>) {
+        self.items.entry(group.to_string()).or_default().push(Item { id, pv, chain, ctx: None, calls, env: None });
     }
     fn lines(&self, rel: &str) -> Vec<J> {
         let p = self.corpus.join(rel);
@@ -669,17 +680,17 @@ fn run_natives_v142(corpus: &Path) -> Result<()> {
 fn write_groups(g: &Gen, corpus: &Path) -> Result<()> {
     let out_dir = corpus.join("vectors/natives");
     std::fs::create_dir_all(&out_dir)?;
-    let mut envs: BTreeMap<u64, Env> = BTreeMap::new();
+    let mut envs: BTreeMap<(u64, u8), Env> = BTreeMap::new();
     let mut total = 0usize;
     let mut bad = 0usize;
     for (grp, items) in &g.items {
         let path = out_dir.join(format!("{grp}.jsonl"));
         let mut f = std::io::BufWriter::new(std::fs::File::create(&path)?);
         for it in items {
-            if !envs.contains_key(&it.pv) {
-                envs.insert(it.pv, Env::new(it.pv)?);
+            if !envs.contains_key(&(it.pv, it.chain)) {
+                envs.insert((it.pv, it.chain), Env::new_on(it.pv, it.chain)?);
             }
-            let env = &envs[&it.pv];
+            let env = &envs[&(it.pv, it.chain)];
             let ctx = it.ctx.clone().unwrap_or(DEFAULT_CTX);
             let (truths, results) = match env.run_env(&it.calls, &ctx, it.env.as_ref()) {
                 Ok(t) => t,
@@ -718,6 +729,11 @@ fn write_groups(g: &Gen, corpus: &Path) -> Result<()> {
                 "rgp": c.rgp, "gas_price": c.gas_price, "gas_budget": c.gas_budget, "sponsor": c.sponsor.map(|s| hx(&s)),
             }));
             let mut line = json!({"id": format!("{grp}/{}", it.id), "pv": it.pv, "ctx": ctxj, "calls": calls});
+            match it.chain {
+                1 => line["chain"] = json!("testnet"),
+                2 => line["chain"] = json!("devnet"),
+                _ => {}
+            }
             if let Some(e) = &it.env {
                 line["env"] = json!({
                     "metered": !e.unmetered,

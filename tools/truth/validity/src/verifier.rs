@@ -13,9 +13,11 @@
 
 use crate::common::{Out, verdict};
 use move_binary_format::file_format::{
-    AddressIdentifierIndex, Bytecode, CodeUnit, CompiledModule, FunctionDefinition,
+    AbilitySet, AddressIdentifierIndex, Bytecode, CodeUnit, CompiledModule, DatatypeHandle,
+    DatatypeHandleIndex, FieldDefinition, FieldHandle, FieldHandleIndex, FunctionDefinition,
     FunctionHandle, FunctionHandleIndex, IdentifierIndex, ModuleHandle, ModuleHandleIndex,
-    Signature, SignatureIndex, SignatureToken, Visibility, empty_module,
+    Signature, SignatureIndex, SignatureToken, StructDefinition, StructDefinitionIndex,
+    StructFieldInformation, TypeSignature, Visibility, empty_module,
 };
 use move_core_types::account_address::AccountAddress;
 use move_core_types::identifier::Identifier;
@@ -64,14 +66,26 @@ impl Mod {
     }
 
     fn fun(&mut self, name: &str, locals: Vec<SignatureToken>, code: Vec<Bytecode>) -> &mut Self {
+        self.fun_sig(name, vec![], vec![], locals, code)
+    }
+
+    fn fun_sig(
+        &mut self,
+        name: &str,
+        params: Vec<SignatureToken>,
+        ret: Vec<SignatureToken>,
+        locals: Vec<SignatureToken>,
+        code: Vec<Bytecode>,
+    ) -> &mut Self {
         let name = self.ident(name);
-        let empty = self.sig(vec![]);
+        let parameters = self.sig(params);
+        let return_ = self.sig(ret);
         let locals = self.sig(locals);
         self.m.function_handles.push(FunctionHandle {
             module: ModuleHandleIndex(0),
             name,
-            parameters: empty,
-            return_: empty,
+            parameters,
+            return_,
             type_parameters: vec![],
         });
         self.m.function_defs.push(FunctionDefinition {
@@ -82,6 +96,30 @@ impl Mod {
             code: Some(CodeUnit { locals, code, jump_tables: vec![] }),
         });
         self
+    }
+
+    /// `struct <name> has copy, drop { f0: u64, .. }`: its datatype handle and field handles.
+    fn add_struct(&mut self, name: &str, fields: usize) -> (DatatypeHandleIndex, Vec<FieldHandleIndex>) {
+        let name = self.ident(name);
+        self.m.datatype_handles.push(DatatypeHandle {
+            module: ModuleHandleIndex(0),
+            name,
+            abilities: AbilitySet::EMPTY | move_binary_format::file_format::Ability::Copy | move_binary_format::file_format::Ability::Drop,
+            type_parameters: vec![],
+        });
+        let dh = DatatypeHandleIndex((self.m.datatype_handles.len() - 1) as u16);
+        let fds = (0..fields)
+            .map(|i| FieldDefinition { name: self.ident(&format!("f{i}")), signature: TypeSignature(T::U64) })
+            .collect();
+        self.m.struct_defs.push(StructDefinition { struct_handle: dh, field_information: StructFieldInformation::Declared(fds) });
+        let sd = StructDefinitionIndex((self.m.struct_defs.len() - 1) as u16);
+        let fhs = (0..fields)
+            .map(|i| {
+                self.m.field_handles.push(FieldHandle { owner: sd, field: i as u16 });
+                FieldHandleIndex((self.m.field_handles.len() - 1) as u16)
+            })
+            .collect();
+        (dh, fhs)
     }
 
     fn bytes(&self) -> Vec<u8> {
@@ -180,6 +218,169 @@ fn heavy_then_fail_mod(name: &str, n: usize) -> Vec<u8> {
     m.fun("heavy", l, c);
     m.fun("bad", vec![], vec![B::LdU64(1), B::Ret]);
     m.bytes()
+}
+
+// -- regex reference safety sanity check families (PARITY.md G37) --------------------------------
+// That check runs on its own meter (2.2M units per function and per module) after the classic
+// reference safety pass, so reference-heavy code times out there first. Each shape below
+// exercises a different part of the regex borrow graph (label, field, call `.*`, vector, join).
+
+/// `refs_code(n)` with `k` `Nop`s before the `Ret`: one regex meter unit each (STEP_BASE_COST),
+/// which pins the trip to the unit.
+fn refs_nops_code(n: usize, k: usize) -> (Vec<SignatureToken>, Vec<Bytecode>) {
+    let (l, mut c) = refs_code(n);
+    let ret = c.pop().unwrap();
+    c.extend(std::iter::repeat_n(B::Nop, k));
+    c.push(ret);
+    (l, c)
+}
+
+fn refs_nops_mod(name: &str, n: usize, k: usize) -> Vec<u8> {
+    let (l, c) = refs_nops_code(n, k);
+    Mod::new(name).fun("f", l, c).bytes()
+}
+
+/// `y = 0; m = &mut y; m2 = copy m; *m = 1; drop m2`: the classic pass rejects the write
+/// (WRITEREF_EXISTS_BORROW_ERROR, not a timeout), the regex pass accepts it (an epsilon alias).
+/// `base` is the first free local after the `refs_code` locals.
+fn writeref_alias_tail(base: u8) -> (Vec<SignatureToken>, Vec<Bytecode>) {
+    let (y, m, m2) = (base, base + 1, base + 2);
+    let locals = vec![T::U64, T::MutableReference(Box::new(T::U64)), T::MutableReference(Box::new(T::U64))];
+    let code = vec![
+        B::LdU64(0), B::StLoc(y), B::MutBorrowLoc(y), B::StLoc(m), B::CopyLoc(m), B::StLoc(m2),
+        B::LdU64(1), B::MoveLoc(m), B::WriteRef, B::MoveLoc(m2), B::Pop,
+    ];
+    (locals, code)
+}
+
+/// `refs_code(n)` and then the classic-only rejection: the regex pass still runs (the classic
+/// failure is not a complexity one) and its meter trip turns the module's pass into a timeout.
+fn refs_classic_fail_mod(name: &str, n: usize) -> Vec<u8> {
+    let (mut l, mut c) = refs_code(n);
+    let ret = c.pop().unwrap();
+    let (tl, tc) = writeref_alias_tail(l.len() as u8);
+    l.extend(tl);
+    c.extend(tc);
+    c.push(ret);
+    Mod::new(name).fun("f", l, c).bytes()
+}
+
+/// Regex module scope: `f0` (refs_code(n0), just under the function limit), then `k` `Nop`s in
+/// `f1`, then a function the classic pass rejects with a timeout status (COPYLOC_EXISTS_BORROW).
+/// When f1's regex units transferred to the module scope pass 2.2M, the BoundMeter's
+/// CONSTRAINT_NOT_SATISFIED (not a timeout) ends the module's verification before `bad`: ok.
+fn regex_module_mod(name: &str, n0: usize, k: usize) -> Vec<u8> {
+    let mut m = Mod::new(name);
+    let (l, c) = refs_code(n0);
+    m.fun("f0", l, c);
+    let mut code = vec![B::Nop; k];
+    code.push(B::Ret);
+    m.fun("f1", vec![], code);
+    m.fun(
+        "bad",
+        vec![T::U64, T::MutableReference(Box::new(T::U64))],
+        vec![B::LdU64(0), B::StLoc(0), B::MutBorrowLoc(0), B::StLoc(1), B::CopyLoc(0), B::Pop, B::Ret],
+    );
+    m.bytes()
+}
+
+const R: usize = 100;
+
+fn imm(t: SignatureToken) -> SignatureToken {
+    T::Reference(Box::new(t))
+}
+
+/// `s = S { 0, 0 }` then `n` times `r_(i mod R) = &s.f_(i mod 2)`: two-label paths.
+fn field_refs_mod(name: &str, n: usize) -> Vec<u8> {
+    let mut m = Mod::new(name);
+    let (dh, fhs) = m.add_struct("S", 2);
+    let mut locals = vec![T::Datatype(dh)];
+    locals.extend((0..R).map(|_| imm(T::U64)));
+    let mut code = vec![B::LdU64(0), B::LdU64(0), B::Pack(StructDefinitionIndex(0)), B::StLoc(0)];
+    for i in 0..n {
+        code.extend([B::ImmBorrowLoc(0), B::ImmBorrowField(fhs[i % 2]), B::StLoc((1 + i % R) as u8)]);
+    }
+    code.push(B::Ret);
+    m.fun("f", locals, code);
+    m.bytes()
+}
+
+/// `pick(a: &u64, b: &u64): &u64` and `x = 0; y = 0` then `n` times `r_(i mod R) = pick(&x, &y)`:
+/// transferability checks and `.*` extensions of two sources.
+fn call_refs_mod(name: &str, n: usize) -> Vec<u8> {
+    let mut m = Mod::new(name);
+    m.fun_sig("pick", vec![imm(T::U64), imm(T::U64)], vec![imm(T::U64)], vec![], vec![B::MoveLoc(1), B::Pop, B::MoveLoc(0), B::Ret]);
+    let mut locals = vec![T::U64, T::U64];
+    locals.extend((0..R).map(|_| imm(T::U64)));
+    let mut code = vec![B::LdU64(0), B::StLoc(0), B::LdU64(0), B::StLoc(1)];
+    for i in 0..n {
+        code.extend([B::ImmBorrowLoc(0), B::ImmBorrowLoc(1), B::Call(FunctionHandleIndex(0)), B::StLoc((2 + i % R) as u8)]);
+    }
+    code.push(B::Ret);
+    m.fun("f", locals, code);
+    m.bytes()
+}
+
+/// `pickm(a: &mut u64, b: &u64): &mut u64`, `x_0..x_R = 0; y = 0`, then `n` times
+/// `m_(i mod R) = pickm(&mut x_(i mod (R + 1)), &y)` (no live result borrows the `x` it
+/// re-borrows): mutable `.*` extensions, imm/mut transferability.
+fn call_mut_refs_mod(name: &str, n: usize) -> Vec<u8> {
+    let mut m = Mod::new(name);
+    let mt = || T::MutableReference(Box::new(T::U64));
+    m.fun_sig("pickm", vec![mt(), imm(T::U64)], vec![mt()], vec![], vec![B::MoveLoc(1), B::Pop, B::MoveLoc(0), B::Ret]);
+    let y = (R + 1) as u8;
+    let mut locals: Vec<_> = (0..=R + 1).map(|_| T::U64).collect();
+    locals.extend((0..R).map(|_| mt()));
+    let mut code = vec![];
+    for j in 0..=R + 1 {
+        code.extend([B::LdU64(0), B::StLoc(j as u8)]);
+    }
+    for i in 0..n {
+        let x = (i % (R + 1)) as u8;
+        code.extend([B::MutBorrowLoc(x), B::ImmBorrowLoc(y), B::Call(FunctionHandleIndex(0)), B::StLoc((R + 2 + i % R) as u8)]);
+    }
+    code.push(B::Ret);
+    m.fun("f", locals, code);
+    m.bytes()
+}
+
+/// `v = vector[]` then `n` times `r_(i mod R) = vector::borrow(&v, 0)`: freeze and the
+/// VecImmBorrow call.
+fn vec_refs_mod(name: &str, n: usize) -> Vec<u8> {
+    let mut m = Mod::new(name);
+    let el = m.sig(vec![T::U64]);
+    let mut locals = vec![T::Vector(Box::new(T::U64))];
+    locals.extend((0..R).map(|_| imm(T::U64)));
+    let mut code = vec![B::VecPack(el, 0), B::StLoc(0)];
+    for i in 0..n {
+        code.extend([B::ImmBorrowLoc(0), B::LdU64(0), B::VecImmBorrow(el), B::StLoc((1 + i % R) as u8)]);
+    }
+    code.push(B::Ret);
+    m.fun("f", locals, code);
+    m.bytes()
+}
+
+/// `x = 0`, every `r_i = &x`, then a loop whose body re-borrows `n` times into the `r_i` and
+/// copies `r_(i-1)` into `r_i` (new paths reach the loop head, so the join changes the state
+/// and the body runs again).
+fn loop_refs_mod(name: &str, n: usize) -> Vec<u8> {
+    let mut locals = vec![T::U64];
+    locals.extend((0..R).map(|_| imm(T::U64)));
+    let mut code = vec![B::LdU64(0), B::StLoc(0)];
+    for i in 0..R {
+        code.extend([B::ImmBorrowLoc(0), B::StLoc((1 + i) as u8)]);
+    }
+    let head = code.len() as u16;
+    for i in 0..n {
+        let r = 1 + i % R;
+        if i % 3 == 2 {
+            code.extend([B::CopyLoc((1 + (i + R - 1) % R) as u8), B::StLoc(r as u8)]);
+        } else {
+            code.extend([B::ImmBorrowLoc(0), B::StLoc(r as u8)]);
+        }
+    }
+    code.extend([B::LdTrue, B::BrTrue(head), B::Ret]);
+    Mod::new(name).fun("f", locals, code).bytes()
 }
 
 enum Cmd {
@@ -286,6 +487,26 @@ impl Ctx {
         Some(hi)
     }
 
+    /// Smallest n in (lo, hi] whose verdict differs from lo's (either way round); records n - 1
+    /// and n.
+    fn change(&mut self, id: &str, lo: usize, hi: usize, f: impl Fn(usize) -> Vec<Cmd>) -> Option<usize> {
+        let v = |c: &Self, n: usize| verdict(&c.check(&f(n)), |_| None);
+        let at_lo = v(self, lo);
+        if v(self, hi) == at_lo {
+            eprintln!("{id}: no change in ({lo}, {hi}]: {at_lo}");
+            return None;
+        }
+        let (mut lo, mut hi) = (lo, hi);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if v(self, mid) == at_lo { lo = mid } else { hi = mid }
+        }
+        eprintln!("{id}: change at {hi}");
+        self.case(&format!("{id}_{lo}"), f(lo));
+        self.case(&format!("{id}_{hi}"), f(hi));
+        Some(hi)
+    }
+
     fn set_pv(&mut self, pv: u64) {
         self.pv = pv;
         self.pc = ProtocolConfig::get_for_version(ProtocolVersion::new(pv), Chain::Mainnet);
@@ -338,7 +559,29 @@ pub fn run(out_path: &str) -> anyhow::Result<()> {
 
     // The regex reference safety sanity check's own meter (2.2M units per function) trips long
     // before the shared meter on reference-heavy code.
-    c.boundary("fun_meter_regex", 1, 9_500, |n| vec![Cmd::P(vec![refs_mod("fr", 1, n, n)])]);
+    let br = c.boundary("fun_meter_regex", 1, 9_500, |n| vec![Cmd::P(vec![refs_mod("fr", 1, n, n)])]).expect("fun_meter_regex");
+    // to the unit: the largest refs_code under the limit, then Nops
+    c.change("fun_meter_regex_unit", 0, 60_000, move |k| vec![Cmd::P(vec![refs_nops_mod("fu", br - 1, k)])]);
+    // the regex pass runs after a classic rejection that is not about complexity
+    c.change("fun_meter_regex_after_classic_reject", 1, 9_500, |n| vec![Cmd::P(vec![refs_classic_fail_mod("cr", n)])]);
+    // the regex meter's module scope: CONSTRAINT_NOT_SATISFIED from the transfer ends the module
+    c.change("mod_meter_regex_unit", 0, 60_000, move |k| vec![Cmd::P(vec![regex_module_mod("mr", br - 2, k)])]);
+    // a fresh regex meter per module: two modules each just under the function limit pass
+    c.case("regex_meter_per_module", vec![Cmd::P(vec![refs_mod("pa", 1, br - 1, br - 1), refs_mod("pb", 1, br - 1, br - 1)])]);
+    c.case("regex_meter_per_module_cmds", vec![Cmd::P(vec![refs_mod("qa", 1, br - 1, br - 1)]), Cmd::U(vec![refs_mod("qb", 1, br - 1, br - 1)])]);
+    // other graph shapes, each at its regex meter boundary
+    c.change("fun_meter_regex_fields", 1, 4_500, |n| vec![Cmd::P(vec![field_refs_mod("rf", n)])]);
+    c.change("fun_meter_regex_call", 1, 3_000, |n| vec![Cmd::P(vec![call_refs_mod("rc", n)])]);
+    c.change("fun_meter_regex_call_mut", 1, 3_000, |n| vec![Cmd::P(vec![call_mut_refs_mod("rm", n)])]);
+    c.change("fun_meter_regex_vector", 1, 3_000, |n| vec![Cmd::P(vec![vec_refs_mod("rv", n)])]);
+    c.change("fun_meter_regex_loop", 1, 9_000, |n| vec![Cmd::P(vec![loop_refs_mod("rl", n)])]);
+    // accepted by both passes, well under the limits
+    c.case("regex_ok_fields", vec![Cmd::P(vec![field_refs_mod("af", 50)])]);
+    c.case("regex_ok_call", vec![Cmd::P(vec![call_refs_mod("ac", 50)])]);
+    c.case("regex_ok_call_mut", vec![Cmd::P(vec![call_mut_refs_mod("am", 50)])]);
+    c.case("regex_ok_vector", vec![Cmd::P(vec![vec_refs_mod("av", 50)])]);
+    c.case("regex_ok_loop", vec![Cmd::P(vec![loop_refs_mod("al", 50)])]);
+    c.case("regex_ok_classic_reject", vec![Cmd::P(vec![refs_classic_fail_mod("ak", 50)])]);
 
     // The shared meter, with the regex sanity check out of the way.
     c.regex_off = true;

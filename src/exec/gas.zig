@@ -273,6 +273,9 @@ pub const SuiGasStatus = struct {
     max_gas_price_rgp_factor_for_aborted_transactions: ?u64,
     // V3
     force_computation_cost_to_budget: bool = false,
+    pre_execution: u64 = 0,
+    execution_settled: bool = false,
+    max_computation_budget: u64 = 0,
     // V2
     computation_cost: u64 = 0,
     rounding: Rounding,
@@ -313,6 +316,7 @@ pub const SuiGasStatus = struct {
             .object_read_per_byte_cost = try cfg.get("obj_access_cost_read_per_byte"),
             .package_read_per_kb_cost = if (v3) cfg.getOpt("obj_access_cost_read_per_package_kb") else null,
             .max_gas_price_rgp_factor_for_aborted_transactions = cfg.getOpt("max_gas_price_rgp_factor_for_aborted_transactions"),
+            .max_computation_budget = max_computation_budget,
             .rounding = rounding,
         };
     }
@@ -359,9 +363,28 @@ pub const SuiGasStatus = struct {
         return s.move.gasUsedPreGasPrice();
     }
 
+    /// `GasState::settle_pre_execution` (protocol >= 143, `package_publish_charge`): settles
+    /// pre-execution MIST against the budget and caps the execution meter at `budget - mist`.
+    pub fn settlePreExecution(s: *SuiGasStatus, mist: u64) ?GasError {
+        s.pre_execution = mist;
+        if (!s.isUnmetered() and mist >= s.gas_budget) {
+            s.force_computation_cost_to_budget = true;
+            return .InsufficientGas;
+        }
+        if (!s.isUnmetered() and mist > 0) {
+            const cap = @min(s.gas_budget -| mist, s.max_computation_budget);
+            s.move = MoveGasStatus.init(s.move.cost_table, cap, s.user_gas_price, s.move.gas_model_version);
+        }
+        return null;
+    }
+
     fn uncappedComputationCost(s: *const SuiGasStatus) u64 {
         if (s.force_computation_cost_to_budget) return s.gas_budget;
-        return protocol.gas.halfDigitsRounding(s.move.gasUsedPreGasPrice()) *| s.effective_gas_price;
+        const comp = if (s.execution_settled or s.pre_execution == 0)
+            protocol.gas.halfDigitsRounding(s.move.gasUsedPreGasPrice()) *| s.effective_gas_price
+        else
+            0;
+        return s.pre_execution +| comp;
     }
 
     fn derivedComputationCost(s: *const SuiGasStatus) u64 {
@@ -371,15 +394,20 @@ pub const SuiGasStatus = struct {
         return @min(uncapped, s.gas_budget -| net_storage);
     }
 
-    /// bucketize_computation(Some(aborted)).
+    /// bucketize_computation(Some(aborted)) / GasState::settle_execution.
     pub fn bucketizeComputation(s: *SuiGasStatus, aborted: bool) Panic!?GasError {
         if (s.v3) {
+            s.execution_settled = true;
             s.effective_gas_price = if (s.max_gas_price_rgp_factor_for_aborted_transactions) |f| blk: {
                 if (!aborted) break :blk s.user_gas_price;
                 const cap = std.math.mul(u64, f, s.reference_gas_price) catch return .InvariantViolation;
                 break :blk @min(s.user_gas_price, cap);
             } else s.user_gas_price;
-            if (s.uncappedComputationCost() >= s.gas_budget) return .InsufficientGas;
+            const comp = protocol.gas.halfDigitsRounding(s.move.gasUsedPreGasPrice()) *| s.effective_gas_price;
+            if (comp >= s.gas_budget -| s.pre_execution) {
+                s.force_computation_cost_to_budget = true;
+                return .InsufficientGas;
+            }
             return null;
         }
         // gas_v2.rs is under with_checked_arithmetic: every overflow below panics.

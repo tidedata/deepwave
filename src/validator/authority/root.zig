@@ -19,12 +19,16 @@ pub const deferral = @import("deferral.zig");
 pub const congestion = @import("congestion.zig");
 pub const env = @import("env.zig");
 pub const exec_bridge = @import("exec_bridge.zig");
+pub const overload_tracker = @import("overload_tracker.zig");
 pub const checker = @import("checker.zig");
 pub const tx_validator = @import("tx_validator.zig");
 pub const adapter = @import("adapter.zig");
+pub const admission_queue = @import("admission_queue.zig");
 pub const status = @import("status.zig");
 pub const handler = @import("handler.zig");
 pub const submit = @import("submit.zig");
+/// Gasless admission rate limit (`gasless_rate_limiter.rs`).
+pub const gasless = @import("gasless.zig");
 pub const preverify = @import("preverify.zig");
 pub const presteps = @import("presteps.zig");
 pub const preverify_fixture = @import("preverify_fixture.zig");
@@ -33,6 +37,8 @@ pub const sim_runner = @import("sim_runner.zig");
 pub const authority = @import("authority.zig");
 /// The transaction-deny config shared through consensus (TransactionDenyConfigManager).
 pub const deny_manager = @import("deny_manager.zig");
+/// The ExecutionTimeObservation producer (`ExecutionTimeObserver`).
+pub const exec_time_observer = @import("exec_time_observer.zig");
 
 /// Skeleton names kept for the other lanes (docs/VALIDATOR-DESIGN.md 5.3).
 /// SubmitTransaction / WaitForEffects (`authority_server.rs`).
@@ -65,6 +71,7 @@ test {
     _ = checker;
     _ = tx_validator;
     _ = adapter;
+    _ = admission_queue;
     _ = status;
     _ = handler;
     _ = submit;
@@ -74,6 +81,8 @@ test {
     _ = sim_runner;
     _ = authority;
     _ = deny_manager;
+    _ = exec_time_observer;
+    _ = @import("exec_time_vectors_test.zig");
     _ = @import("commit_log.zig");
     _ = @import("handler_test.zig");
     _ = @import("tx_validator_test.zig");

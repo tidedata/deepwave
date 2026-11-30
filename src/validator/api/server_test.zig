@@ -170,6 +170,22 @@ test "metrics endpoint serves the registry" {
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "total_signature_errors 1\n") != null);
 }
 
+test "metrics routes answer as mysten-metrics' axum router" {
+    var reg = metrics.Registry.init(std.testing.io);
+    reg.gauge("current_epoch").set(7);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectEqual(@as(u16, 200), server.metricsRoute(&reg, "GET", "/metrics", &out.writer));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "# TYPE current_epoch gauge\ncurrent_epoch 7\n") != null);
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u16, 200), server.metricsRoute(&reg, "HEAD", "/metrics", &out.writer));
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u16, 405), server.metricsRoute(&reg, "POST", "/metrics", &out.writer));
+    try std.testing.expectEqual(@as(u16, 404), server.metricsRoute(&reg, "GET", "/", &out.writer));
+    try std.testing.expectEqual(@as(u16, 404), server.metricsRoute(&reg, "GET", "/metrics/", &out.writer));
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+}
+
 fn isOk(r: anyerror!grpc.Result) bool {
     const v = r catch return false;
     return v == .ok;
@@ -204,4 +220,37 @@ test "with a network key the service speaks TLS 1.3 pinned to that key, like sui
     const plain = try connect(s.port());
     defer plain.release();
     try std.testing.expect(!isOk(grpc.callBlocking(arena, plain, server.service_path ++ "ValidatorHealth", "", 2000)));
+}
+
+test "traffic control: a client over the spam threshold is refused with sui-node's status" {
+    const traffic = @import("serve").traffic;
+    var cfg: traffic.PolicyConfig = .{ .dry_run = false, .spam_sample_rate = 1 };
+    cfg.spam_policy_type = .{ .freq_threshold = .{ .client_threshold = 1, .window_size_secs = 2, .update_interval_secs = 1 } };
+    var ctl = try traffic.Controller.init(std.testing.allocator, cfg, @import("serve").h2.meta.monoNs);
+    defer ctl.deinit();
+    var fake: Fake = .{};
+    var reg = metrics.Registry.init(std.testing.io);
+    const s = try server.Server.start(std.testing.allocator, std.testing.io, "127.0.0.1:0", .{ .ctx = &fake, .vt = &Fake.vt }, &reg, &fake.epoch, .{ .traffic = &ctl });
+    defer _ = s.stop();
+    const c = try connect(s.port());
+    defer c.release();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // spam weight 0: WaitForEffects, and a submission every transaction of which was Submitted
+    const wreq = try dw.waitForEffectsRequest(arena, .{ .transaction_digest = @splat(3) });
+    for (0..3) |_| _ = (try grpc.callBlocking(arena, c, server.service_path ++ "WaitForEffects", wreq, 5000)).ok;
+    const req = try dw.submitTxRequest(arena, "tx-bytes");
+    for (0..3) |_| _ = (try grpc.callBlocking(arena, c, server.service_path ++ "SubmitTransaction", req, 5000)).ok;
+    // ValidatorHealth weighs 1: served and tallied; at 2 in the 2 s window (rate 1) the client
+    // is blocked from then on
+    for (0..2) |_| _ = (try grpc.callBlocking(arena, c, server.service_path ++ "ValidatorHealth", "", 5000)).ok;
+    const r = try grpc.callBlocking(arena, c, server.service_path ++ "ValidatorHealth", "", 5000);
+    try std.testing.expectEqual(@as(u8, 2), r.status.code);
+    try std.testing.expectEqualStrings("Too many requests", r.status.message);
+    try std.testing.expectEqual(@as(u64, 1), ctl.blocked);
+    // grpc.health is outside traffic control, as tonic's health service
+    const h = try grpc.callBlocking(arena, c, server.health_path ++ "Check", "", 5000);
+    try std.testing.expectEqualSlices(u8, &.{ 0x08, 0x01 }, h.ok);
 }

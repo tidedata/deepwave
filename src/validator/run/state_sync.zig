@@ -13,7 +13,9 @@
 //!   the highest certified checkpoint (sui-node: highest synced; a deepwave seat certifies only what
 //!   it built or applied whole).
 //! - GetCheckpointAvailability(()) -> { highest_synced_checkpoint, lowest_available_checkpoint }:
-//!   lowest is 0 (nothing is pruned: `get_highest_pruned_checkpoint_seq_number` None).
+//!   lowest is one above the highest checkpoint whose transactions the pruner dropped
+//!   (`get_highest_pruned_checkpoint_seq_number` + 1), 0 when none was (run/pruner.zig). The
+//!   contents of a pruned checkpoint are None (their transactions are gone), as sui-node's.
 //! - GetCheckpointContents(digest) -> Option<FullCheckpointContents> (V2 contents as `into_v1`),
 //!   GetCheckpointContentsV2(digest) -> Option<VersionedFullCheckpointContents>,
 //!   GetCheckpointContentsDigests(seq) -> Option<CheckpointContents>,
@@ -200,7 +202,8 @@ pub const Service = struct {
             const cert = (try s.opts.ckpt.certifiedCopy(a, hi)) orelse return error.Internal;
             const b = try a.alloc(u8, cert.len + 8);
             @memcpy(b[0..cert.len], cert);
-            std.mem.writeInt(u64, b[cert.len..][0..8], 0, .little);
+            const lowest: u64 = if (s.opts.exec.highestPrunedTxs()) |p| p + 1 else 0;
+            std.mem.writeInt(u64, b[cert.len..][0..8], lowest, .little);
             return ok(a, b);
         }
         if (eq(u8, route, R.get_checkpoint_contents) or eq(u8, route, R.get_checkpoint_contents_v2)) {

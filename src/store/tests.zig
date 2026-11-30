@@ -4790,3 +4790,384 @@ test "certificate fixes: a checkpoint's certified summary is served from the fix
     try std.testing.expectEqual(@as(usize, 0), s.cert_fix.count());
     try std.testing.expectEqualStrings("summary+bucket-cert", snap.checkpoint(11).?.summary_cert);
 }
+
+// ------------------------------------------------------------------ reclaim (lane ager-reclaim-live)
+
+/// A store shaped like an edge some days after a snapshot restore: segment 0 holds the restored
+/// live set (`reloc_total` compact records in 6 groups, then the restored checkpoint 40); epoch
+/// 1 is history only; in epoch 2 (with `supersede`) every third restored object gets version 4,
+/// so a link in the object window still reads its restored version 3; epoch 3 is current. The
+/// floors put epochs 0 and 1 below the window (aged). `payload`: bytes of an object's payload
+/// (incompressible for real files).
+const reloc_total = 600;
+
+fn relocPayload(buf: []u8, n: u64, len: usize) []const u8 {
+    return noise(n *% 0x9e37 +% 11, buf[0..len]);
+}
+
+fn relocBuild(gpa: std.mem.Allocator, s0: *Store, open_again: anytype, supersede: bool, payload: usize) !struct { s: *Store, seq: u64 } {
+    var s = s0;
+    var pb: [4096]u8 = undefined;
+    for (0..6) |g| {
+        const b = try s.begin(g, 0);
+        for (0..reloc_total / 6) |i| {
+            const n = g * (reloc_total / 6) + i;
+            try putT(b, true, 40_000 + n, 3, relocPayload(&pb, n, payload / 2 + (i * 7) % (payload / 2)));
+        }
+        try s.commit(b);
+    }
+    {
+        const b = try s.begin(40, 0);
+        try b.checkpoint("s40", "c");
+        try s.commit(b);
+    }
+    var seq: u64 = 41;
+    for (0..3) |_| {
+        const b = try s.begin(seq, 1);
+        try b.checkpoint("s", "c");
+        try putT(b, false, 1, seq, "hot");
+        try s.commit(b);
+        seq += 1;
+    }
+    const e1_last = seq - 1;
+    for (0..3) |c| {
+        const b = try s.begin(seq, 2);
+        try b.checkpoint("s", "c");
+        try putT(b, false, 1, seq, "hot");
+        if (supersede and c == 0) {
+            var n: u64 = 0;
+            while (n < reloc_total) : (n += 3) try putT(b, false, 40_000 + n, 4, "superseding");
+        }
+        try s.commit(b);
+        seq += 1;
+    }
+    // The end of epoch 2: a close seals the links into a run of epoch 2.
+    try s.close();
+    s = try open_again.open(gpa);
+    {
+        const b = try s.begin(seq, 3);
+        try b.checkpoint("s", "c");
+        try s.commit(b);
+        seq += 1;
+    }
+    _ = try s.setFloors(.{ .cp_pruned = e1_last, .obj_pruned = e1_last, .cp_epoch = 2, .obj_epoch = 2 });
+    try s.flushIndex();
+    return .{ .s = s, .seq = seq };
+}
+
+/// What every read of the restored objects returns before reclaim (copied out).
+const RelocExpect = struct {
+    live: [reloc_total][]u8 = undefined,
+    ver: [reloc_total]u64 = undefined,
+    old: [reloc_total]?[]u8 = undefined,
+
+    fn take(x: *RelocExpect, arena: std.mem.Allocator, s: *Store) !void {
+        var snap = s.snapshot();
+        defer snap.release();
+        for (0..reloc_total) |n| {
+            const id = idOf(40_000 + n);
+            const o = snap.liveObject(&id).?;
+            x.ver[n] = o.version;
+            x.live[n] = try arena.dupe(u8, o.bytes);
+            x.old[n] = if (o.version == 4) try arena.dupe(u8, (try snap.objectAtChecked(&id, 3)).?.bytes) else null;
+        }
+    }
+
+    /// Every read answers as before: live objects byte for byte, and (`old`) the restored
+    /// versions a link in the window still reads.
+    fn check(x: *const RelocExpect, s: *Store, old: bool) !void {
+        var snap = s.snapshot();
+        defer snap.release();
+        for (0..reloc_total) |n| {
+            const id = idOf(40_000 + n);
+            const o = snap.liveObject(&id) orelse {
+                std.debug.print("reclaim: object {d} is gone\n", .{n});
+                return error.TestUnexpectedResult;
+            };
+            try std.testing.expectEqual(x.ver[n], o.version);
+            try std.testing.expectEqualSlices(u8, x.live[n], o.bytes);
+            try std.testing.expectEqual(root.objectDigest(x.live[n]), o.digest);
+            const at = (try snap.objectAtChecked(&id, x.ver[n])).?;
+            try std.testing.expectEqualSlices(u8, x.live[n], at.bytes);
+            if (x.old[n]) |ob| {
+                const r = try snap.objectAtChecked(&id, 3);
+                if (old) {
+                    try std.testing.expectEqualSlices(u8, ob, (r orelse {
+                        std.debug.print("reclaim: restored version of object {d} no longer reads while its link is in the window\n", .{n});
+                        return error.TestUnexpectedResult;
+                    }).bytes);
+                } else try std.testing.expect(r == null);
+            }
+        }
+    }
+};
+
+/// Cleaning steps between checkpoints of `epoch` until reclaim has swept and punched its
+/// target and waits for the object floor (or `max` steps). Checks every read every `every`
+/// steps. Returns the next checkpoint.
+fn relocDrive(s: *Store, seq0: u64, epoch: u64, x: *const RelocExpect, every: u64, max: u64) !u64 {
+    var seq = seq0;
+    var steps: u64 = 0;
+    while (steps < max) : (steps += 1) {
+        _ = try s.cleanStep(8192);
+        const b = try s.begin(seq, epoch);
+        try b.checkpoint("s", "c");
+        try putT(b, false, 1, seq, "hot");
+        try s.commit(b);
+        seq += 1;
+        if (every != 0 and steps % every == 0) try x.check(s, true);
+        const r = s.reclaimProgress();
+        if (r.waiting_floor) return seq;
+    }
+    return error.TestReclaimStuck;
+}
+
+const SimOpen = struct {
+    sim: *SimIo,
+    cfg: *const root.Config,
+    fn open(o: SimOpen, gpa: std.mem.Allocator) !*Store {
+        return Store.open(gpa, .{ .sim = o.sim }, o.cfg);
+    }
+};
+
+fn relocCfg() root.Config {
+    var cfg = smallCfg();
+    cfg.codec = testCodec;
+    cfg.max_live_objects = 4096;
+    cfg.segment_reserve = 2 << 20;
+    cfg.chunk_bytes = 4 << 10;
+    cfg.reclaim = true;
+    cfg.reclaim_dead_pct = 0;
+    cfg.reclaim_rps = 0; // no clock in a simulated run
+    cfg.reclaim_step_records = 37;
+    cfg.reclaim_stretch_bytes = 16 << 10;
+    return cfg;
+}
+
+/// Ends a reclaim: epoch 4, the floors past the links of epoch 2 and the sweep's epoch, then
+/// cleaning until idle. Returns the next checkpoint.
+fn relocFinish(s: *Store, seq0: u64) !u64 {
+    var seq = seq0;
+    {
+        const b = try s.begin(seq, 4);
+        try b.checkpoint("s", "c");
+        try s.commit(b);
+        seq += 1;
+    }
+    _ = try s.setFloors(.{ .cp_pruned = seq - 2, .obj_pruned = seq - 2, .cp_epoch = 4, .obj_epoch = 4 });
+    try s.flushIndex();
+    var steps: u64 = 0;
+    while (true) : (steps += 1) {
+        if (steps > 5000) return error.TestReclaimStuck;
+        _ = try s.cleanStep(8192);
+        // Segment 0 gone (epochs 2 and 3 aged meanwhile and may be cleaned or reclaimed next).
+        if ((try s.segmentLogicalHash(0)) == null) break;
+    }
+    return seq;
+}
+
+test "reclaim: a restored segment full of live objects is relocated over ticks, punched as it goes and deleted; every read stays byte-equal, across a reopen and a live-table rebuild" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |supersede| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const sim = try SimIo.init(gpa, 501, .{}, 4 << 20);
+        defer sim.deinit();
+        const cfg = relocCfg();
+        const so: SimOpen = .{ .sim = sim, .cfg = &cfg };
+        const built = try relocBuild(gpa, try so.open(gpa), so, supersede, 160);
+        var s = built.s;
+        defer s.deinit();
+        const x = try arena.allocator().create(RelocExpect);
+        x.* = .{};
+        try x.take(arena.allocator(), s);
+        try x.check(s, true);
+        const disk0 = s.segmentAllocated(0).?;
+        var seq = try relocDrive(s, built.seq, 3, x, 5, 4000);
+        const r = s.reclaimProgress();
+        try std.testing.expectEqual(@as(?u64, 0), r.target);
+        // Every live restored object was copied once, nothing else that lives.
+        const live_restored: u64 = if (supersede) reloc_total - reloc_total / 3 else reloc_total;
+        try std.testing.expectEqual(live_restored, r.objects);
+        try std.testing.expect(r.punched > 0 and r.punched_to == r.size);
+        // The copies' disk was given back as they were written: what is left of segment 0
+        // is holes and (with `supersede`) the restored versions links still read.
+        const disk1 = s.segmentAllocated(0).?;
+        std.debug.print("reclaim (supersede {}): segment 0 {d} -> {d} bytes on disk before its deletion; {d} objects, {d} bytes relocated\n", .{ supersede, disk0, disk1, r.objects, r.bytes });
+        try std.testing.expect(disk1 * 2 < disk0);
+        try x.check(s, true);
+        seq = try relocFinish(s, seq);
+        try std.testing.expect((try s.segmentLogicalHash(0)) == null);
+        try std.testing.expectEqual(@as(u64, 1), s.reclaimProgress().segments);
+        try x.check(s, false);
+        s.deinit();
+        s = try so.open(gpa);
+        try x.check(s, false);
+        s.deinit();
+        // Rebuild the live table from the logs: the copies are found, nothing older comes back.
+        {
+            const names = try sim.listDir(gpa, "index");
+            defer {
+                for (names) |nm| gpa.free(nm);
+                gpa.free(names);
+            }
+            for (names) |nm| {
+                var nb: [96]u8 = undefined;
+                try sim.remove(try std.fmt.bufPrint(&nb, "index/{s}", .{nm}));
+            }
+            try sim.syncDir();
+        }
+        s = try so.open(gpa);
+        try std.testing.expect(s.stats.rebuilt_index);
+        try x.check(s, false);
+    }
+}
+
+test "reclaim: the dead-share bar keeps a mostly live restored segment where it is; reclaim off does nothing" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |on| {
+        const sim = try SimIo.init(gpa, 502, .{}, 4 << 20);
+        defer sim.deinit();
+        var cfg = relocCfg();
+        cfg.reclaim = on;
+        cfg.reclaim_dead_pct = 50; // the default: a third superseded is under it
+        const so: SimOpen = .{ .sim = sim, .cfg = &cfg };
+        const built = try relocBuild(gpa, try so.open(gpa), so, true, 160);
+        var s = built.s;
+        defer s.deinit();
+        var steps: u64 = 0;
+        while (!(try s.cleanStep(8192)).idle) : (steps += 1) try std.testing.expect(steps < 1000);
+        try std.testing.expectEqual(@as(?u64, null), s.reclaimProgress().target);
+        try std.testing.expect((try s.segmentLogicalHash(0)) != null);
+        try std.testing.expectEqual(@as(u64, 0), s.reclaimProgress().objects);
+    }
+}
+
+test "reclaim: a crash at every point of a reclaim leaves a store with every read intact, and the reclaim resumes and ends" {
+    const gpa = std.testing.allocator;
+    var k: u64 = 0;
+    var resumed: u64 = 0;
+    while (k < 240) : (k += 7) {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const sim = try SimIo.init(gpa, 600 + k, .{}, 4 << 20);
+        defer sim.deinit();
+        const cfg = relocCfg();
+        const so: SimOpen = .{ .sim = sim, .cfg = &cfg };
+        const built = try relocBuild(gpa, try so.open(gpa), so, true, 160);
+        var s = built.s;
+        const x = try arena.allocator().create(RelocExpect);
+        x.* = .{};
+        try x.take(arena.allocator(), s);
+        // Into the reclaim: some stretches punched, more copied.
+        var seq = built.seq;
+        var steps: u64 = 0;
+        while (s.reclaimProgress().punched == 0 or steps < 12) : (steps += 1) {
+            try std.testing.expect(steps < 2000);
+            _ = try s.cleanStep(8192);
+            const b = try s.begin(seq, 3);
+            try b.checkpoint("s", "c");
+            try s.commit(b);
+            seq += 1;
+        }
+        // The crash: after k more disk operations of cleaning and commits.
+        sim.scheduleCrash(k);
+        var crashed = false;
+        while (!crashed) {
+            _ = s.cleanStep(8192) catch |e| {
+                try std.testing.expect(e == error.Crashed or e == error.Poisoned);
+                crashed = true;
+                break;
+            };
+            const b = s.begin(seq, 3) catch |e| {
+                try std.testing.expect(e == error.Crashed or e == error.Poisoned);
+                crashed = true;
+                break;
+            };
+            b.checkpoint("s", "c") catch {};
+            s.commit(b) catch |e| {
+                try std.testing.expect(e == error.Crashed or e == error.Poisoned);
+                crashed = true;
+                break;
+            };
+            seq += 1;
+            if (s.reclaimProgress().waiting_floor) break;
+        }
+        s.deinit();
+        sim.scheduleCrash(null);
+        sim.crash();
+        s = try so.open(gpa);
+        defer s.deinit();
+        if (s.rl.resume_e != null) resumed += 1;
+        try x.check(s, true);
+        seq = (s.committed() orelse return error.TestUnexpectedResult) + 1;
+        seq = try relocDrive(s, seq, 3, x, 0, 6000);
+        try x.check(s, true);
+        _ = try relocFinish(s, seq);
+        try std.testing.expect((try s.segmentLogicalHash(0)) == null);
+        try x.check(s, false);
+    }
+    // Most crash points came after a punch had marked its progress.
+    try std.testing.expect(resumed > 0);
+}
+
+test "real files: reclaim of a restored segment frees its disk a stretch at a time (st_blocks), reads stay byte-equal" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &path_buf);
+    var cfg = relocCfg();
+    cfg.dir = path_buf[0..n];
+    cfg.segment_reserve = 8 << 20;
+    cfg.background_flush = false;
+    cfg.reclaim_step_records = 64;
+    cfg.reclaim_stretch_bytes = 24 << 10;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const RealOpen = struct {
+        cfg: *const root.Config,
+        io: std.Io,
+        holders: *std.ArrayList(*root.RealIo),
+        fn open(o: @This(), g: std.mem.Allocator) !*Store {
+            const h = try root.openDir(g, o.io, o.cfg, .{ .sync = .none });
+            try o.holders.append(g, h.io);
+            return h.store;
+        }
+    };
+    var holders: std.ArrayList(*root.RealIo) = .empty;
+    defer {
+        for (holders.items) |h| h.deinit();
+        holders.deinit(gpa);
+    }
+    const ro: RealOpen = .{ .cfg = &cfg, .io = io, .holders = &holders };
+    const built = try relocBuild(gpa, try ro.open(gpa), ro, true, 200);
+    const s = built.s;
+    defer s.close() catch {};
+    const x = try arena.allocator().create(RelocExpect);
+    x.* = .{};
+    try x.take(arena.allocator(), s);
+    const d0 = s.segmentDisk();
+    const a0 = s.segmentAllocated(0).?;
+    var seq = built.seq;
+    var steps: u64 = 0;
+    var peak = d0.disk;
+    while (!s.reclaimProgress().waiting_floor) : (steps += 1) {
+        try std.testing.expect(steps < 20_000);
+        _ = try s.cleanStep(1 << 20);
+        if (s.reclaimProgress().pending > 0) try s.flushIndex();
+        peak = @max(peak, s.segmentDisk().disk);
+    }
+    try x.check(s, true);
+    const a1 = s.segmentAllocated(0).?;
+    seq = try relocFinish(s, seq);
+    const d2 = s.segmentDisk();
+    const r = s.reclaimProgress();
+    std.debug.print("reclaim, real files: segment 0 {d} -> {d} bytes on disk before its deletion; all segments {d} -> peak {d} -> {d} bytes ({d} objects, {d} KiB relocated, {d} KiB punched)\n", .{ a0, a1, d0.disk, peak, d2.disk, r.objects, r.bytes >> 10, r.punched >> 10 });
+    try std.testing.expect(a1 * 2 < a0);
+    // Never a whole second copy: the punches kept up with the copies.
+    try std.testing.expect(peak < d0.disk + a0 / 2);
+    try std.testing.expect((try s.segmentLogicalHash(0)) == null);
+    try x.check(s, false);
+}

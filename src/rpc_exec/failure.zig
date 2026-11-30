@@ -121,6 +121,7 @@ pub fn kindDisplay(arena: Allocator, k: types.ExecutionErrorKind) Allocator.Erro
         .InvalidLinkage => "A valid linkage was unable to be determined for the transaction",
         .InsufficientFundsForWithdraw => "Insufficient funds for funds accumulator withdrawal",
         .NonExclusiveWriteInputObjectModified => |v| std.fmt.allocPrint(arena, "Non-exclusive write input object {s} has been modified", .{try hex0x(arena, &v.id.@"0".@"0")}),
+        .TransactionExpired => "Transaction expired: the consensus commit timestamp is after its max_timestamp",
     };
 }
 
@@ -169,6 +170,7 @@ pub fn kindName(k: types.ExecutionErrorKind) []const u8 {
         .InvalidLinkage => "INVALID_LINKAGE",
         .InsufficientFundsForWithdraw => "INSUFFICIENT_FUNDS_FOR_WITHDRAW",
         .NonExclusiveWriteInputObjectModified => "NON_EXCLUSIVE_WRITE_INPUT_OBJECT_MODIFIED",
+        .TransactionExpired => "EXECUTION_ERROR_KIND_UNKNOWN",
     };
 }
 

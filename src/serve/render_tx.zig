@@ -214,6 +214,11 @@ fn writeInput(w: *Writer, field: u32, c: types.CallArg) Error!void {
                     try ro.addrStr(w, 4, &sa.funder.@"0");
                     try ro.addrStr(w, 5, &sa.allowance.@"0".@"0");
                 },
+                .FrozenAddress => |fa| {
+                    try w.uint(3, 4);
+                    try ro.addrStr(w, 6, &fa.seized_from.@"0");
+                    try ro.addrStr(w, 7, &fa.seize_auth.@"0".@"0");
+                },
             }
             try w.end(fm);
         },
@@ -528,6 +533,7 @@ fn writeEoe(w: *Writer, t: types.EndOfEpochTransactionKind) Error!void {
             try w.uint(7, c.storage_cost);
         },
         .ForwardingAddressRegistryCreate => try w.uint(1, 14),
+        .FreezeListCreate => try w.uint(1, 15),
     }
     try w.end(m);
 }

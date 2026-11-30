@@ -213,6 +213,7 @@ fn withdrawalValidity(arena: Allocator, c: *const ValidityCtx, td: *const types.
                 .Sender => {},
                 .Sponsor => return try userInput(arena, "Invalid withdraw reservation: Explicit sponsor withdrawals are not yet supported", .{}),
                 .SenderAllowance => if (!protocol.derived.enableAllowances(cfg)) return try userInput(arena, "Feature is not supported: Allowance withdrawals are not enabled", .{}),
+                .FrozenAddress => return try userInput(arena, "Feature is not supported: Frozen address withdrawals are not enabled", .{}),
             }
             switch (w.reservation) {
                 .MaxAmountU64 => |amt| if (amt == 0) return try userInput(arena, "Invalid withdraw reservation: Balance withdraw reservation amount must be non-zero", .{}),
@@ -275,6 +276,7 @@ pub fn declaredWithdrawals(arena: Allocator, td: *const types.TransactionDataV1,
                 .Sender => td.sender.@"0",
                 .Sponsor => td.gas_data.owner.@"0",
                 .SenderAllowance => |x| x.funder.@"0",
+                .FrozenAddress => |x| x.seized_from.@"0",
             };
             const coin = switch (w.type_arg) {
                 .Balance => |t| t,
@@ -335,6 +337,7 @@ pub fn executionWithdrawals(arena: Allocator, td: *const types.TransactionDataV1
                 .Sender => td.sender.@"0",
                 .Sponsor => td.gas_data.owner.@"0",
                 .SenderAllowance => |x| x.funder.@"0",
+                .FrozenAddress => |x| x.seized_from.@"0",
             };
             const coin = switch (w.type_arg) {
                 .Balance => |t| t,

@@ -248,6 +248,7 @@ const usage =
     \\  --no-compress                       write new segments uncompressed (default: zstd chunks, store/chunk.zig)
     \\  --age-mem-mb N                      memory the ager may hold (default 256): a quarter for the set of superseded locations it remembers, half for the live set's bits, the rest for its buffers; exported as zui_store_age_mem_bytes
     \\  --age-out [on | off | defer]        background age-out: superseded versions and checkpoint data below the retention floors become holes in sealed segments, freed by hole punching. on (also the bare flag): always; defer: only while the node is within 10 s of the tip, so catch-up has the disk to itself (it still catches up in one run once 16 GiB of history wait below the checkpoint floor); off. Default off; the edge and macmini profiles set defer. ZUI_AGE_OUT=on|off|defer overrides both (1: on, or defer where that is configured; 0: off)
+    \\  --reclaim on | off                  relocate a dense aged segment (the restored live set) once ZUI_RECLAIM_DEAD_PCT (default 50) percent of it is dead: its live objects are copied into the current segment at ZUI_RECLAIM_RPS (default 1000) records a second, each copied stretch is punched once a live-table flush covers it, and the segment is deleted at the end. Default off; the edge profile sets on. ZUI_RECLAIM=0|1 overrides both
     \\  --chunk-cache-mb N                  decoded-chunk cache budget in MiB (default 1024)
     \\  --hw SPEC                           machine profile and path overrides (also env ZUI_HW), e.g. profile=server,sha_ni=off,pin=on;
     \\                                       off unless given; explicit cache flags win. keys: src/core/hw.zig, `deepwave-hw report`
@@ -526,6 +527,7 @@ pub fn main(init: std.process.Init) !u8 {
             cfg.store_cfg.object_retention_epochs = ps.object_retention_epochs;
             // A profile with age-out runs it deferred: never against catch-up.
             cfg.age_out = if (ps.age_out) .deferred else .off;
+            cfg.store_cfg.reclaim = ps.reclaim;
             cfg.store_cfg.cache_bytes = @as(u64, ps.chunk_cache_mb) << 20;
             cfg.cp_cache_bytes = @as(u64, ps.cp_cache_mb) << 20;
             cfg.fetchers = ps.fetchers;
@@ -860,6 +862,9 @@ pub fn main(init: std.process.Init) !u8 {
                 cfg.age_out = m;
                 i += 1;
             };
+        } else if (std.mem.eql(u8, a, "--reclaim")) {
+            const v = try need(args, &i);
+            cfg.store_cfg.reclaim = if (std.mem.eql(u8, v, "on")) true else if (std.mem.eql(u8, v, "off")) false else return usageErr("--reclaim on | off");
         } else if (std.mem.eql(u8, a, "--age-mem-mb")) {
             cfg.store_cfg.age_mem_bytes = (try std.fmt.parseInt(u64, try need(args, &i), 10)) << 20;
         } else if (std.mem.eql(u8, a, "--hw")) {

@@ -65,6 +65,8 @@ pub const Router = struct {
     /// The transaction-deny manager (`process_transaction_deny_config_updates`): each sequenced
     /// UpdateTransactionDenyConfig with its author, after the block-verify path applied it early.
     deny_config: ?DenyConfigSink = null,
+    /// `ConsensusGaslessCounter` (gasless.zig): every commit's gasless user transaction count.
+    gasless_counter: ?*@import("gasless.zig").Counter = null,
 };
 
 pub const DenyConfigSink = struct {
@@ -126,6 +128,14 @@ pub const Deps = struct {
     /// Wall clock in microseconds: when set, every handled commit writes sui-core's
     /// "Received consensus output" line (authority/commit_log.zig) to stderr.
     commit_log_us: ?*const fn () u64 = null,
+    /// The ExecutionTimeObserver's indebted objects (`tx_object_debts`): after each commit's
+    /// scheduling, the ids of both congestion trackers' accumulated debts (possibly none).
+    object_debts: ?ObjectDebtsSink = null,
+};
+
+pub const ObjectDebtsSink = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, ids: []const Id) void,
 };
 
 /// `FinalizedTransactionsCache` (sui-core finalized_transactions_cache.rs, mainnet-v1.83.1):
@@ -870,6 +880,16 @@ pub const Handler = struct {
             .RandomnessDkgConfirmation => |m| if (p.randomness_state_enabled) if (h.d.router.randomness) |rh| rh.vtable.dkg_confirmation(rh.ctx, &m.@"0", m.@"1"),
             else => {},
         };
+        // process_gasless_transactions: the commit's gasless user transactions (after filtering
+        // and deduplication) at the commit's (clamped) timestamp; a commit with none still moves
+        // the window
+        if (h.d.router.gasless_counter) |gc| {
+            var n: u64 = 0;
+            for (user_txs.items) |u| {
+                if (@import("gasless.zig").isGasless(u.data())) n += 1;
+            }
+            gc.recordCommit(info.timestamp, n);
+        }
         // process_dkg_updates: advance_dkg after the commit's DKG messages and confirmations
         if (p.randomness_state_enabled) if (h.d.router.randomness) |rh| if (rh.vtable.advance_dkg) |f| f(rh.ctx);
 
@@ -1080,6 +1100,12 @@ pub const Handler = struct {
         for (debts) |dd| try batch.debts.append(arena, .{ .randomness = false, .id = dd.id, .round = info.round, .debt = dd.debt });
         const rdebts = try rtracker.finishCommit(arena, info.period_us);
         for (rdebts) |dd| try batch.debts.append(arena, .{ .randomness = true, .id = dd.id, .round = info.round, .debt = dd.debt });
+        if (h.d.object_debts) |sink| {
+            const ids = try arena.alloc(Id, debts.len + rdebts.len);
+            for (debts, ids[0..debts.len]) |dd, *id| id.* = dd.id;
+            for (rdebts, ids[debts.len..]) |dd, *id| id.* = dd.id;
+            sink.f(sink.ctx, ids);
+        }
 
         return .{ .txns = scheduled.items, .randomness = rscheduled.items };
     }
@@ -1329,7 +1355,7 @@ pub const Handler = struct {
             for (result.assigned) |a| {
                 const exec: ?state_mod.ExecPayload = if (by_key.get(a.key)) |s| blk: {
                     const pl = try execPayload(arena, s.*);
-                    break :blk .{ .kind = @intFromEnum(s.kind), .td_bcs = pl.td_bcs, .digest = pl.digest, .owned = pl.owned };
+                    break :blk .{ .kind = @intFromEnum(s.kind), .td_bcs = pl.td_bcs, .digest = pl.digest, .owned = pl.owned, .ssd_bcs = pl.ssd_bcs };
                 } else null;
                 try batch.assigned.append(arena, .{ .key = a.key, .shared = a.shared, .system = a.system, .exec = exec });
             }
@@ -1461,15 +1487,17 @@ pub const Handler = struct {
         if (c.settlement) |s| try h.enqueueOne(arena, s, assigned);
     }
 
-    const Payload = struct { td_bcs: ?[]const u8, digest: ?Id, owned: []const tx_mod.ObjRef };
+    const Payload = struct { td_bcs: ?[]const u8, digest: ?Id, owned: []const tx_mod.ObjRef, ssd_bcs: ?[]const u8 = null };
 
     fn execPayload(arena: Allocator, s: Sched) Allocator.Error!Payload {
         var td_bcs: ?[]const u8 = null;
         var digest: ?Id = null;
         var owned: []const tx_mod.ObjRef = &.{};
+        var ssd_bcs: ?[]const u8 = null;
         if (s.user) |u| {
             const all: types.TransactionData = .{ .V1 = u.data().* };
             td_bcs = try bcs.encodeAlloc(types.TransactionData, arena, &all);
+            ssd_bcs = try bcs.encodeAlloc(types.SenderSignedData, arena, &u.tx.tx.data);
             digest = u.digest;
             var ol: std.ArrayList(tx_mod.ObjRef) = .empty;
             try ol.appendSlice(arena, u.owned);
@@ -1479,7 +1507,7 @@ pub const Handler = struct {
             td_bcs = sy.td_bcs;
             digest = sy.digest;
         }
-        return .{ .td_bcs = td_bcs, .digest = digest, .owned = owned };
+        return .{ .td_bcs = td_bcs, .digest = digest, .owned = owned, .ssd_bcs = ssd_bcs };
     }
 
     fn enqueueOne(h: *Handler, arena: Allocator, s: Sched, assigned: []const versions.Assigned) Error!void {
@@ -1490,7 +1518,9 @@ pub const Handler = struct {
         };
         const asg = a orelse return error.Corrupt;
         const pl = try execPayload(arena, s);
-        h.d.exec.enqueue(.{ .key = s.key, .kind = s.kind, .td_bcs = pl.td_bcs, .digest = pl.digest, .shared = asg.shared, .system = asg.system, .owned = pl.owned }) catch |e| switch (e) {
+        var excl: std.ArrayList(exec_bridge.ExclusiveKey) = .empty;
+        for (s.shared) |sh| if (sh.exclusive()) try excl.append(arena, .{ .id = sh.id, .isv = sh.isv });
+        h.d.exec.enqueue(.{ .key = s.key, .kind = s.kind, .td_bcs = pl.td_bcs, .digest = pl.digest, .shared = asg.shared, .system = asg.system, .owned = pl.owned, .exclusive = excl.items, .ssd_bcs = pl.ssd_bcs }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Full => return error.Io,
         };

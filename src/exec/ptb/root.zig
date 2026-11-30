@@ -41,6 +41,8 @@ pub const devinspect_fuzz = @import("devinspect_fuzz.zig");
 pub const borrow = @import("borrow.zig");
 pub const compat = @import("compat.zig");
 pub const limits = @import("limits.zig");
+/// Per-transaction SUI conservation (`check_conservation_invariants`, docs/PARITY.md G33).
+pub const conservation = @import("conservation.zig");
 const versions = @import("../versions/root.zig");
 const dynamic = @import("../versions/dynamic.zig");
 
@@ -86,6 +88,10 @@ pub const Inputs = struct {
     /// above the available balances: an `InsufficientFundsForWithdraw` early error, which
     /// short-circuits execution (`ExecutionOrEarlyError`). Replay reads it from the certified status.
     insufficient_funds: bool = false,
+    /// The digest is in the node's `certificate-deny-config` (`is_certificate_denied`): the
+    /// CertificateDenied early error, the head of `get_early_execution_error`'s list. Only a
+    /// validator or full node that configured the list sets it; replay reads certified effects.
+    certificate_denied: bool = false,
     /// `get_unsettled_object_withdraw(field, accumulator_version)`: withdrawals from an object's
     /// balance by the transactions executed earlier at the same accumulator version (the
     /// scheduler's record; replay sums the Split writes of the checkpoint's earlier
@@ -105,11 +111,24 @@ pub const Inputs = struct {
     /// `skip_conservation_checks` answer true. Private and friend functions are callable, a pure
     /// input instantiates any type from its BCS bytes, an `ImmOrOwnedObject` input may be owned
     /// by an object or be a consensus object, reference returns, unused values without drop and
-    /// hot arguments to private entry functions pass. (The executor does not run the
-    /// conservation checks in any mode: they only fail under this mode's rules.) Not modeled on
+    /// hot arguments to private entry functions pass, and the SUI conservation checks do not run
+    /// (they run in every other mode, DevInspect<false> included). Not modeled on
     /// the dynamic cuts. `false` leaves execution exactly as it was.
     skip_all_checks: bool = false,
+    /// Test hook (conservation vectors, docs/PARITY.md G33): a storage mutation tracked on the
+    /// gas status before execution, as `zui-truth-exec synth-conservation` does to the
+    /// `SuiGasStatus` it hands Mysten's executor (`track_storage_mutation(id, size, rebate)`):
+    /// a rebate or a storage cost no object accounts for, so the conservation check fails. Null
+    /// everywhere else.
+    inject_storage: ?struct { size: u64, rebate: u64 } = null,
+    /// sui-adapter `IndexedExecutionTimings` (the validator's ExecutionTimeObserver): when set,
+    /// the command loop records each command's duration, coalesced by original command index.
+    /// Null costs nothing; set, one monotonic clock read per command.
+    timings: ?*run.Timings = null,
 };
+
+/// sui-types `ExecutionTiming` per original command (`Inputs.timings`).
+pub const Timings = run.Timings;
 
 /// Simulation pre-state (rpc-exec): what `TransactionInputLoader::read_objects_for_simulation`
 /// and the backing store answer when no certified effects exist.
@@ -224,9 +243,13 @@ const Results = struct {
     deleted: std.AutoArrayHashMapUnmanaged(Id, void) = .empty,
     /// Accumulator events, in order (`execution_results.accumulator_events`).
     acc: std.ArrayList(run.AccWrite) = .empty,
+    /// The indices of `acc` the PTB emitted (`record_ptb_event_range`); the others are the gas
+    /// charger's (smash, payment). Read by the address-balance conservation check.
+    ptb_acc: [2]usize = .{ 0, 0 },
 
     fn dropWrites(r: *Results) void {
         r.acc.clearRetainingCapacity();
+        r.ptb_acc = .{ 0, 0 };
         r.written.clearRetainingCapacity();
         r.modified.clearRetainingCapacity();
         r.created.clearRetainingCapacity();
@@ -290,6 +313,8 @@ const Exec = struct {
     storage_v1: bool = false,
     /// `Inputs.track_results` (DevInspect command results).
     track: bool = false,
+    /// `Inputs.timings`.
+    timings: ?*run.Timings = null,
     /// exec-history: the certified effects (`Inputs.effects`), for v0's unwrap-then-delete
     /// tombstone versions before `simplified_unwrap_then_delete`.
     cert: ?*const types.TransactionEffectsV2 = null,
@@ -605,6 +630,21 @@ const Exec = struct {
             e.charge_addr = addr0;
         }
         return err;
+    }
+
+    /// invariants.rs `check_conservation_invariants` over the charged store: `check_sui_conserved`
+    /// (with `simple_conservation_checks`), then `check_address_balance_changes`.
+    fn conserved(e: *Exec, data: *const types.TransactionDataV1, summary: gas_mod.GasCostSummary) !bool {
+        if (e.cfg.feature_flags.simple_conservation_checks) {
+            var total_in: u128 = 0;
+            var total_out: u128 = 0;
+            for (e.results.modified.keys()) |*id| total_in += e.modifiedRebate(id) orelse 0;
+            for (e.results.written.values()) |*w| total_out += w.storage_rebate;
+            if (!conservation.simpleHolds(total_in, total_out, summary)) return false;
+        }
+        if (e.results.acc.items.len == 0) return true;
+        const budgets = try conservation.reservations(e.arena, data, e.cfg.feature_flags.enable_gasless);
+        return conservation.addressBalanceHolds(e.arena, e.results.acc.items, e.results.ptb_acc[0], e.results.ptb_acc[1], budgets);
     }
 
     fn applyPayment(e: *Exec, summary: gas_mod.GasCostSummary) !void {
@@ -1272,7 +1312,14 @@ pub fn execute(arena: Allocator, env: Env, tx_data_raw: []const u8, data: *const
         .storage_v1 = gm < 4,
         .cert = in.effects,
         .track = in.track_results,
+        .timings = in.timings,
     };
+
+    if (in.inject_storage) |inj| {
+        var phantom: Id = @splat(0xfe);
+        phantom[0] = 0x9c;
+        _ = (try e.gas.trackStorageMutation(arena, phantom, inj.size, inj.rebate)) orelse return unsupported(arena, "injected storage overflows", .{});
+    }
 
     // ---- inputs
     var max_v: u64 = 0;
@@ -1377,6 +1424,7 @@ pub fn execute(arena: Allocator, env: Env, tx_data_raw: []const u8, data: *const
                         .Sender => e.sender,
                         .Sponsor => data.gas_data.owner.@"0",
                         .SenderAllowance => |sa| sa.funder.@"0",
+                        .FrozenAddress => |fa| fa.seized_from.@"0",
                     };
                     const ty = try bcs.encodeAlloc(types.TypeTag, arena, &fw.type_arg.Balance);
                     const amount = fw.reservation.MaxAmountU64;
@@ -1465,7 +1513,9 @@ pub fn execute(arena: Allocator, env: Env, tx_data_raw: []const u8, data: *const
 
     // get_early_execution_error: a cancelled transaction fails without running
     var early: ?types.ExecutionErrorKind = null;
-    if (any_ended) {
+    if (in.certificate_denied) {
+        early = .CertificateDenied;
+    } else if (any_ended) {
         // the head of get_early_execution_error's list (after CertificateDenied)
         early = .InputObjectDeleted;
     } else if (cancel_reason) |cr| {
@@ -1482,25 +1532,52 @@ pub fn execute(arena: Allocator, env: Env, tx_data_raw: []const u8, data: *const
     var diag: pkgs.Diag = .{};
     var exec_err: ?pkgs.Fail = null;
     var aborted = false;
-    if (!bump_only) {
-        // charge_input_objects_legacy: one storage read of the summed sizes
-        var total: u64 = 0;
-        for (e.inputs.keys(), e.inputs.values()) |*id, *x| {
-            if (packages.isSystemPackage(id)) continue;
-            total += x.gas_size orelse try objects.sizeForGasMetering(arena, &x.view);
+    var pre_exec_ok = true;
+    if (bump_only and cfg.feature_flags.package_publish_charge) {
+        const pre_charge: u64 = if (early != null) 0 else blk: {
+            const fixed = cfg.getOpt("package_publish_charge_fixed") orelse 0;
+            const per_mod = cfg.getOpt("package_publish_charge_per_module") orelse 0;
+            const per_dep = cfg.getOpt("package_publish_charge_per_dependency") orelse 0;
+            var total: u64 = 0;
+            for (pt.commands) |*cmd| switch (cmd.*) {
+                .Publish => |*x| {
+                    const c = fixed +| (@as(u64, x[0].len) *| per_mod) +| (@as(u64, x[1].len) *| per_dep);
+                    total +|= c;
+                },
+                .Upgrade => |*x| {
+                    const c = fixed +| (@as(u64, x[0].len) *| per_mod) +| (@as(u64, x[1].len) *| per_dep);
+                    total +|= c;
+                },
+                else => {},
+            };
+            break :blk total;
+        };
+        if (e.gas.settlePreExecution(pre_charge)) |ge| {
+            pre_exec_ok = false;
+            exec_err = .{ .kind = gasErrKind(ge) };
         }
-        if (e.gas.chargeStorageRead(total)) |_| exec_err = .{ .kind = .InsufficientGas };
-    } else {
-        const ids = try arena.dupe(Id, e.inputs.keys());
-        std.mem.sort(Id, ids, {}, lessBytes);
-        for (ids) |*id| {
-            if (packages.isSystemPackage(id)) continue;
-            const x = e.inputs.getPtr(id.*).?;
-            const size = x.gas_size orelse try objects.sizeForGasMetering(arena, &x.view);
-            const r = if (x.view.is_package) e.gas.chargePackageObjectRead(size) else e.gas.chargeStorageRead(size);
-            if (r) |_| {
-                exec_err = .{ .kind = .InsufficientGas };
-                break;
+    }
+    if (exec_err == null) {
+        if (!bump_only) {
+            // charge_input_objects_legacy: one storage read of the summed sizes
+            var total: u64 = 0;
+            for (e.inputs.keys(), e.inputs.values()) |*id, *x| {
+                if (packages.isSystemPackage(id)) continue;
+                total += x.gas_size orelse try objects.sizeForGasMetering(arena, &x.view);
+            }
+            if (e.gas.chargeStorageRead(total)) |_| exec_err = .{ .kind = .InsufficientGas };
+        } else {
+            const ids = try arena.dupe(Id, e.inputs.keys());
+            std.mem.sort(Id, ids, {}, lessBytes);
+            for (ids) |*id| {
+                if (packages.isSystemPackage(id)) continue;
+                const x = e.inputs.getPtr(id.*).?;
+                const size = x.gas_size orelse try objects.sizeForGasMetering(arena, &x.view);
+                const r = if (x.view.is_package) e.gas.chargePackageObjectRead(size) else e.gas.chargeStorageRead(size);
+                if (r) |_| {
+                    exec_err = .{ .kind = .InsufficientGas };
+                    break;
+                }
             }
         }
     }
@@ -1634,7 +1711,7 @@ pub fn execute(arena: Allocator, env: Env, tx_data_raw: []const u8, data: *const
     // checks, not modelled): check_meter_limit after the commands whatever their result (its
     // failure replaces the execution error), check_written_objects_limit on success, then the
     // gasless requirements, then check_accumulator_amounts_representable on success
-    const effects_checks = ev == 4;
+    const effects_checks = ev >= 4;
     if (!bump_only and effects_checks and inputs_charged) {
         if (try e.checkMeterLimit()) |f| {
             exec_err = f;
@@ -1653,7 +1730,7 @@ pub fn execute(arena: Allocator, env: Env, tx_data_raw: []const u8, data: *const
         };
     } else {
         // ---- round_computation (execute_ptb), meter_storage
-        if (ran) if (try e.gas.bucketizeComputation(aborted)) |ge| {
+        if (ran or (e.gas.pre_execution > 0 and pre_exec_ok)) if (try e.gas.bucketizeComputation(aborted)) |ge| {
             if (exec_err == null) exec_err = .{ .kind = gasErrKind(ge) };
         };
         if (exec_err == null) {
@@ -1675,6 +1752,57 @@ pub fn execute(arena: Allocator, env: Env, tx_data_raw: []const u8, data: *const
         };
         if (exec_err == null and e.gas.summary().storage_cost != 0) return unsupported(arena, "gasless storage cost", .{});
     } else e.applyPayment(summary) catch return unsupported(arena, "apply_payment", .{});
+
+    // ---- post-execution invariants (G33): `check_consistency` (bump-only) or
+    // `legacy::run_invariant_checks`, SUI conservation over the charged store. Execution
+    // version 4 only (the older cuts' recoveries are not modeled; no corpus transaction fails
+    // them). `DevInspect<true>` skips them (`Mode::skip_conservation_checks`).
+    const succeeded = exec_err == null;
+    var conservation_ok = true;
+    if (effects_checks and !in.skip_all_checks and !try e.conserved(data, summary)) {
+        conservation_ok = false;
+        if (bump_only) {
+            // `Outcome::BumpOnly` (`into_bump_only`): the execution results are dropped, the
+            // loads kept, the mutable inputs' versions bumped; no gas charged, no gas object.
+            // Rust reports it with `debug_fatal!` (a panic only in debug and test builds).
+            e.results.dropWrites();
+            e.events = &.{};
+            try e.ensureActiveInputsMutated();
+            e.payer = data.gas_data.owner.@"0";
+            summary = .{};
+        } else {
+            // `legacy::run_conservation_checks`: drop the writes, charge again in the aborted
+            // state and re-check against the first summary, which the effects keep; a second
+            // failure panics in Rust.
+            if (gasless) return unsupported(arena, "conservation recovery of a gasless transaction", .{});
+            e.reset() catch return unsupported(arena, "conservation recovery reset", .{});
+            _ = e.legacyChargeGas(.{ .kind = .InvariantViolation }, false, protocol.gas.refreshGasPaymentLocation(gm)) catch |err| switch (err) {
+                error.Unsupported => return unsupported(arena, "conservation recovery charge", .{}),
+                else => |x| return x,
+            };
+            e.applyPayment(e.gas.summary()) catch return unsupported(arena, "conservation recovery apply_payment", .{});
+            if (!try e.conserved(data, summary)) return unsupported(arena, "SUI conservation fails after the recovery charge (Rust panics)", .{});
+        }
+        exec_err = .{ .kind = .InvariantViolation };
+    }
+    // `check_published_packages` (harden_linkage_consistency), after conservation and only when
+    // execution succeeded; every mode runs it. Bump-only: `BumpOnlyReason::PublishedPackages`.
+    // Legacy: `run_invariant_checks` returns the error, the status fails, the writes and the gas
+    // charge stay.
+    if (effects_checks and conservation_ok and succeeded and cfg.feature_flags.harden_linkage_consistency) {
+        var written_pkgs: std.ArrayList([]const u8) = .empty;
+        for (e.results.written.values()) |*w| if (w.package) |pk| try written_pkgs.append(arena, pk.bcs);
+        if (!try conservation.publishedPackagesMatch(arena, pt, written_pkgs.items)) {
+            if (bump_only) {
+                e.results.dropWrites();
+                e.events = &.{};
+                try e.ensureActiveInputsMutated();
+                e.payer = data.gas_data.owner.@"0";
+                summary = .{};
+            }
+            exec_err = .{ .kind = .InvariantViolation };
+        }
+    }
 
     // ---- into_effects
     try finishDeps(arena, &deps, receiving.items, &e);
@@ -1763,6 +1891,7 @@ fn runPtb(e: *Exec, p: *typing.Ptb, srcs: []const ?typing.ObjSource, host: *move
         .pure = try arena.alloc(move_vm.Value, p.pure.items.len),
         .recv = try arena.alloc(move_vm.Value, p.receiving.items.len),
         .track = e.track,
+        .timings = e.timings,
     };
     @memset(r.objs, move_vm.Value.invalid);
     @memset(r.pure, move_vm.Value.invalid);
@@ -1793,7 +1922,9 @@ fn runDynamic(e: *Exec, p: *typing.Ptb, srcs: []const ?typing.ObjSource, host: *
 fn record(e: *Exec, r: *const run.Results) !void {
     const arena = e.arena;
     e.events = r.events;
+    const acc_start = e.results.acc.items.len;
     try e.results.acc.appendSlice(arena, r.acc);
+    e.results.ptb_acc = .{ acc_start, e.results.acc.items.len };
     if (e.payer != null and r.gas_transferred) e.charge_coin = r.gas_id;
     if (r.gas_send_to) |rcpt| {
         e.charge_coin = null;

@@ -4,7 +4,9 @@
 //! `Coin<T>` write or a `Balance<T>` accumulator event, the global pause, epoch-gated settings),
 //! references across commands, Publish, and Upgrade of packages the tool published first (those
 //! package objects travel in `objects` and are laid over the corpus packages for that vector), and
-//! the `check_effects` limits (`limits/...`, from src/exec/testdata/limits.jsonl.zst).
+//! the `check_effects` limits (`limits/...`, from src/exec/testdata/limits.jsonl.zst), and
+//! certificates a node's `certificate-deny-config` denies (`certdeny/...`, run with
+//! `ExecutionOrEarlyError::failed([CertificateDenied])`; the line says `"early"`).
 //!
 //! Each vector carries the transaction, its input objects, the latest objects the executor read
 //! outside the inputs, and Rust's effects, events and written objects. deepwave runs it through the
@@ -33,13 +35,20 @@ pub const path = "vectors/exec-move-synth/vectors.jsonl.zst";
 pub const path_v142 = "vectors/exec-move-synth/vectors-v142.jsonl.zst";
 /// Vectors kept in the repository (`ZUI_SYNTH_ONLY=<prefixes> zui-truth-exec synth`, decompressed):
 /// `typearg/...` (type-argument constraints and arity) and `publish-fail/...` (publishes that fail
-/// deserialization, the Move verifier, linking or the Sui verifier), docs/PARITY.md G2 and G7.
+/// deserialization, the Move verifier, linking or the Sui verifier), docs/PARITY.md G2 and G7, and
+/// `certdeny/...` (certificate-deny-config's CertificateDenied early error, G29).
 pub const repo_vectors = @embedFile("../testdata/synth_parity.jsonl");
 /// The `check_effects` limit vectors (`zui-truth-exec synth-limits`, tools/truth/exec/src/synth.rs):
 /// effects size just under and over `max_serialized_tx_effects_size_bytes` (also on the legacy gas
 /// path), written objects size one byte under and at `max_size_written_objects`, accumulator
 /// amounts at and past the representable limits. Kept in the repository (synthetic objects only).
 const limits_vectors = @embedFile("../testdata/limits.jsonl.zst");
+/// The SUI conservation vectors (`zui-truth-exec synth-conservation`, docs/PARITY.md G33): Rust's
+/// executor given a gas status that already tracks a phantom storage rebate or cost (`inject`),
+/// so the post-execution check fails: `Outcome::BumpOnly` at gas model 15, a Rust panic
+/// (`panic`) on the legacy recovery; failing transactions that reset the phantom; address-balance
+/// gas and the gas coin sent to an address balance with no injection. Synthetic objects only.
+const conservation_vectors = @embedFile("../testdata/conservation.jsonl");
 
 const Line = struct {
     name: []const u8,
@@ -58,6 +67,14 @@ const Line = struct {
     /// The transaction digest Rust ran with, when it is not the data's digest (vectors whose
     /// commands name a package id the transaction itself creates).
     digest: ?[]const u8 = null,
+    /// Conservation vectors: the storage mutation Rust's gas status tracked before execution
+    /// (`Inputs.inject_storage`).
+    inject: ?struct { size: u64, rebate: u64 } = null,
+    /// Conservation vectors: Rust panicked (first line of the message); no effects.
+    panic: ?[]const u8 = null,
+    /// The early error Rust executed with (`certdeny/...`: "CertificateDenied", the validator's
+    /// `certificate-deny-config`); null: none.
+    early: ?[]const u8 = null,
 };
 
 const Store = struct {
@@ -104,6 +121,9 @@ pub fn run(ctx: *harness.Ctx) !void {
     const limits_text = try harness.decompressZstd(arena, limits_vectors, 1 << 31);
     // Move-call executor only: the coin executor leaves transactions this large to it
     try runLines(ctx, arena, limits_text, &pkgs, false);
+    // Move-call executor only: the coin executor has no injection hook (it hands a failing
+    // check to the Move-call executor)
+    try runLines(ctx, arena, conservation_vectors, &pkgs, false);
 }
 
 fn runLines(ctx: *harness.Ctx, arena: std.mem.Allocator, text: []const u8, pkgs: *const packages.Store, coin_too: bool) !void {
@@ -133,6 +153,10 @@ fn checkOne(ctx: *harness.Ctx, a: std.mem.Allocator, run_arena: std.mem.Allocato
     const td = try bcs.decode(types.TransactionData, a, tx_raw);
     const data = &td.V1;
     if (coin and classify.classify(&data.kind) != .ptb_coin_transfer) return; // no coin item
+    // the coin executor has no early errors: the Move-call executor carries those vectors
+    if (coin and v.early != null) return;
+    const denied = if (v.early) |k| std.mem.eql(u8, k, "CertificateDenied") else false;
+    if (v.early != null and !denied) return ctx.skip(item, "unknown early error");
     var store: Store = .{};
     var own: ?*packages.Store = null;
     for (v.objects) |h| {
@@ -164,6 +188,19 @@ fn checkOne(ctx: *harness.Ctx, a: std.mem.Allocator, run_arena: std.mem.Allocato
         const raw = try unhex(a, h);
         try store.latest.put(a, (try objects.keyOf(raw)).id, raw);
     }
+    const inject: @FieldType(ptb.Inputs, "inject_storage") = if (v.inject) |i| .{ .size = i.size, .rebate = i.rebate } else null;
+    if (v.panic) |msg| {
+        // Rust panicked (the legacy recovery's second conservation failure): deepwave reports the
+        // transaction unsupported (a validator stalls rather than crash)
+        const env: ptb.Env = .{ .gpa = std.heap.page_allocator, .cfg = cfg, .pv = v.pv, .epoch = v.epoch, .epoch_start_ms = v.start_ms, .rgp = v.rgp, .pkgs = pkgs, .authoritative_packages = true };
+        var c = ctx.check(item);
+        switch (try ptb.execute(a, env, tx_raw, data, .{ .objs = store.lookup(), .effects = null, .unchanged_loaded = &.{}, .inject_storage = inject })) {
+            .unsupported => |why| if (std.mem.indexOf(u8, why, "SUI conservation") == null) c.failf("unsupported for another reason: {s} (Rust: {s})", .{ why, msg }),
+            .done => c.failf("zui produced effects, Rust panicked: {s}", .{msg}),
+        }
+        _ = c.finish();
+        return;
+    }
     const want_fx = try unhex(a, v.effects);
     const want_ev: ?[]const u8 = if (v.events) |e| try unhex(a, e) else null;
     var got_ev: ?[]const u8 = null;
@@ -192,14 +229,14 @@ fn checkOne(ctx: *harness.Ctx, a: std.mem.Allocator, run_arena: std.mem.Allocato
             _ = try std.fmt.hexToBytes(&id, l.id);
             try loaded.append(a, .{ .id = id, .version = l.version });
         };
-        const r = try ptb.execute(a, env, tx_raw, data, .{ .objs = store.lookup(), .effects = &fx.V2, .unchanged_loaded = loaded.items });
+        const r = try ptb.execute(a, env, tx_raw, data, .{ .objs = store.lookup(), .effects = &fx.V2, .unchanged_loaded = loaded.items, .inject_storage = inject, .certificate_denied = denied });
         switch (r) {
             .unsupported => |why| return ctx.skip(item, why),
             .done => |o| {
                 got_ev = o.events;
                 // the dynamic cuts do not model tracking (`.unsupported` by design): static only
                 if (versions.executorOf(cfg) != .dynamic)
-                    tracked = try ptb.execute(a, env, tx_raw, data, .{ .objs = store.lookup(), .effects = &fx.V2, .unchanged_loaded = loaded.items, .track_results = true });
+                    tracked = try ptb.execute(a, env, tx_raw, data, .{ .objs = store.lookup(), .effects = &fx.V2, .unchanged_loaded = loaded.items, .track_results = true, .inject_storage = inject, .certificate_denied = denied });
                 break :blk .{ .effects = o.effects, .written = o.written };
             },
         }

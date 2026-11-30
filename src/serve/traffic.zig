@@ -355,9 +355,25 @@ pub const Params = struct {
     dry_run: ?bool = null,
 };
 
+/// `firewall-config` delegation (sui-core traffic_controller `delegate_policy_response`): a block
+/// decided by a delegated policy goes to the remote firewall (`block` must not wait: it runs under
+/// the controller's lock) instead of the local blocklist, unless the drain file is present.
+pub const Delegate = struct {
+    ctx: *anyopaque,
+    spam: bool,
+    err: bool,
+    /// `mem_drainfile_present`: the dead man's switch drained the firewall.
+    drained: *const fn (ctx: *anyopaque) bool,
+    /// `spam`: the spam policy decided it (else the error policy).
+    block: *const fn (ctx: *anyopaque, ip: IpAddr, ttl_secs: u64, spam: bool) void,
+};
+
 pub const Controller = struct {
     gpa: std.mem.Allocator,
     mu: Spin = .{},
+    delegate: ?Delegate = null,
+    /// `now()` of the last tally (any client): the firewall's dead man's switch watches it.
+    last_tally: std.atomic.Value(u64) = .init(0),
     cfg: PolicyConfig,
     spam: ?Freq = null,
     err: ?Freq = null,
@@ -424,6 +440,7 @@ pub const Controller = struct {
     /// `TrafficController::tally` (processed inline): `spam_weight` per request (1), `error_weight`
     /// 1 for the errors `normalize` counts, else 0 (or null: no error).
     pub fn tally(c: *Controller, client: ?IpAddr, spam_weight: f32, error_weight: ?f32) void {
+        c.last_tally.store(c.now(), .monotonic);
         const ip = client orelse return;
         c.mu.lock();
         defer c.mu.unlock();
@@ -431,11 +448,19 @@ pub const Controller = struct {
         const now = c.now();
         if (now -| c.last_sweep >= sweep_interval_ns) c.sweep(now);
         if (c.spam) |*f| if (c.sampled(spam_weight) and c.sampled(c.cfg.spam_sample_rate)) {
-            if (f.tally(c.gpa, ip, now)) c.block(ip, now);
+            if (f.tally(c.gpa, ip, now)) c.blockOrDelegate(ip, now, true);
         };
         if (error_weight) |w| if (c.err) |*f| if (w > 0 and c.sampled(w)) {
-            if (f.tally(c.gpa, ip, now)) c.block(ip, now);
+            if (f.tally(c.gpa, ip, now)) c.blockOrDelegate(ip, now, false);
         };
+    }
+
+    fn blockOrDelegate(c: *Controller, ip: IpAddr, now: u64, spam: bool) void {
+        if (c.delegate) |d| if ((if (spam) d.spam else d.err) and !d.drained(d.ctx)) {
+            d.block(d.ctx, ip, c.cfg.connection_blocklist_ttl_sec, spam);
+            return;
+        };
+        c.block(ip, now);
     }
 
     fn block(c: *Controller, ip: IpAddr, now: u64) void {

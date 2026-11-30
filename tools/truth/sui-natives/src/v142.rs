@@ -48,6 +48,7 @@ pub fn gen_all(g: &mut Gen) {
     gen_object(g);
     gen_groth16(g);
     gen_ecdsa_r1(g);
+    crate::offmain::gen_all(g);
 }
 
 fn gen_clock(g: &mut Gen) {

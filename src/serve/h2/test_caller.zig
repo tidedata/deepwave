@@ -124,6 +124,22 @@ test "caller: the key and the forwarded-for header reach the handler, a refusal 
     try c.feed(in.items);
     try testing.expectEqual(@as(usize, 0), seen.key_len);
     try testing.expectEqual(@as(u32, 4), seen.calls);
+    // two x-forwarded-for headers: the first one counts (http's HeaderMap::get, as sui-core reads it)
+    in.clearRetainingCapacity();
+    c.consumed(c.pending().len);
+    {
+        var hb: std.ArrayList(u8) = .empty;
+        defer hb.deinit(gpa);
+        try hb.appendSlice(gpa, &.{ 0x83, 0x86 });
+        try hpack.encodeLiteral(&hb, gpa, ":path", "/t.S/Echo");
+        try hpack.encodeLiteral(&hb, gpa, "content-type", "application/grpc");
+        try hpack.encodeLiteral(&hb, gpa, "x-forwarded-for", "203.0.113.1");
+        try hpack.encodeLiteral(&hb, gpa, "x-forwarded-for", "203.0.113.2");
+        try frame(&in, 1, 4, 9, hb.items);
+        try frame(&in, 0, 1, 9, &.{ 0, 0, 0, 0, 1, 'x' });
+    }
+    try c.feed(in.items);
+    try testing.expectEqualStrings("203.0.113.1", seen.xff[0..seen.xff_len]);
 }
 
 test "caller: the same request gets the same bytes with and without the caller's headers" {
@@ -229,6 +245,9 @@ test "caller on a socket: the key, the forwarded-for header and the peer, over g
         try testing.expect(std.mem.indexOf(u8, got.items, "grpc-status: 7\r\ngrpc-message: key%20revoked\r\n") != null);
         try testing.expect(std.mem.indexOf(u8, got.items, "retry-after-ms") == null);
         try testing.expectEqual(@as(usize, 0), seen.key_len);
+        // the first of two x-forwarded-for headers
+        try c.exchange("POST /t.S/Denied HTTP/1.1\r\nhost: x\r\ncontent-type: application/grpc-web+proto\r\nx-forwarded-for: 203.0.113.1\r\nX-Forwarded-For: 203.0.113.2\r\ncontent-length: 6\r\n\r\n\x00\x00\x00\x00\x01x", &got, h1Done);
+        try testing.expectEqualStrings("203.0.113.1", seen.xff[0..seen.xff_len]);
     }
     {
         var seen: Seen = .{};

@@ -26,9 +26,9 @@ pub const ExecutionTimeEstimateParams = types.ExecutionTimeEstimateParams;
 pub const AliasedAddress = types.AliasedAddress;
 pub const Amendments = types.Amendments;
 
-/// MIN_PROTOCOL_VERSION and MAX_PROTOCOL_VERSION of sui-protocol-config 1.84.0.
+/// MIN_PROTOCOL_VERSION and MAX_PROTOCOL_VERSION of sui-protocol-config 1.85.1.
 pub const min_protocol_version: u64 = 1;
-pub const max_protocol_version: u64 = 142;
+pub const max_protocol_version: u64 = 144;
 
 /// `FeatureFlags` and `ProtocolConfig` fields each Sui release added, keyed by that release's
 /// max protocol version. A sui-node of an older release has no such field in any surface (its
@@ -37,6 +37,21 @@ pub const max_protocol_version: u64 = 142;
 pub const release_fields = [_]struct { max: u64, names: []const []const u8 }{
     // 1.84.0
     .{ .max = 142, .names = &.{ "binary_format_limits_profile", "check_groth16_pvk_length", "clock_borrow_cost_base", "object_is_shared_input_cost_base", "secp256r1_ecrecover_checks_x_below_p" } },
+    // 1.85.1
+    .{ .max = 144, .names = &.{
+        "bcs_per_input_abstract_unit_cost",
+        "enable_timestamp_transaction_expiration",
+        "layout_node_cost",
+        "layout_node_cost_large_layout_threshold",
+        "object_runtime_max_loaded_child_value_size",
+        "package_publish_charge",
+        "package_publish_charge_fixed",
+        "package_publish_charge_per_dependency",
+        "package_publish_charge_per_module",
+        "simplify_nitro_header_validation",
+        "staggered_submission_signal_min_consensus_user_transactions_per_commit",
+        "vector_copy_range_per_abstract_memory_unit_cost",
+    } },
 };
 
 /// The max protocol version of the release that added field `name` (0: older than every row).
@@ -105,6 +120,7 @@ test {
 }
 
 test "release_fields name real fields" {
+    @setEvalBranchQuota(100_000);
     inline for (release_fields) |r| {
         try std.testing.expect(r.max <= max_protocol_version);
         for (r.names) |n| {
@@ -115,13 +131,14 @@ test "release_fields name real fields" {
         }
     }
     try std.testing.expectEqual(@as(u64, 142), comptime fieldRelease("clock_borrow_cost_base"));
+    try std.testing.expectEqual(@as(u64, 144), comptime fieldRelease("package_publish_charge"));
     try std.testing.expectEqual(@as(u64, 0), comptime fieldRelease("max_move_object_size"));
 }
 
 test "range" {
     try std.testing.expectError(error.UnsupportedVersion, get(0, .mainnet));
-    try std.testing.expectError(error.UnsupportedVersion, get(143, .mainnet));
-    for (1..143) |v| for ([_]Chain{ .unknown, .mainnet, .testnet }) |ch| {
+    try std.testing.expectError(error.UnsupportedVersion, get(145, .mainnet));
+    for (1..145) |v| for ([_]Chain{ .unknown, .mainnet, .testnet }) |ch| {
         const c = try get(v, ch);
         try std.testing.expectEqual(@as(u64, v), c.version);
         try std.testing.expectEqual(ch, c.chain);

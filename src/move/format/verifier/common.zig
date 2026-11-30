@@ -114,8 +114,15 @@ pub const Meter = struct {
     fun_name: []const u8 = "<unknown>",
     mod_name: []const u8 = "<unknown>",
     trip: ?Trip = null,
+    /// Record the function scope's adds (`fun_adds`, and `fun_hash`: FNV-1a 64 over each add's
+    /// units as 16 LE bytes), reset when a function scope is entered. The regex corpus suite
+    /// compares them with what Rust's meter saw (tools/truth/validity `verifier-corpus`).
+    trace: bool = false,
+    fun_adds: u64 = 0,
+    fun_hash: u64 = FNV_OFFSET,
 
     pub const Trip = struct { name: []const u8, cur: u128, new: u128, max: u128 };
+    pub const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 
     /// `SuiVerifierMeterBounds::add`'s message for the tripped add.
     pub fn tripMessage(m: *const Meter, arena: Allocator) Allocator.Error!?[]const u8 {
@@ -127,7 +134,11 @@ pub const Meter = struct {
         switch (scope) {
             .Package => m.pkg = 0,
             .Module => m.module = 0,
-            .Function => m.fun = 0,
+            .Function => {
+                m.fun = 0;
+                m.fun_adds = 0;
+                m.fun_hash = FNV_OFFSET;
+            },
             .Transaction => {},
         }
     }
@@ -145,6 +156,12 @@ pub const Meter = struct {
 
     pub fn add(m: *Meter, ctx: *Ctx, scope: Scope, units: u128) error{Vm}!void {
         m.adds += 1;
+        if (m.trace and scope == .Function) {
+            m.fun_adds += 1;
+            var b: [16]u8 = undefined;
+            std.mem.writeInt(u128, &b, units, .little);
+            for (b) |x| m.fun_hash = (m.fun_hash ^ x) *% 0x100000001b3;
+        }
         const slot: *u128, const max: ?u128 = switch (scope) {
             .Package => .{ &m.pkg, m.max_pkg },
             .Module => .{ &m.module, m.max_mod },

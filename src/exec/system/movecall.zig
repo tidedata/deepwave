@@ -132,6 +132,18 @@ fn packageIdVer(raw: []const u8) ?IdVer {
 /// The VM runtime holding `root` and its linkage at the versions `src` serves. A cached
 /// runtime is reused when the root and every package of its linkage are at the same versions.
 fn vmFor(scratch: Allocator, cfg: *const protocol.ProtocolConfig, src: sys.Source, roots: []const [32]u8) !?*Vm {
+    return vmForCached(scratch, cfg, src, roots, true);
+}
+
+fn freeVm(v: *Vm) void {
+    const gpa = std.heap.smp_allocator;
+    v.links.deinit();
+    v.rt.deinit();
+    gpa.destroy(v.rt);
+    gpa.destroy(v);
+}
+
+fn vmForCached(scratch: Allocator, cfg: *const protocol.ProtocolConfig, src: sys.Source, roots: []const [32]u8, use_cache: bool) !?*Vm {
     // The packages: every root, then each root's linkage, deduplicated (one runtime, so the
     // values one command returns are the types the next command takes).
     var ivs: std.ArrayList(IdVer) = .empty;
@@ -144,7 +156,7 @@ fn vmFor(scratch: Allocator, cfg: *const protocol.ProtocolConfig, src: sys.Sourc
     }
     const bin = try binaryConfig(cfg);
     tl_tick += 1;
-    cached: for (tl_cache) |slot| if (slot) |v| {
+    if (use_cache) cached: for (tl_cache) |slot| if (slot) |v| {
         if (v.n_roots != roots.len) continue;
         if (!std.meta.eql(v.bin, bin)) continue;
         for (v.pkgs[0..roots.len], ivs.items) |c, iv| if (!std.mem.eql(u8, &c.id, &iv.id) or c.version != iv.version) continue :cached;
@@ -192,6 +204,7 @@ fn vmFor(scratch: Allocator, cfg: *const protocol.ProtocolConfig, src: sys.Sourc
     }
     const v = try gpa.create(Vm);
     v.* = .{ .pkgs = try ra.dupe(IdVer, ivs.items), .n_roots = roots.len, .rt = rt, .links = vm.interp.LinkCache.init(gpa), .bin = bin, .used = tl_tick };
+    if (!use_cache) return v;
     var at: usize = 0;
     for (tl_cache, 0..) |slot, i| {
         const s_used = if (slot) |x| x.used else 0;
@@ -202,12 +215,7 @@ fn vmFor(scratch: Allocator, cfg: *const protocol.ProtocolConfig, src: sys.Sourc
         }
         if (s_used < best) at = i;
     }
-    if (tl_cache[at]) |old| {
-        old.links.deinit();
-        old.rt.deinit();
-        gpa.destroy(old.rt);
-        gpa.destroy(old);
-    }
+    if (tl_cache[at]) |old| freeVm(old);
     tl_cache[at] = v;
     return v;
 }
@@ -406,7 +414,8 @@ fn isTxContext(t: *const Type) bool {
 }
 
 /// A PTB argument of a system command.
-pub const PArg = union(enum) { input: u16, result: u16, nested: [2]u16 };
+/// `otw`: the one-time witness of an `init` (`Value::one_time_witness`: the struct's one bool, true).
+pub const PArg = union(enum) { input: u16, result: u16, nested: [2]u16, otw };
 
 /// One MoveCall of a system PTB (`ProgrammableTransactionBuilder::programmable_move_call`).
 pub const Command = struct {
@@ -417,7 +426,17 @@ pub const Command = struct {
     args: []const PArg,
 };
 
-pub const Ptb = struct { inputs: []const Arg, commands: []const Command };
+pub const Ptb = struct {
+    inputs: []const Arg,
+    commands: []const Command,
+    /// The transaction's `TxContext` id counter, shared by every PTB of one transaction (Rust's
+    /// `Rc<RefCell<TxContext>>`): read at the start, written back at every exit, an abort
+    /// included (Rust does not roll the counter back). Null: a fresh counter.
+    ids_created: ?*u64 = null,
+    /// A runtime for this PTB only, not cached: the packages `src` serves are not all on chain
+    /// (a new system package published by this transaction).
+    fresh_vm: bool = false,
+};
 
 /// Runs one MoveCall as a one-command system PTB and finishes the transaction (effects V2).
 pub fn run(arena: Allocator, s: *store_mod.Store, env: *const sys.Env, src: sys.Source, sender: *const [32]u8, gas: *const types.GasData, call: *const Call) !sys.Outcome {
@@ -506,14 +525,14 @@ pub fn exec(arena: Allocator, s: *store_mod.Store, env: *const sys.Env, src: sys
     // are the same (exec-replay checks every one byte for byte). The VM limits come from the
     // same protocol fields.
     const ecfg: vm.ExecConfig = switch (ev) {
-        4 => vm.ExecConfig.fromProtocol(cfg) catch return .{ .unsupported = "protocol config" },
+        4, 5 => vm.ExecConfig.fromProtocol(cfg) catch return .{ .unsupported = "protocol config" },
         0...3 => .{
             .vector_len_max = cfg.getOpt("max_move_vector_len") orelse 256 * 1024,
             .max_value_depth = cfg.getOpt("max_move_value_depth"),
             .max_type_nodes = cfg.getOpt("max_type_to_layout_nodes") orelse 256,
             .ld_const_abstract_size = cfg.feature_flags.charge_ld_const_abstract_size,
         },
-        else => return .{ .unsupported = "execution version after 4" },
+        else => return .{ .unsupported = "execution version after 5" },
     };
     var roots: std.ArrayList([32]u8) = .empty;
     for (ptb.commands) |*c| {
@@ -522,7 +541,8 @@ pub fn exec(arena: Allocator, s: *store_mod.Store, env: *const sys.Env, src: sys
         } else false;
         if (!seen) try roots.append(arena, c.package);
     }
-    const v = (try vmFor(arena, cfg, src, roots.items)) orelse return .{ .unsupported = "framework package not available" };
+    const v = (try vmForCached(arena, cfg, src, roots.items, !ptb.fresh_vm)) orelse return .{ .unsupported = "framework package not available" };
+    defer if (ptb.fresh_vm) freeVm(v);
 
     const heap: vm.value.Heap = .{ .arena = arena };
     const h = try arena.create(vm.Host);
@@ -539,6 +559,10 @@ pub fn exec(arena: Allocator, s: *store_mod.Store, env: *const sys.Env, src: sys
             .sponsor = null,
         },
         .tx_arena = arena,
+    };
+    if (ptb.ids_created) |ids| h.tx.ids_created = ids.*;
+    defer if (ptb.ids_created) |ids| {
+        ids.* = h.tx.ids_created;
     };
     var res: Resolver = .{ .a = arena, .src = src };
     h.rt.is_metered = false;
@@ -586,13 +610,13 @@ pub fn exec(arena: Allocator, s: *store_mod.Store, env: *const sys.Env, src: sys
                     // tx_context natives read the host's). v3 `to_bcs_legacy_context`: the
                     // framework reads the fields (sender, digest, epoch, epoch start, ids).
                     var b: std.ArrayList(u8) = .empty;
-                    try b.appendSlice(arena, if (ev == 4) &@as([32]u8, @splat(0)) else sender);
+                    try b.appendSlice(arena, if (ev >= 4) &@as([32]u8, @splat(0)) else sender);
                     try b.append(arena, 32);
                     try b.appendSlice(arena, &s.tx_digest);
                     var w: [8]u8 = undefined;
-                    std.mem.writeInt(u64, &w, if (ev == 4) 0 else env.epoch, .little);
+                    std.mem.writeInt(u64, &w, if (ev >= 4) 0 else env.epoch, .little);
                     try b.appendSlice(arena, &w);
-                    std.mem.writeInt(u64, &w, if (ev == 4) 0 else env.epoch_start_ms, .little);
+                    std.mem.writeInt(u64, &w, if (ev >= 4) 0 else env.epoch_start_ms, .little);
                     try b.appendSlice(arena, &w);
                     try b.appendNTimes(arena, 0, 8);
                     var sl: ?*Value = null;
@@ -606,6 +630,7 @@ pub fn exec(arena: Allocator, s: *store_mod.Store, env: *const sys.Env, src: sys
             const pa = c.args[ai];
             ai += 1;
             switch (pa) {
+                .otw => out.* = try heap.pack(.struct_, 0, &.{Value.bool_(true)}),
                 .input => |ii| switch (ptb.inputs[ii]) {
                     .pure => |bytes| out.* = try refTo(arena, heap, pt, bytes, null),
                     .object => |id| {

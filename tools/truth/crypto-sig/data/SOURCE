@@ -1,0 +1,4 @@
+mldsa_65_verify_test.json: C2SP/wycheproof 65ca494727a52944c204441c860b039e6786b99b testvectors_v1/mldsa_65_verify_test.json
+  sha256 1ca235f61928421a173a171780beb00264ae9155dc33c52a11e1766cc7979034 (210 tests; the set fastcrypto 0a26327's
+  wycheproof_verify_vectors runs)
+mldsa65_ts_interop_vectors.json: fastcrypto da61cd4 fastcrypto-pq/src/tests/ts_interop_vectors.json (@noble/post-quantum 0.6.1)

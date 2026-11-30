@@ -30,6 +30,7 @@ const versions = @import("../authority/versions.zig");
 const state_update = @import("../randomness/state_update.zig");
 const store_mod = @import("exec_store.zig");
 const objects = @import("objects.zig");
+const exec_time = @import("../authority/exec_time_observer.zig");
 
 const Allocator = std.mem.Allocator;
 const ExecStore = store_mod.ExecStore;
@@ -62,6 +63,13 @@ pub const AuthHook = struct {
     f: *const fn (ctx: *anyopaque, u: *const types.AuthenticatorStateUpdate) void,
 };
 
+/// `AuthorityPerEpochStore::record_local_execution_time` (the ExecutionTimeObserver's input):
+/// a user transaction's kind, its per-command timings, the total execution time and gas price.
+pub const ExecTimeHook = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, kind: *const types.TransactionKind, timings: []const exec_time.Timing, total_ns: u64, gas_price: u64) void,
+};
+
 pub fn objectId(n: u16) Id {
     var a: Id = @splat(0);
     std.mem.writeInt(u16, a[30..32], n, .big);
@@ -88,7 +96,14 @@ pub const Runner = struct {
     /// signature verifier's JWK map takes its new active JWKs). Set per epoch under the lock.
     auth_hook: ?AuthHook = null,
     auth_hook_lock: @import("../authority/sync.zig").Spin = .{},
+    /// Called after each user transaction executed, unless consensus cancelled it for
+    /// congestion; null (the default) also skips the per-command timing. Set per epoch.
+    exec_time_hook: ?ExecTimeHook = null,
+    exec_time_lock: @import("../authority/sync.zig").Spin = .{},
     funds: Funds = .{},
+    /// `certificate-deny-config.certificate-deny-list` (validator.yaml): these certified
+    /// transactions fail with CertificateDenied without running (`get_early_execution_error`).
+    cert_deny: []const Id = &.{},
 
     /// In place: the engine points at `r.pkgs`.
     pub fn init(r: *Runner, gpa: Allocator, store: *ExecStore, ctx: EpochCtx) void {
@@ -111,6 +126,12 @@ pub const Runner = struct {
     pub fn setEpoch(r: *Runner, ctx: EpochCtx) void {
         r.ctx = ctx;
         r.env = .{ .chain_id = ctx.chain_id, .epoch = ctx.epoch, .pv = ctx.cfg.version, .cfg = ctx.cfg, .rgp = ctx.rgp, .epoch_start_ms = ctx.epoch_start_ms, .committee_size = ctx.committee_size };
+    }
+
+    /// `is_certificate_denied`: the configured set (Mysten's built-in list is empty).
+    pub fn certDenied(r: *const Runner, digest: *const Id) bool {
+        for (r.cert_deny) |d| if (std.mem.eql(u8, &d, digest)) return true;
+        return false;
     }
 
     pub fn runner(r: *Runner) exec_bridge.Runner {
@@ -264,12 +285,39 @@ pub const Runner = struct {
         r.auth_hook = h;
     }
 
+    /// Installs (or with null removes) the execution time hook.
+    pub fn setExecTimeHook(r: *Runner, h: ?ExecTimeHook) void {
+        r.exec_time_lock.lock();
+        defer r.exec_time_lock.unlock();
+        r.exec_time_hook = h;
+    }
+
+    fn wantsExecTime(r: *Runner) bool {
+        r.exec_time_lock.lock();
+        defer r.exec_time_lock.unlock();
+        return r.exec_time_hook != null;
+    }
+
+    /// `record_local_execution_time` after the transaction's effects are committed (sui-core:
+    /// `execution_start_time.elapsed()` after `commit_certificate`).
+    fn recordExecTime(r: *Runner, arena: Allocator, td: *const types.TransactionDataV1, t: ?*const exec.ptb.Timings, start_ns: u64) void {
+        const total = exec_time.monotonicNs(null) -| start_ns;
+        var ts: []exec_time.Timing = &.{};
+        if (t) |tm| {
+            ts = arena.alloc(exec_time.Timing, tm.len) catch return;
+            for (tm.slice(), ts, 0..) |ns, *x, i| x.* = .{ .ns = ns, .abort = tm.abort and i + 1 == tm.len };
+        }
+        r.exec_time_lock.lock();
+        defer r.exec_time_lock.unlock();
+        if (r.exec_time_hook) |h| h.f(h.ctx, &td.kind, ts, total, td.gas_data.price);
+    }
+
     /// sui-core's checkpoint executor for one transaction of a certified checkpoint (state sync
     /// catch-up, run/catchup.zig): its consensus inputs are read at the versions the certified
     /// effects name (`input_consensus_objects`: mutated shared and consensus-owned inputs,
     /// read-only roots, cancellation sentinels), not at versions assigned here. The caller
     /// compares the effects with the certified ones before it trusts the result.
-    pub fn runCertified(r: *Runner, arena: Allocator, td_bcs: []const u8, digest: Id, fx: *const types.TransactionEffectsV2) RunError!store_mod.Executed {
+    pub fn runCertified(r: *Runner, arena: Allocator, td_bcs: []const u8, digest: Id, fx: *const types.TransactionEffectsV2, ssd_bcs: ?[]const u8) RunError!store_mod.Executed {
         if (r.store.executed(&digest)) |e| return e;
         const td_all = bcs.decode(types.TransactionData, arena, td_bcs) catch return error.Failed;
         const td = switch (td_all) {
@@ -282,7 +330,7 @@ pub const Runner = struct {
             .Genesis => return error.Unsupported,
             else => .authenticator_state_update, // any system transaction: exec.system
         };
-        const item: exec_bridge.Item = .{ .key = .{ .digest = digest }, .kind = kind, .td_bcs = td_bcs, .digest = digest, .shared = shared, .system = &.{} };
+        const item: exec_bridge.Item = .{ .key = .{ .digest = digest }, .kind = kind, .td_bcs = td_bcs, .digest = digest, .shared = shared, .system = &.{}, .ssd_bcs = if (kind == .user) ssd_bcs else null };
         return switch (kind) {
             .user => r.runUser(arena, &item, td_bcs, digest, &td),
             .consensus_commit_prologue => r.runPrologue(arena, &item, td_bcs, digest, &td, &.{}),
@@ -304,13 +352,18 @@ pub const Runner = struct {
         // transaction); the transaction fails early with InputObjectDeleted
         for (item.shared) |s| if (streamEndedAt(r.store, r.ctx.epoch, &s.id, s.isv, s.version) != null)
             return r.runCancelled(arena, item, td_bcs, digest, td);
+        const timed = r.wantsExecTime();
+        const start_ns = if (timed) exec_time.monotonicNs(null) else 0;
+        var timings: exec.ptb.Timings = .{};
         const st: objects.State = .{ .store = r.store, .pins = try pinsOf(arena, item) };
         const insufficient = try r.insufficientFunds(item, &digest);
         const version = accVersion(item);
         var view: Funds.View = .{ .funds = &r.funds, .version = version orelse 0 };
         const res = rpc_exec.simulate.runOpts(&r.engine, arena, &r.env, st.state(), td_bcs, td.*, false, false, .{
             .insufficient_funds = insufficient,
+            .certificate_denied = r.certDenied(&digest),
             .unsettled = if (version != null) view.unsettled() else null,
+            .timings = if (timed) &timings else null,
         }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -323,8 +376,9 @@ pub const Runner = struct {
             .ok => |sim| {
                 const raws = try arena.alloc([]const u8, sim.written.len);
                 for (sim.written, raws) |w, *o| o.* = w.bytes;
-                const out = try r.commit(arena, digest, &.{}, td_bcs, sim.effects, sim.events, raws);
+                const out = try r.commit(arena, digest, &.{}, td_bcs, sim.effects, sim.events, raws, item.ssd_bcs);
                 if (version) |v| try r.funds.recordObjectWithdraws(r.gpa, arena, v, td, sim.effects, &r.ctx.chain_id);
+                if (timed) r.recordExecTime(arena, td, &timings, start_ns);
                 return out;
             },
             .fail => |f| {
@@ -343,6 +397,12 @@ pub const Runner = struct {
     /// A transaction with a cancelled shared input (exec.ptb with the sentinel versions) or one
     /// whose consensus stream ended: both fail early, without the signing-style input load.
     fn runCancelled(r: *Runner, arena: Allocator, item: *const exec_bridge.Item, td_bcs: []const u8, digest: Id, td: *const types.TransactionDataV1) RunError!store_mod.Executed {
+        // cancelled for congestion: not recorded (`effects.status().is_cancelled()`); a failed
+        // DKG or an ended stream fails early with no command timings and is
+        const timed = r.wantsExecTime() and for (item.shared) |s| {
+            if (s.version == versions.congested) break false;
+        } else true;
+        const start_ns = if (timed) exec_time.monotonicNs(null) else 0;
         const pre: CancelPre = .{ .store = r.store, .item = item, .epoch = r.ctx.epoch };
         const lk: Lookup = .{ .store = r.store };
         const insufficient = try r.insufficientFunds(item, &digest);
@@ -363,6 +423,7 @@ pub const Runner = struct {
             .unchanged_loaded = null,
             .state = .{ .ctx = &pre, .vtable = &CancelPre.vtable },
             .insufficient_funds = insufficient,
+            .certificate_denied = r.certDenied(&digest),
         }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -375,7 +436,9 @@ pub const Runner = struct {
             .done => |o| {
                 const raws = try arena.alloc([]const u8, o.written.len);
                 for (o.written, raws) |w, *x| x.* = w.bytes;
-                return r.commit(arena, digest, &.{}, td_bcs, o.effects, o.events, raws);
+                const out = try r.commit(arena, digest, &.{}, td_bcs, o.effects, o.events, raws, item.ssd_bcs);
+                if (timed) r.recordExecTime(arena, td, null, start_ns);
+                return out;
             },
             .unsupported => |why| {
                 r.noteError(why);
@@ -402,7 +465,7 @@ pub const Runner = struct {
             .done => |o| {
                 const raws = try arena.alloc([]const u8, o.written.len);
                 for (o.written, raws) |w, *x| x.* = w.bytes;
-                return r.commit(arena, digest, keys, td_bcs, o.effects, null, raws);
+                return r.commit(arena, digest, keys, td_bcs, o.effects, null, raws, null);
             },
             .unsupported => |why| {
                 r.noteError(why);
@@ -455,7 +518,7 @@ pub const Runner = struct {
             .done => |o| {
                 const raws = try arena.alloc([]const u8, o.written.len);
                 for (o.written, raws) |w, *x| x.* = w.bytes;
-                return r.commit(arena, digest, keys, td_bcs, o.effects, o.events, raws);
+                return r.commit(arena, digest, keys, td_bcs, o.effects, o.events, raws, null);
             },
             .unsupported => |why| {
                 r.noteError(why);
@@ -464,12 +527,12 @@ pub const Runner = struct {
         }
     }
 
-    fn commit(r: *Runner, arena: Allocator, digest: Id, keys: []const Key, td_bcs: []const u8, effects: []const u8, events: ?[]const u8, written: []const []const u8) RunError!store_mod.Executed {
+    fn commit(r: *Runner, arena: Allocator, digest: Id, keys: []const Key, td_bcs: []const u8, effects: []const u8, events: ?[]const u8, written: []const []const u8, ssd_bcs: ?[]const u8) RunError!store_mod.Executed {
         const removed = store_mod.removalsOf(arena, effects) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Failed,
         };
-        r.store.commitTx(&.{ .digest = digest, .keys = keys, .td_bcs = td_bcs, .effects_bcs = effects, .events_bcs = events, .written = written, .removed = removed }) catch |e| fatalStore(e);
+        r.store.commitTx(&.{ .digest = digest, .keys = keys, .td_bcs = td_bcs, .effects_bcs = effects, .events_bcs = events, .written = written, .removed = removed, .ssd_bcs = ssd_bcs }) catch |e| fatalStore(e);
         r.executed += 1;
         return r.store.executed(&digest).?;
     }

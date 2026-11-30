@@ -48,8 +48,8 @@ pub const Hooks = struct {
     recently_executed: ?*const fn (ctx: *anyopaque, digest: *const tx_mod.Id) bool = null,
     /// `transaction_executed_in_last_epoch`: reject (TransactionAlreadyExecuted).
     executed_last_epoch: ?*const fn (ctx: *anyopaque, digest: *const tx_mod.Id) bool = null,
-    /// `check_system_overload` at signing: true = overloaded, reject.
-    overloaded: ?*const fn (ctx: *anyopaque) bool = null,
+    /// `check_system_overload` at voting: the reject reason (the error's Display), null accepts.
+    overloaded: ?*const fn (ctx: *anyopaque, arena: Allocator, u: *const tx_mod.UserTx) ?[]const u8 = null,
     /// `batch_verify_checkpoints` (BLS aggregate over the committee) then forwarded to the
     /// checkpoint service (`notify_checkpoint_signature`): false rejects the block.
     checkpoint_signatures: ?*const fn (ctx: *anyopaque, msgs: []const *const messages.CheckpointSignatureMessage) bool = null,
@@ -266,7 +266,7 @@ pub const TxValidator = struct {
         const validity = if (pre != null and pre.?.validity != null) pre.?.validity.? else checker.checkValidity(arena, env, u);
         if (validity catch return error.OutOfMemory) |f| return f.message;
 
-        if (v.hooks.overloaded) |f| if (f(v.hooks.ctx.?)) return "Validator is overloaded";
+        if (v.hooks.overloaded) |f| if (f(v.hooks.ctx.?, arena, u)) |why| return why;
 
         // signatures, and the alias claim against what verification derives
         const sr_pre = if (pre != null and pre.?.sig != null) pre.?.sig.? else checker.verifySignatures(arena, env, u, &.{});

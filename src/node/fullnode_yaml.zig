@@ -490,15 +490,22 @@ pub fn translateValue(arena: std.mem.Allocator, root: Value, opts: Options) !Tra
         if (root != .null) try t.note(.warn, "the file is not a mapping of keys; nothing applied", .{});
         return .{ .args = t.args.items, .notes = t.notes.items };
     }
+    const has_rpc_http = if (root.get("rpc")) |rv| (if (rv.get("http-address")) |av| av == .scalar else false) else false;
     var rpc_address = false;
     for (root.map) |p| {
         const k = p.key;
         const v = p.value;
-        if (std.mem.eql(u8, k, "json-rpc-address")) rpc_address = true;
         if (std.mem.eql(u8, k, "db-path")) {
             if (try t.str(k, v)) |s| try t.flag("--dir", s);
         } else if (std.mem.eql(u8, k, "json-rpc-address")) {
-            if (try t.str(k, v)) |s| try t.flag("--serve", s);
+            if (try t.str(k, v)) |s| {
+                if (!has_rpc_http) {
+                    rpc_address = true;
+                    try t.flag("--serve", s);
+                } else {
+                    try t.note(.info, "json-rpc-address {s}: overridden by rpc.http-address; ignored", .{s});
+                }
+            }
         } else if (std.mem.eql(u8, k, "metrics-address")) {
             if (try t.str(k, v)) |s| try t.flag("--metrics", s);
         } else if (std.mem.eql(u8, k, "metrics")) {
@@ -526,7 +533,7 @@ pub fn translateValue(arena: std.mem.Allocator, root: Value, opts: Options) !Tra
                 } else try t.note(.warn, "genesis.{s}: unknown key; ignored (deepwave needs genesis-file-location)", .{g.key});
             }
         } else if (std.mem.eql(u8, k, "rpc")) {
-            try rpcKeys(&t, v);
+            try rpcKeys(&t, v, &rpc_address);
         } else if (std.mem.eql(u8, k, "p2p-config")) {
             try p2pKeys(&t, v);
         } else if (std.mem.eql(u8, k, "network-key-pair")) {
@@ -702,6 +709,18 @@ const policy = struct {
     }
 };
 
+/// A `policy-config` value as serve/traffic.zig `parseItems` items (`off` for null, the
+/// fullnode.yaml flattening), with the notes about what was ignored: validator.yaml reads the
+/// section the same way.
+pub fn policyItems(arena: std.mem.Allocator, v: Value) !struct { items: []const []const u8, notes: []const Note } {
+    var t: T = .{ .arena = arena, .opts = .{} };
+    try policy.policyKeys(&t, v);
+    var items: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i + 1 < t.args.items.len) : (i += 2) try items.append(arena, t.args.items[i + 1]);
+    return .{ .items = items.items, .notes = t.notes.items };
+}
+
 fn mapOr(t: *T, path: []const u8, v: Value) []const Pair {
     return switch (v) {
         .map => |m| m,
@@ -713,7 +732,7 @@ fn mapOr(t: *T, path: []const u8, v: Value) []const Pair {
     };
 }
 
-fn rpcKeys(t: *T, v: Value) !void {
+fn rpcKeys(t: *T, v: Value, rpc_address: *bool) !void {
     var tls_seen = false;
     var tls_cert: ?[]const u8 = null;
     var tls_key: ?[]const u8 = null;
@@ -721,6 +740,13 @@ fn rpcKeys(t: *T, v: Value) !void {
     for (mapOr(t, "rpc", v)) |p| {
         if (std.mem.eql(u8, p.key, "enable-indexing")) {
             if (try t.boolean("rpc.enable-indexing", p.value)) |b| if (b) try t.flag("--indexes", null);
+        } else if (std.mem.eql(u8, p.key, "http-address")) {
+            if (try t.str("rpc.http-address", p.value)) |s| {
+                rpc_address.* = true;
+                try t.flag("--serve", s);
+            }
+        } else if (std.mem.eql(u8, p.key, "enable-validator-rpc")) {
+            try t.note(.info, "rpc.enable-validator-rpc: validator only; ignored", .{});
         } else if (std.mem.eql(u8, p.key, "ledger-history")) {
             for (mapOr(t, "rpc.ledger-history", p.value)) |q| {
                 const lists = [_][]const u8{ "list-transactions", "list-events", "list-checkpoints" };

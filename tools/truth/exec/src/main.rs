@@ -39,6 +39,29 @@ mod accumulators {
 }
 mod execution_scheduler;
 
+// Mysten's ExecutionTimeObserver (sui-core authority/execution_time_estimator.rs) compiled from
+// its own sources (src/exec_time); the crate paths it names besides its siblings:
+mod consensus_adapter {
+    use crate::exec_time::authority_per_epoch_store::AuthorityPerEpochStore;
+    use std::{sync::Arc, time::Duration};
+    use sui_types::{error::SuiResult, messages_consensus::ConsensusTransaction};
+    /// sui-core `SubmitToConsensus`, the method the observer calls.
+    pub trait SubmitToConsensus: Sync + Send + 'static {
+        fn submit_best_effort(
+            &self,
+            transaction: &ConsensusTransaction,
+            epoch_store: &Arc<AuthorityPerEpochStore>,
+            timeout: Duration,
+        ) -> SuiResult;
+    }
+}
+mod epoch {
+    pub mod epoch_metrics {
+        pub use sui_core::epoch::epoch_metrics::*;
+    }
+}
+mod exec_time;
+
 struct CheckpointStore {
     objects: HashMap<(ObjectID, SequenceNumber), Object>,
     lookups: Mutex<Vec<(ObjectID, SequenceNumber)>>,
@@ -1333,9 +1356,11 @@ fn main() -> Result<()> {
         Some("scan-refs") => synth::cmd_scan_refs(Path::new(&args[1])),
         Some("synth-limits") => synth::cmd_synth_limits(Path::new(&args[1]), Path::new(&args[2])),
         Some("limits-units") => synth::cmd_limits_units(),
+        Some("synth-conservation") => synth::cmd_synth_conservation(Path::new(&args[1]), Path::new(&args[2])),
         Some("deny-snapshot") => cmd_deny_snapshot(Path::new(&args[1]), &args[2], &args[3]),
         Some("funds-sched") => funds::cmd_funds_sched(Path::new(&args[1]), Path::new(&args[2])),
         Some("deny-order") => deny_order::cmd_deny_order(Path::new(&args[1]), Path::new(&args[2])),
+        Some("exec-time-obs") => exec_time::execution_time_estimator::driver::main(&args[1]),
         _ => bail!("usage: zui-truth-exec state-hash <corpus> <out.jsonl.zst> | bench <name> --iters N --list <file>"),
     }
 }

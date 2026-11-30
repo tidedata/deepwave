@@ -6,7 +6,7 @@
 //! - RandomnessStateUpdate, AuthenticatorStateUpdate: one system Move call (`movecall.zig`).
 //! - EndOfEpochTransaction: a system PTB ending in advance_epoch (`epoch.zig`).
 //! - ChangeEpoch (the standalone kind): the same PTB as end of epoch (`epoch.zig`).
-//! - Genesis: raw object creation (`genesis.zig`).
+//! - Genesis: raw object creation (`genesis.zig`), effects V1 or V2.
 //! - Effects V1 below `enable_effects_v2` (`store.zig`), execution versions 0 to 4.
 //! - Consensus commit prologues stay in `../ccp.zig`.
 //! - Everything else is reported unsupported with its reason until its executor lands.
@@ -21,6 +21,7 @@ pub const movecall = @import("movecall.zig");
 pub const epoch = @import("epoch.zig");
 pub const genesis = @import("genesis.zig");
 pub const fail_vectors_test = @import("fail_vectors_test.zig");
+pub const epoch_vectors_test = @import("epoch_vectors_test.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -152,13 +153,19 @@ pub fn execute(
                 .args = &.{ .{ .object = id }, .{ .pure = jwks } },
             });
         },
-        .EndOfEpochTransaction => |kinds| return epoch.execute(arena, &s, env, data, kinds, versions, src),
+        .EndOfEpochTransaction => |kinds| {
+            try epoch.checkKinds(cfg, kinds); // Rust's per-kind asserts and panics
+            return epoch.execute(arena, &s, env, data, kinds, versions, src);
+        },
+        .Genesis => |*g| {
+            if (cfg.feature_flags.enable_effects_v2) return .{ .done = genesis.executeV2(arena, &s, g) catch |e| switch (e) {
+                error.Unsupported => return .{ .unsupported = s.why },
+                else => |x| return x,
+            } };
+            return .{ .done = try genesis.execute(arena, env.epoch, &digest, g, false) };
+        },
         // The standalone ChangeEpoch kind (before end_of_epoch_transaction_supported): the same
         // advance_epoch PTB and system package processing, alone.
-        .Genesis => |*g| return .{ .done = genesis.execute(arena, env.epoch, &digest, g, cfg.feature_flags.enable_effects_v2) catch |e| switch (e) {
-            error.Unsupported => return .{ .unsupported = "genesis with effects V2" },
-            else => |x| return x,
-        } },
         .ChangeEpoch => |ce| {
             const one = [_]types.EndOfEpochTransactionKind{.{ .ChangeEpoch = ce }};
             return epoch.execute(arena, &s, env, data, &one, versions, src);

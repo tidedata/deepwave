@@ -525,9 +525,13 @@ pub const RunOpts = struct {
     /// The funds withdraw scheduler found the declared withdrawals above the balances
     /// (`FundsWithdrawStatus::Insufficient`): the InsufficientFundsForWithdraw early error.
     insufficient_funds: bool = false,
+    /// `certificate-deny-config` lists the digest: the CertificateDenied early error.
+    certificate_denied: bool = false,
     /// The commit's earlier successful object-funds withdrawals at this transaction's
     /// accumulator version (`UnsettledObjectWithdrawals`); null for simulation.
     unsettled: ?ptb.Unsettled = null,
+    /// Per-command execution timings (the validator's ExecutionTimeObserver); null: none.
+    timings: ?*ptb.Timings = null,
 };
 
 pub fn run(e: *const Engine, arena: Allocator, env: *const EpochEnv, state: State, tx_raw: []const u8, td_in: types.TransactionDataV1, allow_mock: bool, dev_inspect: bool) !RunResult {
@@ -692,7 +696,9 @@ pub fn runOpts(e: *const Engine, arena: Allocator, env: *const EpochEnv, state: 
         .track_results = e.track_results,
         .skip_all_checks = relaxed,
         .insufficient_funds = opts.insufficient_funds,
+        .certificate_denied = opts.certificate_denied,
         .unsettled = opts.unsettled,
+        .timings = opts.timings,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .unimplemented = try std.fmt.allocPrint(arena, "execution: {s}", .{@errorName(err)}) },

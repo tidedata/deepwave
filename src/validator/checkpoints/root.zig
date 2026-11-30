@@ -24,6 +24,7 @@ pub const output = @import("output.zig");
 pub const aggregator = @import("aggregator.zig");
 pub const builder = @import("builder.zig");
 pub const queue = @import("queue.zig");
+pub const fork_dump = @import("fork_dump.zig");
 
 pub const Builder = builder.Builder;
 pub const Aggregator = aggregator.Aggregator;
@@ -64,6 +65,7 @@ test {
     _ = aggregator;
     _ = builder;
     _ = queue;
+    _ = fork_dump;
     _ = @import("rust_vectors.zig");
     _ = @import("replay.zig");
 }

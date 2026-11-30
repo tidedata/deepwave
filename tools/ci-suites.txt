@@ -40,6 +40,7 @@ verifysig        # SignatureVerificationService.VerifySignature over loopback HT
 move-vm-gas      # function calls into corpus/framework/synthetic packages: status, returns, &mut bytes, gas, stack hwm, ObjectRuntime::finish (tools/truth/move-vm)
 move-vm-trace    # move-trace-format v3 traces event for event
 move-vm-load     # make_vm linkage checks (verifier, JIT type limits, missing/refused packages)
+move-vm-arena    # JIT package arena (package_arena_size_in_bytes): corpus + adversarial publish verdicts and allocated_bytes, bumpalo sequences
 move-vm-gas-cuts   # move-vm-gas calls on execution cuts v0..v3 (tools/truth/move-vm cut), plus argument-error mutants
 move-vm-trace-cuts # v3 (tracing2) traces of the move-vm-trace calls
 natives-cuts       # natives vectors through each cut's VM and ObjectRuntime (v0, v1 at 21/22/30, v2, v3 at 75/103)
@@ -52,3 +53,5 @@ index-feed       # per-checkpoint effects feed over 500 consecutive corpus check
 node-convert      # every archive proto in binpb-done vs the sui-types conversion (truth in chk/ or chk-extra/)
 sig-order        # every corpus sponsored/multi-signer tx: V2 contents in required_signers order; the sweep reorder and the ingest overlay rule take exactly a certified permutation
 exec-move-synth  # synthetic vectors from Mysten's executor: coin deny list v2, upgrades, references, and at protocol 142 the implicit Clock (clock::borrow, vectors-v142)
+move-regex       # regex reference-safety verifier over every corpus module, per function: verdict, units, adds, hash (tools/truth/validity, G37)
+move-vm-arena    # package arena bytes and PACKAGE_ARENA_LIMIT_REACHED over corpus and adversarial packages (G35)

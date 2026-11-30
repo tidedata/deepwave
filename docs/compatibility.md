@@ -1,16 +1,16 @@
 # Compatibility with sui-node
 
-Deepwave is built to replace Mysten's `sui-node` 1.83.1 as a full node without changes on the
+Deepwave is built to replace Mysten's `sui-node` 1.85.1 as a full node without changes on the
 client side or in operations. This page lists what is the same, what differs and what is not
 done yet.
 
 ## The reference
 
-Every behaviour is checked against Mysten's Rust code at the tag `mainnet-v1.83.1` (sui commit
-`6a567faf`), run on real mainnet data. Protocol versions 1 to 142 are supported: 142 is the
-version Sui 1.84 introduces, so Deepwave already follows the network across that upgrade.
-`deepwave --protocol-range` prints the range in sui-node's format, so update scripts that check a
-binary against the network's protocol version work unchanged.
+Every behaviour is checked against Mysten's Rust code at the tag `testnet-v1.85.1` (sui commit
+`25e8dad3`), run on real mainnet and testnet data. Protocol versions 1 to 144 are supported:
+143 and 144 are the versions Sui 1.85 introduces (execution version 5), so Deepwave follows the
+network across those upgrades. `deepwave --protocol-range` prints the range in sui-node's format,
+so update scripts that check a binary against the network's protocol version work unchanged.
 
 ## Drop-in surface
 
@@ -18,7 +18,7 @@ binary against the network's protocol version work unchanged.
 |---|---|
 | `sui-node --config-path fullnode.yaml` | `deepwave --config-path fullnode.yaml`: the same command line and file. A systemd unit changes only the binary path |
 | `fullnode.yaml` | read directly; mapped keys listed in [configuration.md](configuration.md), the rest noted, never a failure |
-| gRPC, gRPC-web and `/health` on `json-rpc-address` (0.0.0.0:9000) | the same, byte-equal responses ([rpc.md](rpc.md)) |
+| gRPC, gRPC-web and `/health` on `rpc.http-address` / `json-rpc-address` (0.0.0.0:9000) | the same, byte-equal responses ([rpc.md](rpc.md)) |
 | TLS on `rpc.https-address` | the same, TLS 1.3 |
 | Prometheus on `metrics-address` (9184) | the same port and the health-relevant metric names |
 | admin interface on 127.0.0.1:1337 | the same routes and texts |

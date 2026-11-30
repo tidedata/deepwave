@@ -17,6 +17,7 @@ const value = @import("value.zig");
 const gas = @import("gas.zig");
 const types_mod = @import("types.zig");
 const loopaccel = @import("loopaccel.zig"); // loop accelerator attach point, see addPackage
+pub const jit_arena = @import("arena.zig");
 
 const Allocator = std.mem.Allocator;
 const ff = move_format.file_format;
@@ -204,6 +205,9 @@ pub const Package = struct {
     linkage: []const [2]Address,
     type_origins: []const TypeOrigin,
     modules: []Module, // sorted by name
+    /// The JIT arena's `allocated_bytes()` (Rust's telemetry `total_arena_size` for this
+    /// package); 0 without `jit_limits`.
+    arena_bytes: usize = 0,
 
     pub fn module(p: *const Package, name: []const u8) ?*Module {
         var lo: usize = 0;
@@ -456,35 +460,18 @@ pub fn expectNoVerificationErrors(f: LoadFail) LoadFail {
     return .{ .err = e, .loc = f.loc };
 }
 
-/// JIT `make_arena_type` limits (`TypeSize::for_type_traversal`): 128 nodes, depth 256. Nodes
-/// count in preorder, so the node limit always trips before the depth limit (a token deeper
-/// than 256 has more than 128 nodes).
-const MAX_TYPE_INSTANTIATION_NODES = 128;
-
-fn tokenOverLimit(t: Token) bool {
-    return t.len > MAX_TYPE_INSTANTIATION_NODES;
-}
-
-/// The JIT's per-token checks over everything `translate_module` converts with
-/// `make_arena_type`: datatype fields, the signature pool (parameters, returns, locals,
-/// instantiations) and constant types.
-fn jitTypesOk(cm: *const ff.CompiledModule) bool {
-    for (cm.struct_defs) |sd| for (sd.fields) |f| if (tokenOverLimit(f.signature)) return false;
-    for (cm.enum_defs) |ed| for (ed.variants) |v| for (v.fields) |f| if (tokenOverLimit(f.signature)) return false;
-    for (cm.signatures) |sig| for (sig) |t| if (tokenOverLimit(t)) return false;
-    for (cm.constant_pool) |c| if (tokenOverLimit(c.type_)) return false;
-    return true;
-}
-
 pub const Runtime = struct {
     gpa: Allocator,
     arena_state: std.heap.ArenaAllocator,
     binary: move_format.BinaryConfig,
     /// Rust's load-time validation; null skips it (deserialization and JIT limits still run).
     validation: ?*const Validation = null,
-    /// exec-history-vm: the latest VM's JIT per-token type limits at load. The v0..v3 loaders
-    /// have none (`cuts.Rules.legacyVm`): a runtime that serves only those cuts sets this false.
+    /// exec-history-vm: the latest VM's JIT limits at load (per-token type nodes, the package
+    /// arena). The v0..v3 loaders have none (`cuts.Rules.legacyVm`): a runtime that serves only
+    /// those cuts sets this false.
     jit_limits: bool = true,
+    /// The JIT's package arena limit (`package_arena_size_in_bytes`, arena.zig); null is none.
+    arena_limit: ?usize = jit_arena.LIMIT,
     by_version: std.AutoHashMapUnmanaged(Address, *Package) = .empty,
     by_original: std.AutoHashMapUnmanaged(Address, std.ArrayList(*Package)) = .empty,
 
@@ -541,12 +528,19 @@ pub const Runtime = struct {
             p.refused = r;
             return p;
         }
-        // JIT translation: per-token type limits, then constant decoding (which the verifier
-        // already guarantees when validation runs).
-        for (cms) |*cm| if (rt.jit_limits and !jitTypesOk(cm)) {
-            p.refused = .{ .stage = .jit, .fail = .{ .err = ff.PartialVmError.new(.VM_MAX_TYPE_NODES_REACHED), .loc = .{ .package = in.version_id } } };
-            return p;
-        };
+        // JIT translation (translate.rs): the package arena, the per-token type node limit and
+        // constant decoding, each where Rust's translation meets it (arena.zig).
+        if (rt.jit_limits) {
+            var scratch = std.heap.ArenaAllocator.init(rt.gpa);
+            defer scratch.deinit();
+            switch (try jit_arena.translate(scratch.allocator(), cms, rt.arena_limit)) {
+                .ok => |n| p.arena_bytes = n,
+                .err => |code| {
+                    p.refused = .{ .stage = .jit, .fail = .{ .err = ff.PartialVmError.new(code), .loc = .{ .package = in.version_id } } };
+                    return p;
+                },
+            }
+        }
         const mods = try arena.alloc(Module, sorted.len);
         for (sorted, cms, mods) |nm, cm, *m| {
             _ = nm;

@@ -54,6 +54,10 @@ pub const Store = struct {
         put_running_root: *const fn (ctx: *anyopaque, rec: RunningRootRecord) Error!void,
         /// A fork was found at `seq` (local digest vs the digest the network certified, or null).
         record_fork: *const fn (ctx: *anyopaque, seq: u64, local: [32]u8, certified: ?[32]u8) void,
+        /// The certified summary bytes stored for `seq` (`put_certified`'s), copied into `arena`.
+        certified_bytes: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, seq: u64) Error!?[]const u8 = null,
+        /// `get_checkpoint_contents(digest)`: stored contents with this digest, copied into `arena`.
+        contents_by_digest: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, digest: [32]u8) Error!?[]const u8 = null,
     };
 
     pub fn lastBuilt(s: Store) ?create.LastBuilt {
@@ -91,6 +95,14 @@ pub const Store = struct {
     }
     pub fn recordFork(s: Store, seq: u64, local: [32]u8, certified: ?[32]u8) void {
         s.vtable.record_fork(s.ctx, seq, local, certified);
+    }
+    pub fn certifiedBytes(s: Store, arena: std.mem.Allocator, seq: u64) Error!?[]const u8 {
+        const f = s.vtable.certified_bytes orelse return null;
+        return f(s.ctx, arena, seq);
+    }
+    pub fn contentsByDigest(s: Store, arena: std.mem.Allocator, digest: [32]u8) Error!?[]const u8 {
+        const f = s.vtable.contents_by_digest orelse return null;
+        return f(s.ctx, arena, digest);
     }
     /// `next_checkpoint_to_certify`: one past the highest certified checkpoint, 0 when none.
     pub fn nextToCertify(s: Store) u64 {
@@ -153,6 +165,7 @@ pub const MemStore = struct {
         .running_root = runningRoot,
         .put_running_root = putRunningRoot,
         .record_fork = recordFork,
+        .certified_bytes = certifiedBytes,
     };
 
     fn self(ctx: *anyopaque) *MemStore {
@@ -228,6 +241,13 @@ pub const MemStore = struct {
         if (gop.found_existing) m.gpa.free(gop.value_ptr.bytes);
         gop.value_ptr.* = .{ .digest = digest, .bytes = b };
         if (m.highest == null or seq > m.highest.?) m.highest = seq;
+    }
+    fn certifiedBytes(ctx: *anyopaque, arena: std.mem.Allocator, seq: u64) Error!?[]const u8 {
+        const m = self(ctx);
+        m.lock.lock();
+        defer m.lock.unlock();
+        const c = m.certified.get(seq) orelse return null;
+        return try arena.dupe(u8, c.bytes);
     }
     fn runningRoot(ctx: *anyopaque) ?RunningRootRecord {
         const m = self(ctx);

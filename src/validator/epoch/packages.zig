@@ -269,7 +269,7 @@ test "protocol digests: the compiled-in table is Rust's at 1.84 (1..=142) and at
             while (v <= max) : (v += 1) try std.testing.expectEqualSlices(u8, &t.get(c, v).?, &capabilities.rustDigest(c, v).?);
         }
     }
-    try std.testing.expectEqual(@as(u64, 142), capabilities.supported_max);
+    try std.testing.expectEqual(@as(u64, 144), capabilities.supported_max);
 }
 
 test "available system packages equal Rust's get_available_system_packages (1.83.1 and 1.84 binaries)" {

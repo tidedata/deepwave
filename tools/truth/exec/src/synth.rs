@@ -125,6 +125,15 @@ impl Ctx<'_> {
     /// `run_with` and the pinned versions of the implicitly read system objects (the Clock for
     /// `clock::borrow`, protocol 142).
     fn run_sys(&self, data: &TransactionData, inputs: &HashMap<ObjectID, Object>, latest: &HashMap<ObjectID, Object>, digest: Option<TransactionDigest>, sysv: sui_types::base_types::SystemObjectVersions) -> Result<Run> {
+        self.run_full(data, inputs, latest, digest, sysv, None, None)
+    }
+
+    /// `run_sys`, with `inject = (size, rebate)` tracked on the gas status before execution
+    /// (`track_storage_mutation` of an object the transaction does not touch): storage cost or
+    /// rebate no object accounts for, so the post-execution SUI conservation check fails; and
+    /// the early errors `AuthorityState::execute_certificate` computed
+    /// (`get_early_execution_error`: CertificateDenied for a digest in `certificate-deny-config`).
+    fn run_full(&self, data: &TransactionData, inputs: &HashMap<ObjectID, Object>, latest: &HashMap<ObjectID, Object>, digest: Option<TransactionDigest>, sysv: sui_types::base_types::SystemObjectVersions, inject: Option<(u64, u64)>, early: Option<sui_types::execution_status::ExecutionErrorKind>) -> Result<Run> {
         let ep = self.env.epochs[self.epoch as usize];
         let store = ExecStore { inputs, packages: &self.env.packages, system: &self.env.system, epoch: self.epoch, latest: Some(latest), reads: None };
         let mut reads = Vec::new();
@@ -141,13 +150,22 @@ impl Ctx<'_> {
             let o = inputs.get(&k.object_id()).context("input object")?;
             reads.push(ObjectReadResult::new(k, ObjectReadResultKind::Object(o.clone())));
         }
-        let gas_status = sui_types::gas::SuiGasStatus::new(data.gas_data().budget, data.gas_data().price, ep.1, &self.cfg)?;
+        let mut gas_status = sui_types::gas::SuiGasStatus::new(data.gas_data().budget, data.gas_data().price, ep.1, &self.cfg)?;
+        if let Some((size, rebate)) = inject {
+            use sui_types::gas::SuiGasStatusAPI;
+            let mut phantom = [0xfeu8; 32];
+            phantom[0] = 0x9c;
+            gas_status.track_storage_mutation(ObjectID::new(phantom), size as usize, rebate).context("injected storage overflows")?;
+        }
         let (inner, _, fx, _, _) = self.ex.execute_transaction_to_effects(
             &store,
             &self.cfg,
             self.metrics.clone(),
             false,
-            sui_types::execution_params::ExecutionOrEarlyError::ok(None),
+            match early {
+                Some(k) => sui_types::execution_params::ExecutionOrEarlyError::failed(nonempty::NonEmpty::new(k), None),
+                None => sui_types::execution_params::ExecutionOrEarlyError::ok(None),
+            },
             &self.epoch,
             ep.2,
             sui_types::transaction::CheckedInputObjects::new_for_replay(sui_types::transaction::InputObjects::new(reads)),
@@ -655,6 +673,60 @@ fn craft(
         if let Some(d) = digest {
             line["digest"] = serde_json::Value::String(hex::encode(d.inner()));
         }
+        lines.push(line.to_string());
+    }
+    certdeny_cases(&ctx, base, gas, lines)?;
+    Ok(())
+}
+
+/// `certdeny/...` (PARITY.md G29, validator.yaml `certificate-deny-config`): a certified
+/// transaction whose digest the node denies runs with `ExecutionOrEarlyError::failed(
+/// [CertificateDenied])`, as `AuthorityState::execute_certificate` builds it: gas is smashed and
+/// charged, the commands never run. Lines carry `"early":"CertificateDenied"`.
+fn certdeny_cases(ctx: &Ctx, base: &TransactionData, gas: &Object, lines: &mut Vec<String>) -> Result<()> {
+    use sui_types::execution_status::ExecutionErrorKind;
+    let one = sui_types::MOVE_STDLIB_PACKAGE_ID;
+    let ep = ctx.env.epochs[ctx.epoch as usize];
+    let recipient = CallArg::Pure(bcs::to_bytes(&SuiAddress::from(ObjectID::new([7; 32])))?);
+    let amount = CallArg::Pure(bcs::to_bytes(&1000u64)?);
+    let cases: Vec<(&str, Vec<CallArg>, Vec<Command>)> = vec![
+        // a Move call that would succeed
+        ("certdeny/movecall", vec![], vec![call(one, "option", "none", vec![TypeTag::U64], vec![])]),
+        // a coin split and transfer from the gas coin that would succeed
+        (
+            "certdeny/split-transfer",
+            vec![amount, recipient],
+            vec![
+                Command::SplitCoins(Argument::GasCoin, vec![Argument::Input(0)]),
+                Command::TransferObjects(vec![Argument::NestedResult(0, 0)], Argument::Input(1)),
+            ],
+        ),
+        // a Move call that would abort: the early error wins
+        ("certdeny/abort", vec![], vec![call(one, "option", "none", vec![TypeTag::U64], vec![]), call(one, "option", "destroy_some", vec![TypeTag::U64], vec![Argument::Result(0)])]),
+    ];
+    let latest: HashMap<ObjectID, Object> = HashMap::new();
+    for (name, inputs, commands) in cases {
+        let pt = ProgrammableTransaction { inputs, commands };
+        let vdata = TransactionData::new_with_gas_data(TransactionKind::ProgrammableTransaction(pt), base.sender(), base.gas_data().clone());
+        let mut objs: HashMap<ObjectID, Object> = HashMap::new();
+        objs.insert(gas.id(), gas.clone());
+        let r = ctx.run_full(&vdata, &objs, &latest, None, sui_types::base_types::SystemObjectVersions::empty(), None, Some(ExecutionErrorKind::CertificateDenied))?;
+        eprintln!("synth: {name}: {:?}", r.effects.status());
+        let line = serde_json::json!({
+            "name": name,
+            "pv": ep.0,
+            "epoch": ctx.epoch,
+            "rgp": ep.1,
+            "start_ms": ep.2,
+            "tx": hex::encode(bcs::to_bytes(&vdata)?),
+            "objects": hexs(&[gas.clone()])?,
+            "latest": Vec::<String>::new(),
+            "effects": hex::encode(bcs::to_bytes(&r.effects)?),
+            "events": r.events.as_ref().map(hex::encode),
+            "written": hexs(&r.written)?,
+            "loaded": Vec::<serde_json::Value>::new(),
+            "early": "CertificateDenied",
+        });
         lines.push(line.to_string());
     }
     Ok(())
@@ -1792,5 +1864,181 @@ pub fn cmd_synth_limits(corpus: &Path, out: &Path) -> Result<()> {
     }
     z.finish()?;
     eprintln!("synth-limits: {} vectors", l.lines.len());
+    Ok(())
+}
+
+/// `synth-conservation <corpus> <out.jsonl>`: the post-execution SUI conservation check
+/// (invariants.rs `check_conservation_invariants`, docs/PARITY.md G33) as Mysten's executor runs
+/// it. No transaction reaches a violation through Move (the check guards against executor bugs),
+/// so each failing vector hands the executor a `SuiGasStatus` that already tracks a storage
+/// mutation of an object the transaction never touches (`track_storage_mutation`, public API;
+/// Mysten's source is not patched): a phantom rebate (or cost) that the transaction's summary
+/// then carries and no object's storage rebate field matches. Same line format as `synth-limits`,
+/// plus `"inject":{"size","rebate"}` and, when Rust panicked, `"panic"` (no effects):
+/// - `conservation/*-rebate`, `*-cost`: the bump-only path (gas model 15) fails the check and
+///   takes `Outcome::BumpOnly` (InvariantViolation, zero gas, only the mutable inputs' versions
+///   bumped, no gas object): coin transfer, two smashed gas coins (`smash-oog-rebate`: the
+///   phantom pays for storage that would run out of gas), Move call with an unused owned input
+///   and a read-only shared input, sponsored gas, gas from an address balance, the gas coin sent
+///   to an address balance;
+/// - `conservation/abort-rebate`, `oog-rebate`: a failing transaction resets the storage
+///   charges (`handle_error`), the phantom with them, and passes the check;
+/// - `conservation/*-ok`: address-balance gas and the gas coin sent to an address balance,
+///   with no injection (the address-balance change check over the gas charger's events);
+/// - `conservation/legacy-*-pv137`: gas model 14 (`legacy::run_conservation_checks`): the
+///   recovery recharges and re-checks against the first summary, which still carries the
+///   phantom, and Rust panics (also on two coins kept from running out of gas); a failing
+///   transaction passes as above.
+pub fn cmd_synth_conservation(corpus: &Path, out: &Path) -> Result<()> {
+    let env = load_exec_env(corpus)?;
+    let epoch = (env.epochs.len() - 1) as u64;
+    let pv = env.epochs[epoch as usize].0;
+    let registry = prometheus::Registry::new();
+    let metrics = Arc::new(sui_types::metrics::ExecutionMetrics::new(&registry));
+    let sender = SuiAddress::from(ObjectID::new([0x55; 32]));
+    let sponsor = SuiAddress::from(ObjectID::new([0x56; 32]));
+    let prev = TransactionDigest::new([0x5b; 32]);
+    // every synthetic object carries a storage rebate, so the input side of the check is not zero
+    let rebated = |o: Object, r: u64| -> Object {
+        let mut inner = o.into_inner();
+        inner.storage_rebate = r;
+        inner.into()
+    };
+    let sui = |id: ObjectID, v: u64, owner: SuiAddress| rebated(Object::new_move(MoveObject::new_gas_coin(SequenceNumber::from_u64(100), id, v), Owner::AddressOwner(owner), prev), 988_000);
+    let gas = sui(lim_oid(0x9a, 0), 1_000_000_000_000, sender);
+    let gas2 = sui(lim_oid(0x9a, 2), 3_000_000, sender);
+    let sponsor_gas = sui(lim_oid(0x9a, 1), 1_000_000_000_000, sponsor);
+    let two = sui_types::SUI_FRAMEWORK_PACKAGE_ID;
+    let ep = env.epochs[epoch as usize];
+    let mut lines: Vec<String> = Vec::new();
+    // (name, pv, ptb, gas coins (empty: address balance), gas owner, budget, inject)
+    let mut emit = |name: &str, pv: u64, p: &Ptb, gas_objs: &[Object], owner: SuiAddress, budget: u64, inject: Option<(u64, u64)>| -> Result<()> {
+        let cfg = ProtocolConfig::get_for_version(ProtocolVersion::new(pv), Chain::Mainnet);
+        let ctx = Ctx { env: &env, ex: sui_execution::executor(&cfg, true)?, cfg, metrics: metrics.clone(), epoch };
+        let gas_data = sui_types::transaction::GasData { payment: gas_objs.iter().map(|g| g.compute_object_reference()).collect(), owner, price: ep.1, budget };
+        let data = TransactionData::new_with_gas_data(TransactionKind::ProgrammableTransaction(ProgrammableTransaction { inputs: p.inputs.clone(), commands: p.cmds.clone() }), sender, gas_data);
+        let mut objs: HashMap<ObjectID, Object> = HashMap::new();
+        for o in gas_objs.iter().chain(p.objs.iter()) {
+            objs.insert(o.id(), o.clone());
+        }
+        let latest = HashMap::new();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ctx.run_full(&data, &objs, &latest, None, sui_types::base_types::SystemObjectVersions::empty(), inject, None)));
+        let mut all = gas_objs.to_vec();
+        all.extend(p.objs.iter().cloned());
+        let mut line = serde_json::json!({
+            "name": name,
+            "pv": pv,
+            "epoch": epoch,
+            "rgp": ep.1,
+            "start_ms": ep.2,
+            "tx": hex::encode(bcs::to_bytes(&data)?),
+            "objects": hexs(&all)?,
+            "latest": Vec::<String>::new(),
+            "inject": inject.map(|(size, rebate)| serde_json::json!({"size": size, "rebate": rebate})),
+        });
+        match r {
+            Ok(r) => {
+                let r = r?;
+                eprintln!("synth-conservation: {name} (pv {pv}): {:?} {:?}", r.effects.status(), r.effects.gas_cost_summary());
+                let loaded: Vec<serde_json::Value> = r.loaded.iter().map(|(id, v)| serde_json::json!({"id": hex::encode(id), "version": v})).collect();
+                line["effects"] = hex::encode(bcs::to_bytes(&r.effects)?).into();
+                line["events"] = r.events.as_ref().map(hex::encode).into();
+                line["written"] = hexs(&r.written)?.into();
+                line["loaded"] = loaded.into();
+            }
+            Err(e) => {
+                let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                let first = msg.lines().next().unwrap_or("").to_string();
+                eprintln!("synth-conservation: {name} (pv {pv}): Rust panicked: {first}");
+                line["panic"] = first.into();
+                line["effects"] = "".into();
+                line["events"] = serde_json::Value::Null;
+                line["written"] = Vec::<String>::new().into();
+            }
+        }
+        lines.push(line.to_string());
+        Ok(())
+    };
+    let big = 100_000_000_000u64;
+    let phantom = Some((0u64, 1_000_000u64));
+
+    // a coin split off the gas coin, sent to the sender
+    let transfer = || -> Result<Ptb> {
+        let mut p = Ptb::default();
+        let amt = p.pure(&1u64)?;
+        let to = p.pure(&sender)?;
+        let s = p.cmd(Command::SplitCoins(Argument::GasCoin, vec![amt]));
+        p.cmd(Command::TransferObjects(vec![Argument::NestedResult(s, 0)], to));
+        Ok(p)
+    };
+    // a new bag sent to the sender, an owned coin input left unused (mutable: its version is
+    // bumped) and a read-only shared bag (an unchanged consensus object)
+    let shared = rebated(bag_obj(lim_oid(0xb5, 0), Owner::Shared { initial_shared_version: SequenceNumber::from_u64(5) })?, 1_200_000);
+    let spare = sui(lim_oid(0xc0, 0), 1_000, sender);
+    let bag = || -> Result<Ptb> {
+        let mut p = Ptb::default();
+        let to = p.pure(&sender)?;
+        let b = p.cmd(call(two, "bag", "new", vec![], vec![]));
+        p.cmd(Command::TransferObjects(vec![Argument::Result(b)], to));
+        p.obj(&spare);
+        p.obj(&shared);
+        Ok(p)
+    };
+    // 5 MIST off the gas coin into a balance, then balance::destroy_zero: aborts (ENonZero)
+    let abort = || -> Result<Ptb> {
+        let mut p = Ptb::default();
+        let amt = p.pure(&5u64)?;
+        let s = p.cmd(Command::SplitCoins(Argument::GasCoin, vec![amt]));
+        let b = p.cmd(call(two, "coin", "into_balance", vec![sui_tag()], vec![Argument::NestedResult(s, 0)]));
+        p.cmd(call(two, "balance", "destroy_zero", vec![sui_tag()], vec![Argument::Result(b)]));
+        Ok(p)
+    };
+    // three new coins on a budget too small for their storage
+    let oog = || -> Result<Ptb> {
+        let mut p = Ptb::default();
+        let amt = p.pure(&1u64)?;
+        let to = p.pure(&sender)?;
+        let s = p.cmd(Command::SplitCoins(Argument::GasCoin, vec![amt; 3]));
+        p.cmd(Command::TransferObjects((0..3).map(|i| Argument::NestedResult(s, i)).collect(), to));
+        Ok(p)
+    };
+    // the gas coin itself sent to an address balance (`send_funds<SUI>`): the charge moves there
+    let send_gas = || -> Result<Ptb> {
+        let mut p = Ptb::default();
+        let to = p.pure(&SuiAddress::from(lim_oid(0xa2, 0)))?;
+        p.cmd(call(two, "coin", "send_funds", vec![sui_tag()], vec![Argument::GasCoin, to]));
+        Ok(p)
+    };
+
+    let g = std::slice::from_ref(&gas);
+    emit("conservation/transfer-rebate", pv, &transfer()?, g, sender, big, phantom)?;
+    emit("conservation/transfer-cost", pv, &transfer()?, g, sender, big, Some((200, 0)))?;
+    emit("conservation/bag-rebate", pv, &bag()?, g, sender, big, phantom)?;
+    emit("conservation/bag-cost", pv, &bag()?, g, sender, big, Some((200, 0)))?;
+    let two_gas = [gas.clone(), gas2.clone()];
+    emit("conservation/smash-rebate", pv, &transfer()?, &two_gas, sender, big, phantom)?;
+    emit("conservation/smash-oog-rebate", pv, &oog()?, &two_gas, sender, 2_000_000, phantom)?;
+    emit("conservation/sponsored-rebate", pv, &bag()?, std::slice::from_ref(&sponsor_gas), sponsor, big, phantom)?;
+    emit("conservation/ab-gas-rebate", pv, &bag()?, &[], sender, 50_000_000, phantom)?;
+    emit("conservation/ab-gas-ok", pv, &bag()?, &[], sender, 50_000_000, None)?;
+    emit("conservation/send-gas-ok", pv, &send_gas()?, g, sender, 50_000_000, None)?;
+    emit("conservation/send-gas-rebate", pv, &send_gas()?, g, sender, 50_000_000, phantom)?;
+    emit("conservation/abort-rebate", pv, &abort()?, g, sender, big, phantom)?;
+    emit("conservation/oog-rebate", pv, &oog()?, g, sender, 2_000_000, phantom)?;
+    let legacy_pv = 137;
+    emit("conservation/legacy-transfer-rebate-pv137", legacy_pv, &transfer()?, g, sender, big, phantom)?;
+    emit("conservation/legacy-abort-rebate-pv137", legacy_pv, &abort()?, g, sender, big, phantom)?;
+    emit("conservation/legacy-oog-rebate-pv137", legacy_pv, &oog()?, g, sender, 2_000_000, phantom)?;
+    emit("conservation/legacy-smash-oog-rebate-pv137", legacy_pv, &oog()?, &two_gas, sender, 2_000_000, phantom)?;
+
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut f = std::fs::File::create(out)?;
+    for line in &lines {
+        f.write_all(line.as_bytes())?;
+        f.write_all(b"\n")?;
+    }
+    eprintln!("synth-conservation: {} vectors", lines.len());
     Ok(())
 }

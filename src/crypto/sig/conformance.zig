@@ -42,6 +42,7 @@ const harness = @import("harness");
 const ed25519 = @import("ed25519.zig");
 const ecdsa = @import("ecdsa.zig");
 const user = @import("user.zig");
+const mldsa = @import("mldsa.zig");
 const rst = @import("ristretto255.zig");
 const ecvrf = @import("ecvrf.zig");
 const verdict_mod = @import("verdict.zig");
@@ -279,6 +280,9 @@ const vectors_path = "vectors/sig-vectors/vectors.jsonl";
 /// Synthesized user signatures (MultiSig, MultiSigLegacy, Passkey, single-key encodings).
 const user_vectors_path = "vectors/sig-vectors/user.jsonl";
 const zk_vectors_dir = "vectors/sig-vectors/zk";
+/// ML-DSA-65 (PARITY G34, `zui-truth-sig mldsavec`): Wycheproof and interop verify vectors,
+/// seeded tampered signatures, flag 7 and MultiSig user signatures under both gate values.
+const mldsa_vectors_path = "vectors/sig-vectors/mldsa65.jsonl";
 const corpus_dir = "vectors/sig-corpus";
 
 // ---------------------------------------------------------------------------------------------
@@ -349,6 +353,9 @@ pub fn runVectors(ctx: *harness.Ctx) !void {
     const sw = try switchesEnter(ctx);
     try runVectorFile(ctx, vectors_path);
     try runVectorFile(ctx, user_vectors_path);
+    if (ctx.corpus.statFile(ctx.io, mldsa_vectors_path, .{})) |_| {
+        try runVectorFile(ctx, mldsa_vectors_path);
+    } else |_| std.debug.print("sig-vectors: {s} absent (generate it with `zui-truth-sig mldsavec`)\n", .{mldsa_vectors_path});
     try ctx.forEachFile(zk_vectors_dir, ".jsonl.zst", {}, zkVectorFile);
     try switchesLeave(ctx, &sw);
 }
@@ -443,6 +450,9 @@ fn runVector(ctx: *harness.Ctx, a: std.mem.Allocator, v: *const Vec, scratch: []
         const sig = try unhex(a, v.sig.?);
         const h = try hashKind(v.h);
         const got = if (op[7] == 'k') ecdsa.secp256k1.verifySlices(pk, msg, sig, h) else ecdsa.secp256r1.verifySlices(pk, msg, sig, h);
+        c.text("verdict", v.v.?, got.truthName());
+    } else if (std.mem.eql(u8, op, "mldsa65_verify")) {
+        const got = mldsa.verifySlices(try unhex(a, v.pk.?), try unhex(a, v.msg.?), try unhex(a, v.sig.?));
         c.text("verdict", v.v.?, got.truthName());
     } else if (std.mem.eql(u8, op, "secp256k1_recover") or std.mem.eql(u8, op, "secp256r1_recover")) {
         const msg = try unhex(a, v.msg.?);

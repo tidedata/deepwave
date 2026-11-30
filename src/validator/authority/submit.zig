@@ -8,16 +8,22 @@
 //!   1. decode `Transaction`, `validity_check` (and the size it returns), the proposer allowed
 //!      check for this validator, duplicate digests (an error for a soft bundle), soft bundle
 //!      members share one gas price and one allowed-proposer set;
-//!   2. overload checks: system and consensus (`Rejected`);
+//!   2. overload checks: system (`Rejected`); the transaction pool replaces the consensus check;
 //!   3. signature verification (address aliases on: with the current alias state);
 //!   4. already executed: `Executed{effects_digest}` (effects against what was signed);
 //!      executed in the last epoch: rejected (TransactionAlreadyExecuted);
 //!   5. consensus message already processed: owned-object lock conflict -> rejected, otherwise
 //!      revalidate and answer TransactionProcessing;
-//!   6. in-flight and recently submitted suppression (TransactionSubmitted);
+//!   6. in-flight and recently submitted suppression (`InflightTransactionsGuard`,
+//!      TransactionSubmitted): the request holds its digests until it ends, then they stay
+//!      "recently submitted" for `recent-submission-dedup-window-ms` (1 s);
 //!   7. `handle_vote_transaction`: reconfig halt, deny checks, inputs live at the claimed ref;
 //!   8. claims (immutable input ids, address aliases V2) and the ConsensusTransaction
-//!      `UserTransactionV2`, handed to the adapter; a ticket stands for the consensus position.
+//!      `UserTransactionV2`, inserted in the pool's admission queue (a soft bundle as one entry,
+//!      each other transaction as its own); a ticket stands for the consensus position. A full
+//!      queue the gas price does not outbid fails the whole request
+//!      (TransactionRejectedDueToOutbiddingDuringCongestion); a duplicate of a queued entry is
+//!      admitted and flags the request (`duplicate_at_admission`, spam weight one).
 //! A ping request carries no transaction and returns the position of the next block.
 //!
 //! WaitForEffects: effects first (executed -> `Executed`), then the consensus position's fate
@@ -43,6 +49,7 @@ const exec_bridge = @import("exec_bridge.zig");
 const tx_validator = @import("tx_validator.zig");
 const handler_mod = @import("handler.zig");
 const preverify = @import("preverify.zig");
+const gasless_mod = @import("gasless.zig");
 
 const Allocator = std.mem.Allocator;
 pub const Id = tx_mod.Id;
@@ -53,6 +60,74 @@ pub const Request = struct {
     submit_type: SubmitType = .default,
     /// BCS(Transaction) each.
     transactions: []const []const u8,
+    /// The digests this request holds in the in-flight set (`InflightTransactionsGuard::acquired`,
+    /// allocated in the request's arena) when the caller keeps them past `handle`: until it has
+    /// waited for the positions and across the ValidatorHaltedAtEpochEnd retry, then ends them
+    /// with `Dedup.release`. Null: `handle` ends them itself.
+    guard: ?*Guard = null,
+};
+
+pub const Guard = std.ArrayList(Id);
+
+/// The in-flight set and the recently submitted cache shared by all requests
+/// (`ValidatorService::inflight_transactions` and `recently_submitted`). Its maps use the
+/// process allocator: a request can end it after the epoch that filled it is gone.
+pub const Dedup = struct {
+    const gpa = std.heap.smp_allocator;
+    lock: adapter_mod.Spin = .{},
+    inflight: std.AutoHashMapUnmanaged(Id, void) = .empty,
+    /// Digest -> when its request ended (ms).
+    recent: std.AutoHashMapUnmanaged(Id, u64) = .empty,
+    /// `recent_submission_dedup_window_ms` (1000).
+    window_ms: u64 = 1_000,
+
+    pub fn deinit(d: *Dedup) void {
+        d.inflight.deinit(gpa);
+        d.recent.deinit(gpa);
+    }
+
+    /// `max_capacity`: window seconds x 50_000.
+    fn capacity(d: *const Dedup) usize {
+        return @max(1, (d.window_ms + 999) / 1000) * 50_000;
+    }
+
+    pub const Acquire = enum { acquired, by_this_request, by_another_request, recently_processed };
+
+    /// `InflightTransactionsGuard::try_acquire`.
+    pub fn tryAcquire(d: *Dedup, arena: Allocator, g: *Guard, digest: Id, now: u64) Allocator.Error!Acquire {
+        for (g.items) |x| if (std.mem.eql(u8, &x, &digest)) return .by_this_request;
+        d.lock.lock();
+        defer d.lock.unlock();
+        if (d.recent.get(digest)) |at| if (now -| at < d.window_ms) return .recently_processed;
+        const gop = try d.inflight.getOrPut(gpa, digest);
+        if (gop.found_existing) return .by_another_request;
+        g.append(arena, digest) catch |e| {
+            _ = d.inflight.remove(digest);
+            return e;
+        };
+        return .acquired;
+    }
+
+    /// `Drop for InflightTransactionsGuard`: the acquired digests become recently submitted.
+    pub fn release(d: *Dedup, g: *Guard, now: u64) void {
+        if (g.items.len == 0) return;
+        d.lock.lock();
+        defer d.lock.unlock();
+        if (d.recent.count() + g.items.len > d.capacity()) d.pruneLocked(now);
+        for (g.items) |x| {
+            _ = d.inflight.remove(x);
+            if (d.recent.count() < d.capacity()) d.recent.put(gpa, x, now) catch {};
+        }
+        g.clearRetainingCapacity();
+    }
+
+    fn pruneLocked(d: *Dedup, now: u64) void {
+        var dead: std.ArrayList(Id) = .empty;
+        defer dead.deinit(gpa);
+        var it = d.recent.iterator();
+        while (it.next()) |kv| if (now -| kv.value_ptr.* >= d.window_ms) dead.append(gpa, kv.key_ptr.*) catch break;
+        for (dead.items) |k| _ = d.recent.remove(k);
+    }
 };
 
 pub const Result = union(enum) {
@@ -60,26 +135,35 @@ pub const Result = union(enum) {
     submitted: u64,
     executed: struct { effects_digest: Id },
     rejected: []const u8,
+    /// A rejection with its own SuiErrorKind (not GenericAuthorityError text), e.g. the gasless
+    /// rate limit's `ValidatorOverloadedRetryAfter`, which clients retry on.
+    rejected_kind: SuiErrorKind,
 };
+
+/// An overload hook's answer: a reason text (wrapped as GenericAuthorityError) or a typed error.
+pub const Rejection = union(enum) { text: []const u8, kind: SuiErrorKind };
 
 pub const Response = struct {
     results: []const Result,
+    /// A transaction duplicated an entry already in the admission queue (`duplicate_at_admission`).
+    duplicate_at_admission: bool = false,
 };
 
-pub const RequestError = error{ InvalidRequest, TransactionDeserialization, ValidatorHalted, OutOfMemory };
+/// `BadRequest` is `SuiErrorKind::InvalidRequest` (the request's shape: ping with transactions,
+/// no transaction, too many); `InvalidRequest` carries other per-request failures with their own text.
+pub const RequestError = error{ InvalidRequest, BadRequest, TransactionDeserialization, ValidatorHalted, OutOfMemory };
 
-/// Errors that fail the whole request (a gRPC error) are returned with their SuiError text here.
-pub const Failure = struct { kind: RequestError, message: []const u8 };
+/// Errors that fail the whole request (a gRPC error) are returned with their SuiError text here
+/// (`sui`: a typed SuiError instead of the kind's).
+pub const Failure = struct { kind: RequestError, message: []const u8, sui: ?SuiErrorKind = null };
 
 pub const Hooks = struct {
     ctx: ?*anyopaque = null,
     /// `get_executed_effects(digest)`: the effects digest when executed.
     executed_effects: ?*const fn (ctx: *anyopaque, digest: *const Id) ?Id = null,
     executed_in_last_epoch: ?*const fn (ctx: *anyopaque, digest: *const Id) bool = null,
-    /// `check_system_overload`: error text when overloaded.
-    system_overload: ?*const fn (ctx: *anyopaque) ?[]const u8 = null,
-    /// `check_consensus_overload` (the adapter's own limit is checked separately).
-    consensus_overload: ?*const fn (ctx: *anyopaque) ?[]const u8 = null,
+    /// `check_system_overload` of one transaction: the rejection when overloaded.
+    system_overload: ?*const fn (ctx: *anyopaque, arena: Allocator, u: *const tx_mod.UserTx) ?Rejection = null,
 };
 
 pub const Submit = struct {
@@ -93,10 +177,10 @@ pub const Submit = struct {
     own_index: ?u32,
     own_name: iface.AuthorityName,
     hooks: Hooks = .{},
-    /// In-flight transactions (digest -> submission time ms) and the suppression window.
-    inflight: std.AutoHashMapUnmanaged(Id, u64) = .empty,
-    inflight_lock: adapter_mod.Spin = .{},
-    recent_window_ms: u64 = 5_000,
+    /// The in-flight set and recently submitted cache, shared across epochs when the runtime
+    /// owns it; null: this Submit's own.
+    dedup: ?*Dedup = null,
+    own_dedup: Dedup = .{},
     /// Wall clock in ms; required, there is no usable default.
     now_ms: *const fn () u64,
     stats: struct { submitted: u64 = 0, rejected: u64 = 0, executed: u64 = 0, suppressed: u64 = 0 } = .{},
@@ -106,9 +190,20 @@ pub const Submit = struct {
     preverify_stats: preverify.Stats = .{},
     /// Latency marks (tx_received / tx_submitted).
     tracer: iface.Tracer = .{},
+    /// `GaslessRateLimiter` (gasless.zig), owned by the runtime across epochs; null admits all.
+    gasless: ?*gasless_mod.Limiter = null,
 
     pub fn deinit(s: *Submit) void {
-        s.inflight.deinit(s.gpa);
+        s.own_dedup.deinit();
+    }
+
+    fn dd(s: *Submit) *Dedup {
+        return s.dedup orelse &s.own_dedup;
+    }
+
+    /// Ends a request's guard kept past `handle` (`Request.guard`) when this Submit owns the set.
+    pub fn release(s: *Submit, g: *Guard) void {
+        s.dd().release(g, s.now_ms());
     }
 
     fn reject(arena: Allocator, comptime fmt: []const u8, args: anytype) Allocator.Error!Result {
@@ -118,21 +213,21 @@ pub const Submit = struct {
     /// Handles one request. Whole-request failures come back as `error.Failed` with `failure`
     /// set; per-transaction outcomes are in the response.
     pub fn handle(s: *Submit, arena: Allocator, req: Request, failure: *Failure) error{ Failed, OutOfMemory }!Response {
+        var own_guard: Guard = .empty;
+        const guard = req.guard orelse &own_guard;
+        defer if (req.guard == null) s.release(&own_guard);
         const p = s.params;
+        // `!epoch_store.is_validator()`: a node outside the committee cannot sequence anything
+        if (s.own_index == null) return fail(failure, error.ValidatorHalted, "Validator halted at epoch end");
         const is_ping = req.submit_type == .ping;
         if (is_ping) {
-            if (req.transactions.len != 0) return fail(failure, error.InvalidRequest, try std.fmt.allocPrint(arena, "Ping request cannot contain {d} transactions", .{req.transactions.len}));
-            // A ping is an empty block slot in Rust (`PING_TRANSACTION_INDEX`); the core's
-            // proposer for it is not built yet, and a made-up payload would invalidate our block
-            // at every peer. Answered as a rejection until consensus exposes the empty slot.
-            const r = try arena.alloc(Result, 1);
-            r[0] = .{ .rejected = "Ping is not supported by this validator yet" };
-            return .{ .results = r };
+            if (req.transactions.len != 0) return fail(failure, error.BadRequest, try std.fmt.allocPrint(arena, "Ping request cannot contain {d} transactions", .{req.transactions.len}));
+            return s.ping(arena, failure);
         }
-        if (req.transactions.len == 0) return fail(failure, error.InvalidRequest, "At least one transaction needs to be submitted");
+        if (req.transactions.len == 0) return fail(failure, error.BadRequest, "At least one transaction needs to be submitted");
         const is_bundle = req.submit_type == .soft_bundle;
-        const max_n: usize = if (is_bundle) 5 else 128;
-        if (req.transactions.len > max_n) return fail(failure, error.InvalidRequest, try std.fmt.allocPrint(arena, "Too many transactions in request: {d} vs {d}", .{ req.transactions.len, max_n }));
+        const max_n: u64 = if (is_bundle) s.cfg.max_soft_bundle_size orelse 5 else protocol.derived.maxNumTransactionsInBlock(s.cfg);
+        if (req.transactions.len > max_n) return fail(failure, error.BadRequest, try std.fmt.allocPrint(arena, "Too many transactions in request: {d} vs {d}", .{ req.transactions.len, max_n }));
 
         const results = try arena.alloc(?Result, req.transactions.len);
         @memset(results, null);
@@ -142,6 +237,7 @@ pub const Submit = struct {
         var bundle_price: ?u64 = null;
         var to_submit_digest: std.ArrayList(Id) = .empty;
         var to_submit_ckey: std.ArrayList([32]u8) = .empty;
+        var to_submit_price: std.ArrayList(u64) = .empty;
 
         // signature pre-verification (decode, validity, then the signatures of the transactions
         // the loop below can reach the signature step for), across the pool's lanes
@@ -157,7 +253,7 @@ pub const Submit = struct {
 
         for (req.transactions, 0..) |raw, idx| {
             const slot: ?*const preverify.Slot = if (pre) |*b| &b.slots[idx] else null;
-            const t = if (slot != null and slot.?.t != null) slot.?.t.? else bcs.decode(messages.Transaction, arena, raw) catch return fail(failure, error.TransactionDeserialization, try std.fmt.allocPrint(arena, "Failed to deserialize transaction at index {d}", .{idx}));
+            const t = if (slot != null and slot.?.t != null) slot.?.t.? else bcs.decode(messages.Transaction, arena, raw) catch |e| return fail(failure, error.TransactionDeserialization, try std.fmt.allocPrint(arena, "Failed to deserialize transaction at index {d}: {s}", .{ idx, sui_error.bcsErrorText(e) }));
             // decoded as a UserTx with no claims (claims are added below)
             const pt: messages.PlainTransactionWithClaims = .{ .tx = t, .claims = &.{} };
             var u_local: tx_mod.UserTx = undefined;
@@ -187,18 +283,19 @@ pub const Submit = struct {
             }
 
             // overload
-            if (s.hooks.system_overload) |f| if (f(s.hooks.ctx.?)) |why| {
-                results[idx] = .{ .rejected = why };
+            if (s.hooks.system_overload) |f| if (f(s.hooks.ctx.?, arena, u)) |why| {
+                results[idx] = switch (why) {
+                    .text => |txt| .{ .rejected = txt },
+                    .kind => |k| .{ .rejected_kind = k },
+                };
                 continue;
             };
-            if (s.hooks.consensus_overload) |f| if (f(s.hooks.ctx.?)) |why| {
-                results[idx] = .{ .rejected = why };
+            // gasless admission (`gasless_limiter.try_acquire`), after the overload checks and
+            // before signature verification
+            if (s.gasless) |gl| if (gasless_mod.isGasless(u.data()) and !gl.tryAcquire(s.cfg)) {
+                results[idx] = .{ .rejected_kind = .{ .ValidatorOverloadedRetryAfter = .{ .retry_after_secs = 1 } } };
                 continue;
             };
-            if (s.adapter.pendingUser() >= s.adapter.limits.max_pending_user) {
-                results[idx] = .{ .rejected = "Validator consensus queue is overloaded, retry later" };
-                continue;
-            }
 
             // signatures
             const sr_pre = if (slot != null and slot.?.sig != null) slot.?.sig.? else checker.verifySignatures(arena, s.check_env, u, &.{});
@@ -240,17 +337,14 @@ pub const Submit = struct {
                 continue;
             }
 
-            // in-flight suppression: only transactions that really reached the adapter are marked
-            // (after submitTracked below), so a rejected one can be retried at once
-            {
-                s.inflight_lock.lock();
-                defer s.inflight_lock.unlock();
-                const now = s.now_ms();
-                if (s.inflight.get(u.digest)) |at| if (now -| at < s.recent_window_ms) {
+            // in-flight and recently submitted suppression (`inflight_guard.try_acquire`)
+            switch (try s.dd().tryAcquire(arena, guard, u.digest, s.now_ms())) {
+                .acquired, .by_this_request => {},
+                .by_another_request, .recently_processed => {
                     s.stats.suppressed += 1;
-                    results[idx] = try reject(arena, "Transaction {s} was already submitted", .{checkerHex(&u.digest)});
+                    results[idx] = .{ .rejected_kind = .{ .TransactionSubmitted = .{ .digest = txDigest(u.digest) } } };
                     continue;
-                };
+                },
             }
 
             // handle_vote_transaction
@@ -279,34 +373,54 @@ pub const Submit = struct {
             try to_submit_idx.append(arena, idx);
             try to_submit_digest.append(arena, u.digest);
             try to_submit_ckey.append(arena, key);
+            try to_submit_price.append(arena, u.gas_price);
         }
 
+        // `submit_and_get_positions`, pull mode: a soft bundle is one admission-queue entry,
+        // every other transaction its own; an entry the queue refuses fails the request
+        var duplicate_at_admission = false;
         if (to_submit.items.len != 0) {
             const tickets = try arena.alloc(u64, to_submit.items.len);
-            const prio: adapter_mod.Priority = if (is_bundle) .soft_bundle else .user;
-            if (s.adapter.submitTracked(to_submit.items, prio, tickets, to_submit_ckey.items)) |_| {
-                s.inflight_lock.lock();
-                defer s.inflight_lock.unlock();
-                const now = s.now_ms();
-                s.pruneInflight(now);
-                for (to_submit_idx.items, tickets, to_submit_digest.items) |i, tk, dg| {
+            const group: usize = if (is_bundle) to_submit.items.len else 1;
+            var at: usize = 0;
+            while (at < to_submit.items.len) : (at += group) {
+                const end = at + group;
+                const outcome = s.adapter.submitUser(to_submit.items[at..end], to_submit_price.items[at], tickets[at..end], to_submit_ckey.items[at..end], to_submit_digest.items[at..end]) catch |e| switch (e) {
+                    error.EpochEnding => return fail(failure, error.ValidatorHalted, "Validator halted at epoch end"),
+                    error.Overloaded, error.Unimplemented => return fail(failure, error.InvalidRequest, "consensus unavailable"),
+                };
+                switch (outcome) {
+                    .outbid => |min| {
+                        failure.* = .{ .kind = error.InvalidRequest, .message = "", .sui = .{ .TransactionRejectedDueToOutbiddingDuringCongestion = .{ .min_gas_price = min } } };
+                        return error.Failed;
+                    },
+                    .inserted => |newly| if (!newly) {
+                        duplicate_at_admission = true;
+                    },
+                }
+                for (to_submit_idx.items[at..end], tickets[at..end], to_submit_digest.items[at..end]) |i, tk, dg| {
                     s.tracer.markNow(.tx_submitted, &dg);
                     results[i] = .{ .submitted = tk };
                     s.stats.submitted += 1;
-                    s.inflight.put(s.gpa, dg, now) catch {};
                 }
-            } else |e| {
-                const msg: []const u8 = switch (e) {
-                    error.Overloaded => "Validator consensus queue is overloaded, retry later",
-                    error.EpochEnding => "Validator halted at epoch end",
-                    error.Unimplemented => "consensus unavailable",
-                };
-                for (to_submit_idx.items) |i| results[i] = .{ .rejected = msg };
             }
         }
         const out = try arena.alloc(Result, results.len);
         for (results, out) |r, *o| o.* = r orelse .{ .rejected = "no result" };
-        return .{ .results = out };
+        return .{ .results = out, .duplicate_at_admission = duplicate_at_admission };
+    }
+
+    /// A ping (SubmitTxType::Ping, no transactions): `submit_and_get_positions` with an empty
+    /// group, Direct mode (never queued behind user work): refused at epoch end like any
+    /// submission (reconfig lock), otherwise one `Submitted` whose ticket resolves to this
+    /// validator's next proposed block at `PING_TRANSACTION_INDEX`; the commit handler marks
+    /// that position Finalized when the block is committed (`ConsensusPosition::ping`).
+    fn ping(s: *Submit, arena: Allocator, failure: *Failure) error{ Failed, OutOfMemory }!Response {
+        if (!s.epoch_ctl.reconfigState().shouldAcceptUserCerts()) return fail(failure, error.ValidatorHalted, "Validator halted at epoch end");
+        const ticket = s.adapter.submitPing() catch return fail(failure, error.ValidatorHalted, "Validator halted at epoch end");
+        const r = try arena.alloc(Result, 1);
+        r[0] = .{ .submitted = ticket };
+        return .{ .results = r };
     }
 
     /// Which transactions the serial loop of `handle` can reach the signature step for, from
@@ -337,16 +451,6 @@ pub const Submit = struct {
         }
     }
 
-    /// Drops marks older than the suppression window once the map is non-trivial (caller holds the lock).
-    fn pruneInflight(s: *Submit, now: u64) void {
-        if (s.inflight.count() < 1024) return;
-        var dead: std.ArrayList(Id) = .empty;
-        defer dead.deinit(s.gpa);
-        var it = s.inflight.iterator();
-        while (it.next()) |kv| if (now -| kv.value_ptr.* >= s.recent_window_ms) dead.append(s.gpa, kv.key_ptr.*) catch break;
-        for (dead.items) |k| _ = s.inflight.remove(k);
-    }
-
     fn fail(failure: *Failure, kind: RequestError, msg: []const u8) error{Failed} {
         failure.* = .{ .kind = kind, .message = msg };
         return error.Failed;
@@ -371,6 +475,10 @@ fn trackingId(digest: *const Id, name: *const iface.AuthorityName) [8]u8 {
     return h[0..8].*;
 }
 
+fn txDigest(d: Id) sui_error.TxDigest {
+    return .{ .@"0" = .{ .@"0" = d } };
+}
+
 fn checkerHex(id: *const Id) []const u8 {
     const S = struct {
         threadlocal var buf: [66]u8 = undefined;
@@ -379,6 +487,47 @@ fn checkerHex(id: *const Id) []const u8 {
     S.buf[1] = 'x';
     S.buf[2..66].* = std.fmt.bytesToHex(id.*, .lower);
     return &S.buf;
+}
+
+const sui_error = @import("rpc_exec").driver.sui_error;
+pub const SuiErrorKind = sui_error.SuiErrorKind;
+
+/// The `SuiError` a whole-request failure is answered with (`Status::from(SuiError)`).
+pub fn failureError(f: Failure) SuiErrorKind {
+    if (f.sui) |k| return k;
+    return switch (f.kind) {
+        error.ValidatorHalted => .ValidatorHaltedAtEpochEnd,
+        error.BadRequest => .{ .InvalidRequest = .{ .@"0" = f.message } },
+        error.TransactionDeserialization => .{ .TransactionDeserializationError = .{ .@"error" = .{ .@"0" = f.message } } },
+        else => .{ .GenericAuthorityError = .{ .@"error" = .{ .@"0" = f.message } } },
+    };
+}
+
+/// `ExecutedData::default()` as `RawExecutedData`: what a finalized ping answers with
+/// `include_details` (ping_response: `Some(Box::new(ExecutedData::default()))`), the BCS of
+/// `TransactionEffects::default()` (V2, all zero) and no events or objects.
+pub fn pingDetailsEffects(arena: Allocator) Allocator.Error![]const u8 {
+    const fx: types.TransactionEffects = .{ .V2 = .{
+        .status = .Success,
+        .executed_epoch = 0,
+        .gas_used = .{ .computationCost = 0, .storageCost = 0, .storageRebate = 0, .nonRefundableStorageFee = 0 },
+        .transaction_digest = .{ .@"0" = .{ .@"0" = @splat(0) } },
+        .gas_object_index = null,
+        .events_digest = null,
+        .dependencies = &.{},
+        .lamport_version = .{ .@"0" = 0 },
+        .changed_objects = &.{},
+        .unchanged_consensus_objects = &.{},
+        .aux_data_digest = null,
+    } };
+    return bcs.encodeAlloc(types.TransactionEffects, arena, &fx);
+}
+
+/// The BCS ConsensusPosition of a `submitted` ticket once a proposal carried it (null before).
+pub fn positionBytes(arena: Allocator, epoch: u64, adapter: *adapter_mod.Adapter, ticket: u64) Allocator.Error!?[]const u8 {
+    const pos = adapter.positionOf(ticket) orelse return null;
+    const buf = try arena.create([50]u8);
+    return encodePosition(buf, epoch, pos);
 }
 
 /// BCS of `ConsensusPosition { epoch, block: BlockRef { round, author, digest }, index }`.
@@ -543,4 +692,42 @@ test "status expiry follows the previous committed round" {
     statuses.updateLastCommitted(501);
     // horizon 500: 1 + 400 <= 500: expired
     try std.testing.expect(statuses.poll(p) == .expired);
+}
+
+// authority_server.rs `inflight_guard_tests` (1.83.1 and 1.84), window 10 s.
+
+test "inflight guard: concurrent acquire rejects another request, idempotent for its owner" {
+    var d: Dedup = .{ .window_ms = 10_000 };
+    defer d.deinit();
+    const arena = std.testing.allocator;
+    var g1: Guard = .empty;
+    defer g1.deinit(arena);
+    var g2: Guard = .empty;
+    defer g2.deinit(arena);
+    const digest: Id = @splat(0x5a);
+    try std.testing.expectEqual(Dedup.Acquire.acquired, try d.tryAcquire(arena, &g1, digest, 0));
+    try std.testing.expectEqual(@as(usize, 1), d.inflight.count());
+    try std.testing.expectEqual(Dedup.Acquire.by_another_request, try d.tryAcquire(arena, &g2, digest, 0));
+    // the owning handler re-acquiring (epoch-end retry) is not a duplicate
+    try std.testing.expectEqual(Dedup.Acquire.by_this_request, try d.tryAcquire(arena, &g1, digest, 0));
+}
+
+test "inflight guard: drop demotes into recently processed" {
+    var d: Dedup = .{ .window_ms = 10_000 };
+    defer d.deinit();
+    const arena = std.testing.allocator;
+    const digest: Id = @splat(0xa5);
+    {
+        var g: Guard = .empty;
+        defer g.deinit(arena);
+        try std.testing.expectEqual(Dedup.Acquire.acquired, try d.tryAcquire(arena, &g, digest, 100));
+        try std.testing.expectEqual(@as(usize, 1), d.inflight.count());
+        d.release(&g, 200);
+    }
+    try std.testing.expectEqual(@as(usize, 0), d.inflight.count());
+    var g_after: Guard = .empty;
+    defer g_after.deinit(arena);
+    try std.testing.expectEqual(Dedup.Acquire.recently_processed, try d.tryAcquire(arena, &g_after, digest, 5_000));
+    // the TTL ends the suppression
+    try std.testing.expectEqual(Dedup.Acquire.acquired, try d.tryAcquire(arena, &g_after, digest, 10_200));
 }

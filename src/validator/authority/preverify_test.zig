@@ -12,6 +12,7 @@ const messages = @import("../messages.zig");
 const env_mod = @import("env.zig");
 const tx_validator = @import("tx_validator.zig");
 const submit_mod = @import("submit.zig");
+const tx_mod = @import("tx.zig");
 const state_mod = @import("state.zig");
 const adapter_mod = @import("adapter.zig");
 const preverify = @import("preverify.zig");
@@ -135,15 +136,15 @@ const ZkCorpus = struct {
 /// call sequence (and the transcript) must not depend on the stage.
 const Counter = struct {
     calls: u32 = 0,
-    fn overloaded(ctx: *anyopaque) bool {
+    fn overloaded(ctx: *anyopaque, _: std.mem.Allocator, _: *const tx_mod.UserTx) ?[]const u8 {
         const c: *Counter = @ptrCast(@alignCast(ctx));
         c.calls += 1;
-        return c.calls % 7 == 3;
+        return if (c.calls % 7 == 3) "Validator is overloaded" else null;
     }
-    fn systemOverload(ctx: *anyopaque) ?[]const u8 {
+    fn systemOverload(ctx: *anyopaque, _: std.mem.Allocator, _: *const tx_mod.UserTx) ?submit_mod.Rejection {
         const c: *Counter = @ptrCast(@alignCast(ctx));
         c.calls += 1;
-        return if (c.calls % 9 == 4) "Validator is overloaded (test)" else null;
+        return if (c.calls % 9 == 4) .{ .text = "Validator is overloaded (test)" } else null;
     }
 };
 
@@ -229,6 +230,7 @@ fn submitTranscript(gpa: Allocator, f: *Fixture, run: Run, reqs: []const submit_
                 .submitted => |t| try w.print("  {d}: submitted {d}\n", .{ i, t }),
                 .executed => |e| try w.print("  {d}: executed {x}\n", .{ i, e.effects_digest }),
                 .rejected => |m| try w.print("  {d}: rejected {s}\n", .{ i, m }),
+                .rejected_kind => |k| try w.print("  {d}: rejected {s}\n", .{ i, @tagName(k) }),
             };
         } else |e| switch (e) {
             error.Failed => try w.print("request {d}: failed {s}: {s}\n", .{ ri, @errorName(failure.kind), failure.message }),

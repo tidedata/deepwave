@@ -47,6 +47,7 @@ const objects = @import("objects.zig");
 const gas_mod = @import("gas.zig");
 const inputs = @import("inputs.zig");
 const deny = @import("ptb/deny.zig");
+const ptb_conservation = @import("ptb/conservation.zig");
 
 const Allocator = std.mem.Allocator;
 const ObjectView = objects.ObjectView;
@@ -431,7 +432,7 @@ pub fn execute(
     // Execution version 3 runs the same static PTB pipeline once `enable_ptb_execution_v2` is on
     // (`programmable_transactions::execution::execute`), with gas_charger.rs `charge_gas`,
     // which matches latest's legacy charge path at gas models of 4 and above.
-    const static_ptb = ev == 4 or (ev == 3 and cfg.feature_flags.enable_ptb_execution_v2);
+    const static_ptb = ev >= 4 or (ev == 3 and cfg.feature_flags.enable_ptb_execution_v2);
     const pt = switch (data.kind) {
         .ProgrammableTransaction => |*p| p,
         else => return unsupported(arena, "not programmable", .{}),
@@ -621,6 +622,17 @@ pub fn execute(
     }
     const summary = e.gas.summary();
     e.applyPayment(summary) catch return unsupported(arena, "apply_payment", .{});
+
+    // ---- SUI conservation (`check_sui_conserved`, docs/PARITY.md G33; this executor emits no
+    // accumulator events). A violation goes to the Move-call executor, which models the
+    // recovery (`Outcome::BumpOnly`, or the legacy recharge).
+    if ((cfg.getOpt("execution_version") orelse 0) >= 4 and cfg.feature_flags.simple_conservation_checks) {
+        var total_in: u128 = 0;
+        var total_out: u128 = 0;
+        for (e.results.modified.keys()) |*id| total_in += e.oldRebate(id);
+        for (e.results.written.values()) |*w| total_out += w.storage_rebate;
+        if (!ptb_conservation.simpleHolds(total_in, total_out, summary)) return unsupported(arena, "SUI conservation check fails", .{});
+    }
 
     // ---- into_effects
     return .{ .done = try intoEffects(&e, epoch, summary, exec_err, deps.items) };

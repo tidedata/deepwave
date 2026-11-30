@@ -7,9 +7,13 @@
 //!     finalize) plus a passive observer of DAG-certificate lead over commit.
 //!   - preconfirm: signed "it is going in" notices at commit time, zui-only, behind a flag.
 //!   - routes: DoubleZero / colocation alternate consensus addresses, as config.
-//!   - Shadow: observe-only consensus beside a Mysten validator (needs the consensus lanes).
+//!   - Shadow: checkpoint-level shadowing of another validator (a Mysten one beside deepwave): compare
+//!     what each built at a sequence number and, on a difference, produce the section of sui-core's
+//!     `checkpoint_fork_dump.txt` (checkpoints/fork_dump.zig) for it.
 const std = @import("std");
 const iface = @import("../iface.zig");
+const types = @import("types");
+const fork_dump = @import("../checkpoints/fork_dump.zig");
 
 pub const hist = @import("hist.zig");
 pub const tracer = @import("tracer.zig");
@@ -20,7 +24,7 @@ pub const fastpath = @import("fastpath.zig");
 pub const preconfirm = @import("preconfirm.zig");
 pub const routes = @import("routes.zig");
 
-pub const Error = error{ Unimplemented, OutOfMemory };
+pub const Error = error{ OutOfMemory, Malformed };
 
 pub const Flags = struct {
     /// Collect the stage budget (StageTracer, Observer).
@@ -97,10 +101,24 @@ pub const Latency = struct {
     }
 };
 
+/// Compares the checkpoint this validator built with another validator's at the same sequence
+/// number, as `diagnose_split_brain` does with each disagreeing faction.
 pub const Shadow = struct {
-    pub fn compare(self: *Shadow) Error!void {
-        _ = self;
-        return error.Unimplemented;
+    /// This validator's AuthorityName.
+    local_name: [96]u8,
+
+    /// Null when both summaries have the same digest; otherwise the dump section for `other`
+    /// (sequence number, both names and digests, summary, contents, transactions and effects
+    /// diffs), byte for byte what sui-core writes for it.
+    pub fn compare(self: *const Shadow, arena: std.mem.Allocator, local: fork_dump.Checkpoint, other: *const fork_dump.Other) Error!?[]const u8 {
+        const mine = types.digest.checkpointSummaryDigest(local.summary);
+        if (std.mem.eql(u8, &mine, &other.digest)) return null;
+        var out: std.Io.Writer.Allocating = .init(arena);
+        fork_dump.writeSection(arena, &out.writer, &self.local_name, local, other) catch |e| return switch (e) {
+            error.Malformed => error.Malformed,
+            else => error.OutOfMemory,
+        };
+        return out.written();
     }
 };
 
@@ -122,6 +140,41 @@ test "Latency: all flags off allocates nothing and yields null tracers" {
     try std.testing.expect(l.consensusTracer().vtable == null);
     try std.testing.expectError(error.ExperimentalRefused, Latency.init(std.testing.allocator, .{ .flags = .{ .experimental_fast_path = true } }));
     try std.testing.expectError(error.NoticeKeyRequired, Latency.init(std.testing.allocator, .{ .flags = .{ .preconfirmations = true } }));
+}
+
+test "Shadow.compare: null on the same digest, the fork dump section on a different one" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const bcs = @import("bcs");
+    var s: types.CheckpointSummary = .{
+        .epoch = 2,
+        .sequence_number = 40,
+        .network_total_transactions = 3,
+        .content_digest = .{ .@"0" = .{ .@"0" = @splat(9) } },
+        .previous_digest = null,
+        .epoch_rolling_gas_cost_summary = .{ .computationCost = 0, .storageCost = 0, .storageRebate = 0, .nonRefundableStorageFee = 0 },
+        .timestamp_ms = 1,
+        .checkpoint_commitments = &.{},
+        .end_of_epoch_data = null,
+        .version_specific_data = &.{},
+    };
+    const c: types.CheckpointContents = .{ .V1 = .{ .transactions = &.{}, .user_signatures = &.{} } };
+    const cb = try bcs.encodeAlloc(types.CheckpointContents, a, &c);
+    const mine = try bcs.encodeAlloc(types.CheckpointSummary, a, &s);
+    s.timestamp_ms = 2;
+    const theirs = try bcs.encodeAlloc(types.CheckpointSummary, a, &s);
+    const sh: Shadow = .{ .local_name = @splat(0xaa) };
+    const local: fork_dump.Checkpoint = .{ .summary = mine, .contents = cb };
+    const same: fork_dump.Other = .{ .name = @splat(0xbb), .digest = types.digest.checkpointSummaryDigest(mine), .checkpoint = local };
+    try std.testing.expect((try sh.compare(a, local, &same)) == null);
+    const other: fork_dump.Other = .{ .name = @splat(0xbb), .digest = types.digest.checkpointSummaryDigest(theirs), .checkpoint = .{ .summary = theirs, .contents = cb } };
+    const text = (try sh.compare(a, local, &other)).?;
+    try std.testing.expect(std.mem.startsWith(u8, text, "Checkpoint: 40\nLocal validator (original): k#aaaaaaaa.., digest: CheckpointDigest("));
+    try std.testing.expect(std.mem.indexOf(u8, text, "timestamp_ms: 1,") != null and std.mem.indexOf(u8, text, "timestamp_ms: 2,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Contents Diff: \n--- original\n+++ modified\n\n\nTransactions Diff: ") != null);
+    const bad: fork_dump.Other = .{ .name = @splat(0xbb), .digest = @splat(0), .checkpoint = .{ .summary = "x", .contents = cb } };
+    try std.testing.expectError(error.Malformed, sh.compare(a, local, &bad));
 }
 
 test "Latency: trace and preconfirmations on" {

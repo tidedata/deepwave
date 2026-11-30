@@ -2,7 +2,9 @@
 //! before signing, meter the Move and Sui verifiers over every module that the transaction's
 //! Publish and Upgrade commands carry, with one `SuiVerifierMeter` and the signing limits of
 //! `VerifierSigningConfig::default()`. Only a timeout rejects:
-//! `UserInputError::PackageVerificationTimeout`.
+//! `UserInputError::PackageVerificationTimeout`. The signing limits turn on the regex
+//! reference-safety sanity check (PARITY.md G37, verifier/regex_refsafety.zig) with its own
+//! meter; execution's verifier config has none.
 const std = @import("std");
 const types = @import("types");
 const protocol = @import("protocol");
@@ -20,6 +22,12 @@ pub const signing_limits: protocol.derived.SigningLimits = .{
 };
 
 pub fn check(arena: Allocator, cfg: *const protocol.ProtocolConfig, td: *const types.TransactionDataV1) checks.Error!?checks.Fail {
+    return checkWithLimits(arena, cfg, td, signing_limits);
+}
+
+/// `check` under other `VerifierSigningConfig` limits (the vector tests' `no-regex` cases set the
+/// regex sanity check's limit to `usize::MAX`).
+pub fn checkWithLimits(arena: Allocator, cfg: *const protocol.ProtocolConfig, td: *const types.TransactionDataV1, limits: protocol.derived.SigningLimits) checks.Error!?checks.Fail {
     const pt = checks.ptbOf(td) orelse return null;
     var any = false;
     for (pt.commands) |*cmd| switch (cmd.*) {
@@ -28,7 +36,7 @@ pub fn check(arena: Allocator, cfg: *const protocol.ProtocolConfig, td: *const t
     };
     if (!any) return null;
 
-    const v = try protocol.derived.verifierConfig(cfg, signing_limits);
+    const v = try protocol.derived.verifierConfig(cfg, limits);
     var vcfg: mf.verifier.verify.Config = .{};
     inline for (@typeInfo(@TypeOf(v)).@"struct".field_names) |f| @field(vcfg, f) = @field(v, f);
     const b = try protocol.derived.binaryConfig(cfg, true);

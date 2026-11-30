@@ -28,7 +28,7 @@ rayon = "1"
 sui-rpc = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "8c356d65b1c324590a3fd25990c382af308ea545", features = ["unstable"] }
 prost-types = "0.14.1"
 prost = "0.14.1"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "test-util"] }
 # the funds withdraw scheduler's own sources (funds-sched)
 sui-config = { path = "../../sui/crates/sui-config" }
 mysten-common = { path = "../../sui/crates/mysten-common" }
@@ -38,6 +38,12 @@ futures = "0.3.28"
 tracing = "0.1.37"
 async-trait = "0.1.61"
 nonempty = "0.9.0"
+# exec-time-obs: sui-core's ExecutionTimeObserver sources (src/exec_time), the versions Mysten locks
+governor = "=0.6.0"
+lru = "0.18.2"
+simple_moving_average = "=1.0.2"
+itertools = "0.13.0"
+rand = "0.8.5"
 # funds-sched: Mysten's Move package build (move/vault), as sui-core's tests build theirs
 sui-move-build = { path = "../../sui/crates/sui-move-build" }
 

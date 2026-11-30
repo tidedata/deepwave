@@ -19,6 +19,7 @@ pub const entries = .{
     .{ "ed25519_verify_prehashed", sig.ed25519.PublicKey.verifyPrehashedImpl },
     .{ "ed25519_verify_batch", sig.ed25519.verifyBatchImpl },
     .{ "ed25519_x4_selftest", sig.ed25519_avx2.selfTestImpl },
+    .{ "mldsa65_verify", sig.mldsa.fast.verify },
     .{ "ecdsa_k1_verify", sig.secp256k1.verifyDigestParsedImpl },
     .{ "ecdsa_k1_verify_slices", sig.secp256k1.verifyDigestSlicesImpl },
     .{ "ecdsa_k1_recover", sig.secp256k1.recoverSlicesModeImpl },

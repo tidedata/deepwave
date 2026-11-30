@@ -35,6 +35,25 @@ pub const SubmitRequest = struct {
     /// ValidatorHaltedAtEpochEnd first when it is halted, otherwise
     /// GrpcMessageDeserializeError("unknown enumeration value N") (authority_server.rs order).
     invalid_submit_type: ?i32 = null,
+    /// The request's state across the ValidatorHaltedAtEpochEnd retry (null: none kept).
+    guard: ?*SubmitGuard = null,
+};
+
+/// One SubmitTransaction request's hold on its transactions in the validator's in-flight set
+/// (`InflightTransactionsGuard`): the backend fills it, the server ends it when the request ends,
+/// after the ValidatorHaltedAtEpochEnd retry, which finds its own digests still held.
+pub const SubmitGuard = struct {
+    /// The digests held (allocated in the request's arena).
+    acquired: std.ArrayList([32]u8) = .empty,
+    /// The last attempt inserted a duplicate of a queued entry (`duplicate_at_admission`).
+    duplicate_at_admission: bool = false,
+    ctx: ?*anyopaque = null,
+    end_fn: ?*const fn (ctx: *anyopaque, acquired: *std.ArrayList([32]u8)) void = null,
+
+    pub fn end(g: *SubmitGuard) void {
+        if (g.end_fn) |f| f(g.ctx.?, &g.acquired);
+        g.end_fn = null;
+    }
 };
 
 pub const WaitRequest = struct {

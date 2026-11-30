@@ -62,23 +62,29 @@ pub fn decodeWaitForEffectsRequest(body: []const u8) Malformed!WaitForEffectsReq
     return out;
 }
 
-/// `RawValidatorHealthResponse`: every field is `optional`, so a present value is always written.
+/// `RawValidatorHealthResponse`: every field is `optional`, so a present value is always written
+/// (prost writes `Some(0)` and `Some(false)` too).
 pub fn writeHealthResponse(w: *proto.Writer, h: Health) proto.Error!void {
     try w.uint(1, h.pending_certificates);
     try w.uint(2, h.inflight_consensus_messages);
     try w.uint(3, h.consensus_round);
     try w.uint(4, h.checkpoint_sequence);
+    if (h.staggering_active) |b| try w.uint(5, @intFromBool(b));
 }
 
 /// What the typed `ValidatorHealthResponse` converts into (messages_grpc.rs `TryFrom`):
 /// `pending_certificates = num_inflight_execution_transactions`,
 /// `inflight_consensus_messages = num_inflight_consensus_transactions`,
-/// `consensus_round = last_committed_leader_round`, `checkpoint_sequence = last_locally_built_checkpoint`.
+/// `consensus_round = last_committed_leader_round`, `checkpoint_sequence = last_locally_built_checkpoint`,
+/// and from 1.84 `staggering_active` (`bool, optional, tag 5`): 1.84's `validator_health_impl`
+/// always sends `Some(epoch_store.staggered_submission().is_active())`; 1.83.1 has no tag 5
+/// (null here writes none).
 pub const Health = struct {
     pending_certificates: u64 = 0,
     inflight_consensus_messages: u64 = 0,
     consensus_round: u64 = 0,
     checkpoint_sequence: u64 = 0,
+    staggering_active: ?bool = null,
 };
 
 pub fn healthResponse(arena: std.mem.Allocator, h: Health) std.mem.Allocator.Error![]const u8 {
@@ -171,10 +177,26 @@ pub fn decodeSystemStateRequest(b: []const u8) Malformed!void {
 
 /// `ObjectInfoResponse { object, layout: None, lock_for_debugging: None }` around raw object BCS.
 pub fn objectInfoResponse(arena: std.mem.Allocator, object_bcs: []const u8) std.mem.Allocator.Error![]const u8 {
-    const out = try arena.alloc(u8, object_bcs.len + 2);
+    return objectInfoResponseWithLayout(arena, object_bcs, null);
+}
+
+/// `ObjectInfoResponse { object, layout: Option<MoveStructLayout>, lock_for_debugging: None }`
+/// (`layout` already BCS, see node_backend `annotatedStructBcs`).
+pub fn objectInfoResponseWithLayout(arena: std.mem.Allocator, object_bcs: []const u8, layout: ?[]const u8) std.mem.Allocator.Error![]const u8 {
+    const ll: usize = if (layout) |l| l.len else 0;
+    // object, the layout option tag and bytes, lock_for_debugging None
+    const out = try arena.alloc(u8, object_bcs.len + 2 + ll);
     @memcpy(out[0..object_bcs.len], object_bcs);
-    out[object_bcs.len] = 0; // layout: None
-    out[object_bcs.len + 1] = 0; // lock_for_debugging: None
+    var at = object_bcs.len;
+    if (layout) |l| {
+        out[at] = 1;
+        @memcpy(out[at + 1 ..][0..l.len], l);
+        at += 1 + l.len;
+    } else {
+        out[at] = 0;
+        at += 1;
+    }
+    out[at] = 0; // lock_for_debugging: None
     return out;
 }
 
@@ -295,11 +317,15 @@ test "submit and wait requests follow prost" {
     try std.testing.expectError(error.Malformed, decodeWaitForEffectsRequest(&.{ 0x0a, 9, 1 }));
 }
 
-test "health response writes all four optional fields" {
+test "health response writes every present optional field" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const b = try healthResponse(arena_state.allocator(), .{ .pending_certificates = 0, .inflight_consensus_messages = 3, .consensus_round = 4, .checkpoint_sequence = 5 });
     try std.testing.expectEqualSlices(u8, &.{ 0x08, 0, 0x10, 3, 0x18, 4, 0x20, 5 }, b);
+    const c = try healthResponse(arena_state.allocator(), .{ .consensus_round = 4, .staggering_active = false });
+    try std.testing.expectEqualSlices(u8, &.{ 0x08, 0, 0x10, 0, 0x18, 4, 0x20, 0, 0x28, 0 }, c);
+    const d = try healthResponse(arena_state.allocator(), .{ .staggering_active = true });
+    try std.testing.expectEqualSlices(u8, &.{ 0x08, 0, 0x10, 0, 0x18, 0, 0x20, 0, 0x28, 1 }, d);
 }
 
 test "checkpoint response framing" {

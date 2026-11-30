@@ -14,6 +14,7 @@ const protocol = @import("protocol");
 const loader = @import("loader.zig");
 const value = @import("value.zig");
 const vm_types = @import("types.zig");
+const gas = @import("gas.zig");
 const hash = @import("hash");
 const interp = @import("interp.zig");
 
@@ -168,7 +169,7 @@ fn lookup(hp: ?*const anyopaque, addr: *const [32]u8, module: []const u8, func_i
     // `with_original_ids`.
     if (hp) |p| {
         const h: *const Host = @ptrCast(@alignCast(p));
-        if ((h.cfg.execution_version orelse 0) < interp.LATEST_EXECUTION_VERSION and short == 1 and std.mem.eql(u8, module, "type_name")) {
+        if ((h.cfg.execution_version orelse 0) < 4 and short == 1 and std.mem.eql(u8, module, "type_name")) {
             if (std.mem.eql(u8, func, "get")) func = "with_defining_ids";
             if (std.mem.eql(u8, func, "get_with_original_ids")) func = "with_original_ids";
         }
@@ -225,6 +226,7 @@ fn call(ctx: *interp.NativeContext, data: ?*const anyopaque, ty_args: []const *c
             .layout = layout,
             .shape = if (layout == null) try layoutLimited(arena, t, Limits.none) else null,
             .annotated = if (keeps) try annotatedLimited(arena, t, lim) else null,
+            .layout_nodes = try typeLayoutNodes(scratch, t),
         };
     }
     const is_df = short == 2 and std.mem.eql(u8, m.name, "dynamic_field");
@@ -593,6 +595,7 @@ pub const TyArgCache = struct {
             .layout = layout,
             .shape = if (layout == null) try layoutLimited(a, t, Limits.none) else null,
             .annotated = try annotatedLimited(a, t, lim),
+            .layout_nodes = try typeLayoutNodes(a, t),
         };
         try c.map.put(a, try a.dupe(u8, key), v);
         return v;
@@ -1245,6 +1248,20 @@ fn vecCopyRange(ctx: *interp.NativeContext, _: ?*const anyopaque, _: []const *co
     const j = args[2].a;
     const i = args[1].a;
     const v = vecOf(args[0]);
+    if (c.popt("vector_copy_range_per_abstract_memory_unit_cost")) |per_unit| {
+        if (validRange(v.len, i, j)) {
+            const size: u64 = if (v.kind.isPrimVec())
+                gas.STRUCT_SIZE +| ((j - i) *| v.kind.width())
+            else blk: {
+                var acc: u64 = gas.STRUCT_SIZE;
+                for (v.values()[@intCast(i)..@intCast(j)]) |x| {
+                    acc +|= value.size(x, .{ .include_vector_size = true, .traverse_references = false });
+                }
+                break :blk acc;
+            };
+            if (!c.charge(per_unit *| size)) return oog(&c);
+        }
+    }
     if (!validRange(v.len, i, j)) return abortWith(&c, INDEX_OUT_OF_BOUNDS);
     const h = ctx.heap();
     const n: usize = @intCast(j - i);
@@ -1418,8 +1435,9 @@ fn fastKeccak(ctx: *interp.NativeContext, _: ?*const anyopaque, _: []const *cons
 fn fastToBytes(ctx: *interp.NativeContext, _: ?*const anyopaque, ty_args: []const *const Type, args: []Value) (error{Vm} || loader.LoadError)!interp.NativeResult {
     var c = try gasCtx(ctx);
     const t = ty_args[0];
-    var z: TypeSize = .{ .lim = Limits.of(ctx.session.cfg) };
     const scratch = ctx.scratch();
+    if (!c.chargeLayoutNodes(try typeLayoutNodes(scratch, t))) return oog(&c);
+    var z: TypeSize = .{ .lim = Limits.of(ctx.session.cfg) };
     layoutFits(scratch, t, &z) catch |e| switch (e) {
         error.Limit => {
             _ = c.charge(c.p("bcs_failure_cost"));
@@ -1427,10 +1445,77 @@ fn fastToBytes(ctx: *interp.NativeContext, _: ?*const anyopaque, ty_args: []cons
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
+    if (c.popt("bcs_per_input_abstract_unit_cost")) |per_in| {
+        const size = value.size(args[0], .{ .include_vector_size = true, .traverse_references = true });
+        if (!c.charge(per_in *| size)) return oog(&c);
+    }
     var out: std.ArrayList(u8) = .empty;
     try vm_types.serialize(scratch, t, readThrough(args[0]), &out);
     if (!c.charge(c.p("bcs_per_byte_serialized_cost") *| @max(@as(u64, out.items.len), c.p("bcs_legacy_min_output_size_cost")))) return oog(&c);
     return done(&c, try bytesResult(ctx, out.items));
+}
+
+/// Expanded runtime layout node count (`VMDispatchTables::type_size_of(ty).layout_size`):
+/// primitive = 1, vector/ref = 1 + inner, struct = 1 + sum(fields), enum = 1 + sum(1 + sum(variant_fields)).
+/// Computes through datatype signatures using argument counts (linear in type AST + datatype DAG,
+/// avoiding exponential instantiation blowup on nested generic types).
+pub fn typeLayoutNodes(arena: Allocator, t: *const Type) Allocator.Error!u64 {
+    return switch (t.*) {
+        .bool, .u8, .u16, .u32, .u64, .u128, .u256, .address, .signer => 1,
+        .vector, .ref, .mut_ref => |e| 1 +| try typeLayoutNodes(arena, e),
+        .datatype => |d| blk: {
+            const arg_counts = try arena.alloc(u64, d.args.len);
+            for (d.args, arg_counts) |a, *o| o.* = try typeLayoutNodes(arena, a);
+            break :blk try datatypeLayoutNodes(arena, d.dt, arg_counts);
+        },
+        .param => 1,
+    };
+}
+
+fn datatypeLayoutNodes(arena: Allocator, dt: *const loader.Datatype, arg_counts: []const u64) Allocator.Error!u64 {
+    var acc: u64 = 1;
+    if (dt.is_enum) {
+        for (dt.variants) |vd| {
+            acc +|= 1;
+            for (vd.fields) |fd| {
+                var i: usize = 0;
+                acc +|= try tokenLayoutNodes(arena, dt.module, fd.signature, &i, arg_counts);
+            }
+        }
+    } else {
+        for (dt.fields) |fd| {
+            var i: usize = 0;
+            acc +|= try tokenLayoutNodes(arena, dt.module, fd.signature, &i, arg_counts);
+        }
+    }
+    return acc;
+}
+
+fn tokenLayoutNodes(arena: Allocator, m: *loader.Module, tok: loader.Token, i: *usize, arg_counts: []const u64) Allocator.Error!u64 {
+    const n = tok[i.*];
+    i.* += 1;
+    if (loader.primType(n.tag) != null) return 1;
+    return switch (n.tag) {
+        .TypeParameter => if (n.idx < arg_counts.len) arg_counts[n.idx] else 1,
+        .Vector, .Reference, .MutableReference => 1 +| try tokenLayoutNodes(arena, m, tok, i, arg_counts),
+        .Datatype => blk: {
+            const dt = m.datatype(n.idx) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return 1,
+            };
+            break :blk try datatypeLayoutNodes(arena, dt, &.{});
+        },
+        .DatatypeInstantiation => blk: {
+            const dt = m.datatype(n.idx) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return 1,
+            };
+            const sub = try arena.alloc(u64, n.arity);
+            for (sub) |*s| s.* = try tokenLayoutNodes(arena, m, tok, i, arg_counts);
+            break :blk try datatypeLayoutNodes(arena, dt, sub);
+        },
+        else => 1,
+    };
 }
 
 /// `layoutImpl`'s limit checks without building the layout (field types go to `a`).

@@ -37,7 +37,7 @@ pub const MAX_TYPE_INSTANTIATION_NODES: u64 = 128;
 
 /// The VM limits and flags the runtime takes from the protocol config (`vm_config`).
 /// The execution version this VM implements (sui-execution `latest`).
-pub const LATEST_EXECUTION_VERSION: u64 = 4;
+pub const LATEST_EXECUTION_VERSION: u64 = 5;
 const cuts = @import("cuts.zig");
 
 pub const ExecConfig = struct {
@@ -49,15 +49,17 @@ pub const ExecConfig = struct {
     /// (`cuts.Rules.of`); latest unless built by `fromProtocolAnyCut`.
     rules: cuts.Rules = .latest,
 
-    /// Only the latest execution (`execution_version` 4, protocol 119 and later on mainnet) is
-    /// implemented; older protocol versions are refused (ARCHITECTURE.md, Move VM).
+    /// Only the modern Move VM execution cuts (`execution_version` 4 and 5, protocol 119 and
+    /// later on mainnet) are accepted here; older protocol versions use `fromProtocolAnyCut`.
     pub fn fromProtocol(cfg: *const protocol.ProtocolConfig) error{ ProtocolConfigMissing, UnsupportedExecutionVersion }!ExecConfig {
-        if ((cfg.execution_version orelse 0) != LATEST_EXECUTION_VERSION) return error.UnsupportedExecutionVersion;
+        const ev = cfg.execution_version orelse 0;
+        if (ev < 4 or ev > LATEST_EXECUTION_VERSION) return error.UnsupportedExecutionVersion;
         return .{
             .vector_len_max = try cfg.get("max_move_vector_len"),
             .max_value_depth = cfg.getOpt("max_move_value_depth"),
             .max_type_nodes = cfg.getOpt("max_type_to_layout_nodes") orelse 256, // HISTORICAL_MAX_TYPE_TO_LAYOUT_NODES
             .ld_const_abstract_size = cfg.feature_flags.charge_ld_const_abstract_size,
+            .rules = cuts.Rules.of(cfg),
         };
     }
 

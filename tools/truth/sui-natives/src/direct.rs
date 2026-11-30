@@ -29,10 +29,16 @@ fn run(op: &Op) -> bool {
             Ok(m) => m.verify(true).is_ok(),
             Err(_) => false,
         },
-        Op::Nitro(b, ts) => match sui_types::nitro_attestation::parse_nitro_attestation(b, true, true, true) {
-            Ok((sig, msg, doc)) => sui_types::nitro_attestation::verify_nitro_attestation(&sig, &msg, &doc, *ts).is_ok(),
-            Err(_) => false,
-        },
+        Op::Nitro(b, ts) => {
+            #[cfg(not(feature = "sui_185"))]
+            let parsed = sui_types::nitro_attestation::parse_nitro_attestation(b, true, true, true);
+            #[cfg(feature = "sui_185")]
+            let parsed = sui_types::nitro_attestation::parse_nitro_attestation(b, true, true, true, true);
+            match parsed {
+                Ok((sig, msg, doc)) => sui_types::nitro_attestation::verify_nitro_attestation(&sig, &msg, &doc, *ts).is_ok(),
+                Err(_) => false,
+            }
+        }
         Op::Ed(s, pk, m) => {
             use fastcrypto::ed25519::{Ed25519PublicKey, Ed25519Signature};
             match (Ed25519Signature::from_bytes(s), Ed25519PublicKey::from_bytes(pk)) {

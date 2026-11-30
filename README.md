@@ -5,8 +5,8 @@
 Deepwave is a Sui full node written from scratch in Zig. It is a drop-in replacement for Mysten's
 `sui-node`: it follows mainnet, verifies every checkpoint against the committee chain from genesis,
 can re-execute every transaction in its own Move VM, stores the result in its own crash-safe store
-and serves the same `sui.rpc.v2` gRPC API, with answers byte for byte the ones sui-node 1.83.1
-gives. It reads sui-node's `fullnode.yaml` and command line, supports protocol versions 1 to 142,
+and serves the same `sui.rpc.v2` gRPC API, with answers byte for byte the ones sui-node 1.85.1
+gives. It reads sui-node's `fullnode.yaml` and command line, supports protocol versions 1 to 144,
 and is written in Zig, with no RocksDB and no Rust.
 
 ## Why

@@ -171,8 +171,21 @@ pub const SyncConfig = struct {
 
 pub const Vote = struct { name: Name, rules: *const Rules };
 
-pub const RulesetStatus = struct { eligible_stake: u64, voted_stake: u64, voters: usize, active: bool };
-pub const BucketStatus = struct { eligible_stake: u64, applied: usize };
+pub const RulesetStatus = struct {
+    eligible_stake: u64,
+    voted_stake: u64,
+    voters: usize,
+    active: bool,
+    /// The voters in vote order (`PrelistedRulesetStatus.voters`).
+    voter_names: []const Name = &.{},
+};
+pub const BucketStatus = struct {
+    eligible_stake: u64,
+    applied: usize,
+    /// `applied_elements` as element keys (kind byte, then the id or provider), in
+    /// `DenyElement` order.
+    applied_keys: []const []const u8 = &.{},
+};
 
 pub const Evaluation = struct {
     /// Local rules with the activated rulesets and elements merged in: what is enforced.
@@ -343,15 +356,15 @@ pub fn evaluate(a: Allocator, local: *const Rules, sync: *const SyncConfig, vote
     for (sync.rulesets, pre) |*rs, *st| {
         const eligible = eligibleStake(rs.threshold.eligibility, stakes);
         var voted: u64 = 0;
-        var voters: usize = 0;
+        var names: std.ArrayList(Name) = .empty;
         for (votes) |*v| {
             const stake = stakeOf(stakes, &v.name) orelse continue;
             if (rs.threshold.eligibility.isEligible(&v.name) and isSupersetOf(v.rules, &rs.rules)) {
                 voted +%= stake;
-                voters += 1;
+                try names.append(a, v.name);
             }
         }
-        st.* = .{ .eligible_stake = eligible, .voted_stake = voted, .voters = voters, .active = meetsThreshold(voted, eligible, rs.threshold.stake_threshold_percent) };
+        st.* = .{ .eligible_stake = eligible, .voted_stake = voted, .voters = names.items.len, .active = meetsThreshold(voted, eligible, rs.threshold.stake_threshold_percent), .voter_names = names.items };
     }
 
     // per bucket: element -> stake of the eligible voters proposing it
@@ -384,15 +397,55 @@ pub fn evaluate(a: Allocator, local: *const Rules, sync: *const SyncConfig, vote
     const defs = try a.alloc(BucketStatus, sync.default_buckets.len);
     for (sync.default_buckets, per, defs) |*bk, m, *st| {
         const eligible = eligibleStake(bk.threshold.eligibility, stakes);
-        var applied: usize = 0;
+        var keys: std.ArrayList([]const u8) = .empty;
         var it = m.iterator();
         while (it.next()) |e| if (meetsThreshold(e.value_ptr.*, eligible, bk.threshold.stake_threshold_percent)) {
             try b.apply(a, e.key_ptr.*);
-            applied += 1;
+            try keys.append(a, e.key_ptr.*);
         };
-        st.* = .{ .eligible_stake = eligible, .applied = applied };
+        // BTreeMap<DenyElement, _> order: the kind (variant order), then the payload
+        std.mem.sort([]const u8, keys.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.lt);
+        st.* = .{ .eligible_stake = eligible, .applied = keys.items.len, .applied_keys = keys.items };
     }
     return .{ .effective = b.finish(), .prelisted = pre, .defaults = defs };
+}
+
+/// `ConciseAuthorityPublicKeyBytesRef` Display: `k#` + hex of the first 4 bytes + `..`.
+pub fn writeConcise(w: *std.Io.Writer, n: *const Name) std.Io.Writer.Error!void {
+    try w.print("k#{x}..", .{n[0..4]});
+}
+
+/// One `DenyElement` in serde_json pretty form at the `applied_elements` depth: a newtype variant
+/// is `{"Object": "0x.."}`, a unit variant its name.
+fn writeElement(w: *std.Io.Writer, key: []const u8) std.Io.Writer.Error!void {
+    const k: Kind = @enumFromInt(key[0]);
+    const p = key[1..];
+    const name: []const u8 = switch (k) {
+        .object => "Object",
+        .package => "Package",
+        .address => "Address",
+        .zklogin_provider => "ZkLoginProvider",
+        .package_publish_disabled => "PackagePublishDisabled",
+        .package_upgrade_disabled => "PackageUpgradeDisabled",
+        .shared_object_disabled => "SharedObjectDisabled",
+        .user_transaction_disabled => "UserTransactionDisabled",
+        .gasless_disabled => "GaslessDisabled",
+        .receiving_objects_disabled => "ReceivingObjectsDisabled",
+        .zklogin_sig_disabled => "ZkLoginSigDisabled",
+    };
+    switch (k) {
+        .object, .package, .address => try w.print("          {{\n            \"{s}\": \"0x{x}\"\n          }}", .{ name, p[0..32] }),
+        .zklogin_provider => {
+            try w.print("          {{\n            \"{s}\": ", .{name});
+            txdeny.writeJsonString(w, p) catch return error.WriteFailed;
+            try w.writeAll("\n          }");
+        },
+        else => try w.print("          \"{s}\"", .{name}),
+    }
 }
 
 // ---- wire rules <-> local rules ----------------------------------------------------------------
@@ -726,6 +779,118 @@ pub const Manager = struct {
             }
         }.lt);
         return out;
+    }
+
+    /// The members' votes in name order (the order of Rust's `peer_configs` map), under `lock`.
+    fn votesLocked(m: *Manager, a: Allocator) Error![]Vote {
+        var votes: std.ArrayList(Vote) = .empty;
+        for (m.peers.keys(), m.peers.values()) |k, r| {
+            if (!r.has_rules or !m.inCommittee(&k)) continue;
+            const msg = bcs.decode(messages.SharedTransactionDenyConfig, a, r.bytes) catch return error.Corrupt;
+            const w = switch (msg) {
+                .V1 => |x| x.rules.?,
+            };
+            const rules = try a.create(Rules);
+            rules.* = try fromWire(a, &w);
+            try votes.append(a, .{ .name = k, .rules = rules });
+        }
+        std.mem.sort(Vote, votes.items, {}, struct {
+            fn lt(_: void, x: Vote, y: Vote) bool {
+                return std.mem.order(u8, &x.name, &y.name) == .lt;
+            }
+        }.lt);
+        return votes.items;
+    }
+
+    /// sui-node admin `GET /transaction-deny-config` (`transaction_deny_config_dump`): local,
+    /// peers (concise name -> generation, rules), effective and the voting status, serde_json
+    /// pretty with insertion-ordered maps, and a trailing newline.
+    pub fn writeDump(m: *Manager, a: Allocator, w: *std.Io.Writer) (Error || std.Io.Writer.Error)!void {
+        const peers = try m.peerSnapshot(a);
+        const ev = blk: {
+            m.lock.lock();
+            defer m.lock.unlock();
+            const votes = try m.votesLocked(a);
+            break :blk try evaluate(a, &m.opts.local.rules, &m.opts.sync, votes, m.committee);
+        };
+        const eff = try m.effectiveRules(a);
+        const dyn = m.opts.local.has_dynamic_transaction_checks;
+        try w.writeAll("{\n  \"local\": {\n    \"rules\": ");
+        try txdeny.writeRules(w, &m.opts.local.rules, 4);
+        try w.print(",\n    \"has_dynamic_transaction_checks\": {}\n  }},\n  \"peers\": ", .{dyn});
+        if (peers.len == 0) try w.writeAll("{}") else {
+            try w.writeAll("{\n");
+            for (peers, 0..) |p, i| {
+                try w.writeAll("    \"");
+                try writeConcise(w, &p.name);
+                try w.print("\": {{\n      \"generation\": {d},\n      \"rules\": ", .{p.generation});
+                if (p.rules) |*r| try txdeny.writeRules(w, r, 6) else try w.writeAll("null");
+                try w.writeAll("\n    }");
+                if (i + 1 < peers.len) try w.writeByte(',');
+                try w.writeByte('\n');
+            }
+            try w.writeAll("  }");
+        }
+        try w.writeAll(",\n  \"effective\": {\n    \"rules\": ");
+        try txdeny.writeRules(w, &eff, 4);
+        try w.print(",\n    \"has_dynamic_transaction_checks\": {}\n  }},\n  \"voting\": {{\n    \"prelisted\": ", .{dyn});
+        if (ev.prelisted.len == 0) try w.writeAll("[]") else {
+            try w.writeAll("[\n");
+            for (m.opts.sync.rulesets, ev.prelisted, 0..) |rs, st, i| {
+                try w.writeAll("      {\n        \"name\": ");
+                try txdeny.writeJsonString(w, rs.name);
+                try w.print(",\n        \"stake_threshold_percent\": {d},\n        \"eligible_stake\": {d},\n        \"voted_stake\": {d},\n        \"voters\": ", .{ rs.threshold.stake_threshold_percent, st.eligible_stake, st.voted_stake });
+                if (st.voter_names.len == 0) try w.writeAll("[]") else {
+                    try w.writeAll("[\n");
+                    for (st.voter_names, 0..) |*n, j| {
+                        try w.writeAll("          \"");
+                        try writeConcise(w, n);
+                        try w.writeByte('"');
+                        if (j + 1 < st.voter_names.len) try w.writeByte(',');
+                        try w.writeByte('\n');
+                    }
+                    try w.writeAll("        ]");
+                }
+                try w.print(",\n        \"active\": {}\n      }}", .{st.active});
+                if (i + 1 < ev.prelisted.len) try w.writeByte(',');
+                try w.writeByte('\n');
+            }
+            try w.writeAll("    ]");
+        }
+        try w.writeAll(",\n    \"defaults\": ");
+        if (ev.defaults.len == 0) try w.writeAll("[]") else {
+            try w.writeAll("[\n");
+            for (m.opts.sync.default_buckets, ev.defaults, 0..) |bk, st, i| {
+                try w.writeAll("      {\n        \"name\": ");
+                try txdeny.writeJsonString(w, bk.name);
+                try w.writeAll(",\n        \"element_kinds\": ");
+                if (bk.element_kinds.count() == 0) try w.writeAll("[]") else {
+                    try w.writeAll("[\n");
+                    var n: usize = 0;
+                    const total = bk.element_kinds.count();
+                    for (std.enums.values(Kind)) |k| if (bk.element_kinds.contains(k)) {
+                        n += 1;
+                        try w.print("          \"{s}\"{s}\n", .{ k.kebab(), if (n < total) "," else "" });
+                    };
+                    try w.writeAll("        ]");
+                }
+                try w.print(",\n        \"stake_threshold_percent\": {d},\n        \"eligible_stake\": {d},\n        \"applied_elements\": ", .{ bk.threshold.stake_threshold_percent, st.eligible_stake });
+                if (st.applied_keys.len == 0) try w.writeAll("[]") else {
+                    try w.writeAll("[\n");
+                    for (st.applied_keys, 0..) |key, j| {
+                        try writeElement(w, key);
+                        if (j + 1 < st.applied_keys.len) try w.writeByte(',');
+                        try w.writeByte('\n');
+                    }
+                    try w.writeAll("        ]");
+                }
+                try w.writeAll("\n      }");
+                if (i + 1 < ev.defaults.len) try w.writeByte(',');
+                try w.writeByte('\n');
+            }
+            try w.writeAll("    ]");
+        }
+        try w.writeAll("\n  }\n}\n");
     }
 
     /// `evaluate` + `apply_evaluation` (under `lock`): publishes when the rules changed.

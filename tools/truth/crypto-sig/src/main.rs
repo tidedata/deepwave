@@ -14,6 +14,9 @@
 //!   uservec <out.jsonl>                        synthesized user signatures (MultiSig, MultiSigLegacy,
 //!                                              Passkey, single keys in every encoding) and seeded
 //!                                              mutations, through the same path as `corpus`
+//!   mldsavec <data_dir> <out.jsonl>            ML-DSA-65 (G34): Wycheproof and interop verify vectors,
+//!                                              seeded keys and tampered signatures, flag 7 and MultiSig
+//!                                              user signatures
 //!   bench <name> --iters N --list <file>       Rust baselines (harness protocol, CONTRACTS.md 7)
 //!   zkvec <corpus_dir> <aux_src> <out_dir>     every mainnet zkLogin signature re-wrapped: as a
 //!                                              MultiSig member (and beside an Ed25519 member) and at
@@ -71,7 +74,8 @@ fn main() -> Result<()> {
         Some("ecvrf") => cmd_ecvrf(&args[2..]),
         Some("scan") => cmd_scan(&args[2..]),
         Some("zkvec") => cmd_zkvec(&args[2..]),
-        _ => bail!("usage: zui-truth-sig vectors|uservec|corpus|zkvec|ecmh|ecvrf|bench ..."),
+        Some("mldsavec") => cmd_mldsavec(&args[2..]),
+        _ => bail!("usage: zui-truth-sig vectors|uservec|mldsavec|corpus|zkvec|ecmh|ecvrf|bench ..."),
     }
 }
 
@@ -2813,5 +2817,287 @@ fn cmd_zkvec(args: &[String]) -> Result<()> {
         eprintln!("{c:6} {k}");
     }
     eprintln!("zkvec: {n} vectors");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// mldsavec: ML-DSA-65 (PARITY G34; `mldsa65_auth`, on only off mainnet and testnet from 139).
+//
+// {"id","op":"mldsa65_verify","pk","msg","sig","v"}                 fastcrypto-pq MLDSA65PublicKey
+//   from_bytes / MLDSA65Signature from_bytes / verify (empty context): "ok", "pk:..", "sig:..",
+//   "verify:InvalidSignature". Wycheproof's ML-DSA-65 verify set (data/, `wy` and `ctx_len`
+//   informational), the @noble/post-quantum interop vectors, and seeded keys signed by
+//   mysten-mldsa-native-rs with seeded hedging randomness (valid, tampered c~/z/hint regions,
+//   hint encodings, wrong key, wrong message, lengths).
+// {"id","op":"user_sig",...}                                         as uservec: flag 7 single
+//   signatures and MultiSig / MultiSigLegacy with ML-DSA-65 members, accept_mldsa65_in_multisig
+//   both ways, through GenericSignature::verify_authenticator. (The mldsa65_auth gate per chain
+//   is protocol-config's: src/protocol checks every chain's table against Rust.)
+
+fn mldsa_verdict(pk: &[u8], msg: &[u8], sig: &[u8]) -> String {
+    use fastcrypto_pq::mldsa65::{MLDSA65PublicKey, MLDSA65Signature};
+    let pk = match MLDSA65PublicKey::from_bytes(pk) {
+        Ok(p) => p,
+        Err(e) => return stage("pk", &e),
+    };
+    let s = match MLDSA65Signature::from_bytes(sig) {
+        Ok(s) => s,
+        Err(e) => return stage("sig", &e),
+    };
+    match pk.verify(msg, &s) {
+        Ok(()) => "ok".into(),
+        Err(e) => stage("verify", &e),
+    }
+}
+
+struct MlKey {
+    sk: mysten_mldsa_native_rs::SigningKey,
+    pk: Vec<u8>,
+}
+
+fn ml_key(rng: &mut ChaCha20Rng) -> MlKey {
+    let mut seed = [0u8; 32];
+    rng.fill_bytes(&mut seed);
+    let (sk, vk) = mysten_mldsa_native_rs::SigningKeySeed::from(seed).expand();
+    // the fastcrypto key pair from the same seed is the same key
+    let fc = <fastcrypto_pq::mldsa65::MLDSA65KeyPair as ToFromBytes>::from_bytes(&seed).expect("seed");
+    assert_eq!(fc.public().as_ref(), vk.as_ref());
+    MlKey { sk, pk: vk.as_ref().to_vec() }
+}
+
+fn ml_sign(k: &MlKey, msg: &[u8], rng: &mut ChaCha20Rng) -> Vec<u8> {
+    let mut rnd = [0u8; 32];
+    rng.fill_bytes(&mut rnd);
+    k.sk.sign(msg, b"", &rnd).expect("sign").as_ref().to_vec()
+}
+
+fn mldsa_flags(rng: &mut ChaCha20Rng, accept: bool) -> (VerifyParams, Value) {
+    let (mut p, mut f) = flag_set(rng);
+    p.accept_mldsa65_in_multisig = accept;
+    f["accept_mldsa65_in_multisig"] = json!(accept);
+    (p, f)
+}
+
+fn cmd_mldsavec(args: &[String]) -> Result<()> {
+    let [data_dir, out_path] = args else { bail!("mldsavec <data_dir> <out.jsonl>") };
+    let data = PathBuf::from(data_dir);
+    let mut lines: Vec<Value> = Vec::new();
+    let push_v = |lines: &mut Vec<Value>, id: String, pk: &[u8], msg: &[u8], sig: &[u8], extra: Value| {
+        let mut l = json!({ "id": id, "op": "mldsa65_verify", "pk": h(pk), "msg": h(msg), "sig": h(sig), "v": mldsa_verdict(pk, msg, sig) });
+        if let Value::Object(m) = extra {
+            for (k, v) in m {
+                l[k] = v;
+            }
+        }
+        lines.push(l);
+    };
+
+    // 1. Wycheproof ML-DSA-65 verify (empty context through the trait layer)
+    let wy: Value = serde_json::from_slice(&std::fs::read(data.join("mldsa_65_verify_test.json"))?)?;
+    let mut nwy = 0;
+    for g in wy["testGroups"].as_array().context("testGroups")? {
+        let pk = unhex(g["publicKey"].as_str().context("publicKey")?);
+        for t in g["tests"].as_array().context("tests")? {
+            let ctx = t["ctx"].as_str().unwrap_or("");
+            push_v(&mut lines, format!("wycheproof/mldsa65/{}", t["tcId"]), &pk, &unhex(t["msg"].as_str().unwrap_or("")), &unhex(t["sig"].as_str().unwrap_or("")),
+                json!({ "wy": t["result"], "ctx_len": ctx.len() / 2 }));
+            nwy += 1;
+        }
+    }
+    // 2. @noble/post-quantum interop vectors shipped with fastcrypto-pq
+    let ts: Value = serde_json::from_slice(&std::fs::read(data.join("mldsa65_ts_interop_vectors.json"))?)?;
+    for c in ts["cases"].as_array().context("cases")? {
+        push_v(&mut lines, format!("ts/{}", c["name"].as_str().unwrap_or("?")), &unhex(c["pk"].as_str().unwrap()), &unhex(c["msg"].as_str().unwrap()), &unhex(c["sig"].as_str().unwrap()),
+            json!({ "ctx_len": c["ctx"].as_str().unwrap_or("").len() / 2 }));
+    }
+
+    // 3. seeded keys and signatures
+    let mut rng = ChaCha20Rng::seed_from_u64(0x7a75_692d_6d6c_6473); // "zui-mlds"
+    let keys: Vec<MlKey> = (0..24).map(|_| ml_key(&mut rng)).collect();
+    // ctilde 48 bytes, z 5 * 640, hint omega (55) + k (6)
+    let regions = [(0usize, 48usize), (48, 48 + 3200), (3248, 3248 + 55), (3303, 3309)];
+    for (i, k) in keys.iter().enumerate() {
+        for j in 0..4 {
+            let n = [0usize, 32, 32, 200][j];
+            let mut msg = vec![0u8; n];
+            rng.fill_bytes(&mut msg);
+            let s = ml_sign(k, &msg, &mut rng);
+            let id = |what: &str| format!("gen/{i}/{j}/{what}");
+            push_v(&mut lines, id("valid"), &k.pk, &msg, &s, json!({}));
+            for (r, (lo, hi)) in regions.iter().enumerate() {
+                let mut b = s.clone();
+                let off = rng.gen_range(*lo..*hi);
+                b[off] ^= 1 << rng.gen_range(0..8);
+                push_v(&mut lines, id(&format!("flip{r}")), &k.pk, &msg, &b, json!({}));
+            }
+            // hint encodings: a switch-over point past omega, decreasing points, an unsorted
+            // index, a non-zero pad byte
+            let mut b = s.clone();
+            b[3303 + rng.gen_range(0..6)] = 56;
+            push_v(&mut lines, id("hint-sop-omega"), &k.pk, &msg, &b, json!({}));
+            let mut b = s.clone();
+            b[3303] = b[3304].saturating_add(1);
+            push_v(&mut lines, id("hint-sop-decreasing"), &k.pk, &msg, &b, json!({}));
+            let mut b = s.clone();
+            let used = b[3308] as usize;
+            if used >= 2 {
+                b.swap(3248, 3249);
+                push_v(&mut lines, id("hint-unsorted"), &k.pk, &msg, &b, json!({}));
+            }
+            if used < 55 {
+                let mut b = s.clone();
+                b[3248 + 54] = 1;
+                push_v(&mut lines, id("hint-pad"), &k.pk, &msg, &b, json!({}));
+            }
+            // z at the bound: every coefficient of the first z polynomial set to the extreme
+            let mut b = s.clone();
+            for x in &mut b[48..48 + 640] {
+                *x = 0xff;
+            }
+            push_v(&mut lines, id("z-extreme"), &k.pk, &msg, &b, json!({}));
+            let other = &keys[(i + 1) % keys.len()];
+            push_v(&mut lines, id("wrong-key"), &other.pk, &msg, &s, json!({}));
+            let mut m2 = msg.clone();
+            m2.push(0);
+            push_v(&mut lines, id("wrong-msg"), &k.pk, &m2, &s, json!({}));
+            let mut pkb = k.pk.clone();
+            let off = rng.gen_range(0..pkb.len());
+            pkb[off] ^= 1 << rng.gen_range(0..8);
+            push_v(&mut lines, id("pk-flip"), &pkb, &msg, &s, json!({}));
+            push_v(&mut lines, id("pk-short"), &k.pk[..1951], &msg, &s, json!({}));
+            let mut pk_long = k.pk.clone();
+            pk_long.push(0);
+            push_v(&mut lines, id("pk-long"), &pk_long, &msg, &s, json!({}));
+            push_v(&mut lines, id("sig-short"), &k.pk, &msg, &s[..3308], json!({}));
+            let mut sl = s.clone();
+            sl.push(0);
+            push_v(&mut lines, id("sig-long"), &k.pk, &msg, &sl, json!({}));
+            push_v(&mut lines, id("sig-empty"), &k.pk, &msg, &[], json!({}));
+        }
+    }
+    let nprim = lines.len();
+
+    // 4. user signatures: flag 7 single signatures
+    let mut out = UserOut { lines: &mut lines, n: 0 };
+    for i in 0..120 {
+        let accept = i % 4 != 3;
+        let (prm, flags) = mldsa_flags(&mut rng, accept);
+        let intent = rand_intent(&mut rng);
+        let d = blake(&intent);
+        let k = &keys[i % keys.len()];
+        let mut sig = vec![7u8];
+        sig.extend_from_slice(&ml_sign(k, &d, &mut rng));
+        sig.extend_from_slice(&k.pk);
+        let author = author_of(&sig).expect("mldsa address");
+        out.emit_mutated(&mut rng, "mldsa-single", &sig, &intent, author, &prm, &flags, 6);
+    }
+    // 5. MultiSig and MultiSigLegacy with ML-DSA-65 members
+    for i in 0..400 {
+        let accept = i % 5 != 4;
+        let (prm, flags) = mldsa_flags(&mut rng, accept);
+        let intent = rand_intent(&mut rng);
+        let d = blake(&intent);
+        let legacy = i % 3 == 2;
+        let nm = rng.gen_range(1..=6);
+        // (member, ML-DSA key index)
+        let mut members: Vec<(Member, Option<usize>)> = Vec::new();
+        for _ in 0..nm {
+            match rng.gen_range(0..10) {
+                0..=4 => {
+                    let ki = rng.gen_range(0..keys.len());
+                    members.push((Member::Mldsa(keys[ki].pk.clone()), Some(ki)));
+                }
+                5..=7 => members.push((new_member(&mut rng, 0), None)),
+                8 => members.push((new_member(&mut rng, 1), None)),
+                _ => members.push((new_member(&mut rng, 2), None)),
+            }
+        }
+        let weights: Vec<u8> = (0..nm).map(|_| [1u8, 1, 2, 3][rng.gen_range(0..4)]).collect();
+        let sum: u32 = weights.iter().map(|w| *w as u32).sum();
+        let threshold: u16 = match rng.gen_range(0..12) {
+            0 => (sum + 1) as u16,
+            _ => rng.gen_range(1..=sum) as u16,
+        };
+        let mut idx: Vec<u32> = Vec::new();
+        let mut sigs: Vec<Vec<u8>> = Vec::new();
+        for (j, (m, ki)) in members.iter().enumerate() {
+            if !rng.gen_bool(0.7) {
+                continue;
+            }
+            let s = match ki {
+                Some(ki) => {
+                    let mut b = Vec::new();
+                    uleb(&mut b, 5);
+                    // sometimes a key other than the member's own signs
+                    let signer = if rng.gen_bool(0.08) { &keys[(ki + 1) % keys.len()] } else { &keys[*ki] };
+                    b.extend_from_slice(&ml_sign(signer, &d, &mut rng));
+                    b
+                }
+                None => member_sig(&mut rng, m, &d, &intent).expect("classical member"),
+            };
+            idx.push(j as u32);
+            sigs.push(s);
+        }
+        match rng.gen_range(0..12) {
+            // an ML-DSA signature in a classical member's slot (type mismatch)
+            0 => {
+                if let Some(j) = members.iter().position(|(_, ki)| ki.is_none()) {
+                    if let Some(p) = idx.iter().position(|x| *x == j as u32) {
+                        let mut b = Vec::new();
+                        uleb(&mut b, 5);
+                        b.extend_from_slice(&ml_sign(&keys[0], &d, &mut rng));
+                        sigs[p] = b;
+                    }
+                }
+            }
+            // a classical signature in an ML-DSA member's slot
+            1 => {
+                if let Some(j) = members.iter().position(|(_, ki)| ki.is_some()) {
+                    if let Some(p) = idx.iter().position(|x| *x == j as u32) {
+                        let k = gen_kp::<Ed25519KeyPair>(&mut rng);
+                        let mut b = Vec::new();
+                        uleb(&mut b, 0);
+                        b.extend_from_slice(ed_sign(&k, &d).as_ref());
+                        sigs[p] = b;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let bitmap: u16 = idx.iter().fold(0u16, |a, i| a | (1 << *i));
+        let mut body = Vec::new();
+        uleb(&mut body, sigs.len() as u64);
+        for s in &sigs {
+            body.extend_from_slice(s);
+        }
+        let ms: Vec<Member> = members.iter().map(|(m, _)| m.clone()).collect();
+        if legacy {
+            bcs_bytes(&mut body, &roaring_bytes(&mut rng, &idx, false));
+            uleb(&mut body, ms.len() as u64);
+            for (m, w) in ms.iter().zip(&weights) {
+                let s = legacy_pk_string(&mut rng, m, false);
+                bcs_bytes(&mut body, s.as_bytes());
+                body.push(*w);
+            }
+            body.extend_from_slice(&threshold.to_le_bytes());
+        } else {
+            body.extend_from_slice(&bitmap.to_le_bytes());
+            body.extend_from_slice(&ms_pk_bytes(&ms, &weights, threshold));
+        }
+        let mut sig = vec![3u8];
+        sig.extend_from_slice(&body);
+        let author = author_of(&sig).unwrap_or_else(|| ms_address(&ms, &weights, threshold));
+        let n = if i % 4 == 0 { 6 } else { 0 };
+        out.emit_mutated(&mut rng, if legacy { "mldsa-legacy" } else { "mldsa-multisig" }, &sig, &intent, author, &prm, &flags, n);
+    }
+    let nuser = lines.len() - nprim;
+
+    let mut f = std::io::BufWriter::new(std::fs::File::create(out_path)?);
+    for l in &lines {
+        serde_json::to_writer(&mut f, l)?;
+        f.write_all(b"\n")?;
+    }
+    f.flush()?;
+    eprintln!("{} lines ({nwy} wycheproof, {nprim} verify, {nuser} user_sig) -> {out_path}", lines.len());
     Ok(())
 }

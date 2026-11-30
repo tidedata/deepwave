@@ -35,7 +35,7 @@ const sock = serve.h2.sock;
 const logfilter = @import("logfilter.zig");
 const rpc_exec = @import("rpc_exec");
 const net = @import("net");
-const util = @import("admin_util.zig");
+pub const util = @import("admin_util.zig");
 pub const dbshell = @import("admin_dbshell.zig");
 
 /// The node's traffic controller (`policy-config`; null: `policy-config: null`, the kill switch).

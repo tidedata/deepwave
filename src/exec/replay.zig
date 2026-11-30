@@ -520,7 +520,7 @@ fn benchMove(ctx: *harness.Ctx, arena: std.mem.Allocator, epochs: []const harnes
         const cp = try bcs.decode(types.CheckpointData, arena, blob[1..]);
         const epoch = cp.checkpoint_summary.data.epoch;
         const cfg = try protocol.get(epochs[epoch].pv, corpus_chain);
-        if ((cfg.getOpt("execution_version") orelse 0) != 4) continue;
+        if ((cfg.getOpt("execution_version") orelse 0) < 4) continue;
         var full = try types.CheckpointIndex.init(std.heap.page_allocator);
         defer full.deinit(std.heap.page_allocator);
         try types.indexCheckpointData(blob, &full);

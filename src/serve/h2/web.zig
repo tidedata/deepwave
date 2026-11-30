@@ -16,6 +16,16 @@
 //! - chunked request bodies are bounded (size line, trailers, total).
 //! Server streams (`pump.attach` + `Status.deferred`) run their pump on this connection's thread:
 //! headers go out at once, then every message as its own chunk, then the trailers frame.
+//!
+//! `Options.grpc_only` (sui-node's validator port: sui-http accepts HTTP/1.1, ALPN h2 and
+//! http/1.1, in front of a bare tonic Routes stack, no tonic-web, no CORS, no /health): every
+//! request is a gRPC call whatever its method or content type (`tonicH1`). A path outside the
+//! services gets the Routes fallback (`Status::unimplemented("").into_http()`); a call answers
+//! `content-type: application/grpc` and its frames chunked; tonic's trailers are dropped, as
+//! hyper sends HTTP/1.1 trailers only for fields a `trailer` header declares and tonic declares
+//! none, so the body ends with the last chunk; a failed call is trailers-only (status in the
+//! headers, `content-length: 0`). Every response carries `grpc-path-req` (the request path,
+//! sui-network's PropagateHeaderLayer).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const conn = @import("conn.zig");
@@ -36,6 +46,8 @@ pub const Options = struct {
     max_body: usize = 24 << 20,
     /// The connection's peer (`conn.Request.peer`); set per connection by the runtime.
     peer: conn.Peer = .{},
+    /// sui-node's validator stack (see the file comment): tonic Routes over HTTP/1.1.
+    grpc_only: bool = false,
 };
 
 pub const Control = struct {
@@ -62,6 +74,7 @@ const Req = struct {
     client_protocol_version: ?u64 = null,
     api_key: []const u8 = "",
     forwarded_for: []const u8 = "",
+    forwarded_seen: bool = false,
 };
 
 /// How one response is framed on the connection, hyper 1.11 style (proto/h1/role.rs
@@ -260,6 +273,7 @@ fn serveOne(gpa: Allocator, fd: std.c.fd_t, in: *std.ArrayList(u8), opts: Option
         track.end(meta.monoNs());
     }
 
+    if (opts.grpc_only) return tonicH1(gpa, arena, fd, &req, path_only, body, opts, handler, t0, fr, ctl);
     if (eql(u8, req.method, "OPTIONS")) {
         // tower-http CORS: any OPTIONS request is a preflight (h1-options-bare, -health, -unknown)
         var list: std.ArrayList(meta.Header) = .empty;
@@ -276,7 +290,7 @@ fn serveOne(gpa: Allocator, fd: std.c.fd_t, in: *std.ArrayList(u8), opts: Option
     } else if (health_route) {
         const get = eql(u8, req.method, "GET");
         if (get or eql(u8, req.method, "HEAD")) {
-            const up = if (handler.health) |f| f(handler.ctx, meta.healthThreshold(req.path)) else true;
+            const up = if (handler.health) |f| f(handler.ctx, meta.healthQuery(req.path)) else true;
             try fr.statusLine(&out, arena, if (up) "200 OK" else "503 Service Unavailable");
             try hdr(&out, arena, "content-type", "text/plain; charset=utf-8");
             try commonHdrs(&out, arena, arena, handler, t0);
@@ -381,7 +395,11 @@ fn parseHead(head: []const u8) !Req {
         } else if (ieql(name, "x-api-key")) {
             r.api_key = value[0..@min(value.len, conn.max_api_key)];
         } else if (ieql(name, "x-forwarded-for")) {
-            if (value.len <= conn.max_forwarded_for) r.forwarded_for = value;
+            // the first header, as http's `HeaderMap::get`
+            if (!r.forwarded_seen) {
+                r.forwarded_seen = true;
+                if (value.len <= conn.max_forwarded_for) r.forwarded_for = value;
+            }
         }
     }
     return r;
@@ -409,13 +427,17 @@ const Sink = struct {
     /// `ResponseStream.retry_after_ms` of the call (a `retry-after-ms` header of a
     /// trailers-only reply).
     retry_after_ms: ?u32 = null,
+    /// Plain gRPC over HTTP/1.1 (`tonicH1`): no sui-node common headers, `grpc-path-req`, no
+    /// trailers.
+    plain: bool = false,
+    path: []const u8 = "",
 
     fn startHeaders(s: *Sink) !void {
         if (s.track) |t| t.status(obs.grpcLabel(.ok), meta.monoNs());
         try s.fr.statusLine(&s.out, s.gpa, "200 OK");
         try hdr(&s.out, s.gpa, "content-type", s.content_type);
         if (s.encoding != .identity) try hdr(&s.out, s.gpa, "grpc-encoding", s.encoding.name());
-        try commonHdrs(&s.out, s.gpa, s.arena, s.handler, s.t0);
+        if (s.plain) try hdr(&s.out, s.gpa, "grpc-path-req", s.path) else try commonHdrs(&s.out, s.gpa, s.arena, s.handler, s.t0);
         if (!s.fr.http10) {
             if (!s.fr.keep) try hdr(&s.out, s.gpa, "connection", "close");
             try hdr(&s.out, s.gpa, "transfer-encoding", "chunked");
@@ -428,6 +450,11 @@ const Sink = struct {
     /// The trailers frame (`0x80`, length, `name:value\r\n` lines) and the last chunk.
     fn trailers(s: *Sink, status: Status, text: []const u8, details: []const u8) !void {
         if (!s.headers_sent) try s.startHeaders();
+        if (s.plain) {
+            // hyper drops trailers no `trailer` header declares: just the last chunk
+            if (!s.fr.http10) try s.out.appendSlice(s.gpa, "0\r\n\r\n");
+            return;
+        }
         var scratch = std.heap.ArenaAllocator.init(s.gpa);
         defer scratch.deinit();
         var list: std.ArrayList(meta.Header) = .empty; // in `scratch`
@@ -619,6 +646,61 @@ fn grpcWeb(gpa: Allocator, arena: Allocator, fd: std.c.fd_t, req: *const Req, ki
     return finishUnary(&sink, arena, ct, status, text, details, reject, fr);
 }
 
+/// sui-node's validator stack over HTTP/1.1 (`Options.grpc_only`, see the file comment).
+fn tonicH1(gpa: Allocator, arena: Allocator, fd: std.c.fd_t, req: *const Req, path: []const u8, body: []const u8, opts: Options, handler: Handler, t0: u64, fr: Framing, ctl: Control) !bool {
+    const ct = "application/grpc";
+    const encoding: codec.Encoding = if (handler.compresses(path)) req.grpc_accept else .identity;
+    var sink: Sink = .{ .gpa = gpa, .arena = arena, .fd = fd, .handler = handler, .t0 = t0, .text = false, .content_type = ct, .encoding = encoding, .fr = fr.streamed(), .track = obs.current, .plain = true, .path = path };
+    defer sink.out.deinit(gpa);
+    if (!handler.isKnown(path)) {
+        // tonic Routes fallback: Status::unimplemented("").into_http() (content-type first)
+        if (sink.track) |t| t.status(obs.grpcLabel(.unimplemented), meta.monoNs());
+        try fr.statusLine(&sink.out, gpa, "200 OK");
+        try hdr(&sink.out, gpa, "content-type", ct);
+        try hdr(&sink.out, gpa, "grpc-status", "12");
+        try hdr(&sink.out, gpa, "grpc-path-req", path);
+        try fr.connHdr(&sink.out, gpa);
+        try hdr(&sink.out, gpa, "content-length", "0");
+        try dateHdr(&sink.out, gpa);
+        try sink.out.appendSlice(gpa, "\r\n");
+        sink.flushOut() catch return false;
+        return fr.keep;
+    }
+    var status: Status = .ok;
+    var text: []const u8 = "";
+    var details: []const u8 = "";
+    var reject = false;
+    var rs: conn.ResponseStream = .{ .gpa = gpa, .impl = &sink, .vt = &Sink.vt, .encoding = encoding };
+    defer rs.release();
+    var scratch: [256]u8 = undefined;
+    switch (conn.checkBody(body, opts.max_request_bytes, req.grpc_encoding, &scratch, handler.methodExists(path))) {
+        .err => |e| {
+            status = e.status;
+            text = try arena.dupe(u8, e.text);
+            reject = e.reject_encoding;
+        },
+        .ok => |payload| {
+            const tmo = if (req.timeout_ns) |a| (if (opts.default_timeout_ns) |b| @min(a, b) else a) else opts.default_timeout_ns;
+            const deadline: ?u64 = if (tmo) |t| t0 +| t else null;
+            rs.deadline_ns = deadline;
+            const r: conn.Request = .{ .path = path, .authority = "", .body = payload, .stream_id = 1, .accept = encoding, .deadline_ns = deadline, .client_protocol_version = req.client_protocol_version, .api_key = req.api_key, .peer = opts.peer.text(), .forwarded_for = req.forwarded_for };
+            status = handler.call(handler.ctx, &r, &rs);
+            text = rs.msg;
+            details = rs.details_bin;
+        },
+    }
+    if (status == .held) {
+        // grpc.health Watch: the messages are out; the response stays open
+        sink.stream = true;
+        if (!sink.headers_sent) try sink.startHeaders();
+        sink.flushOut() catch return false;
+        while (!ctl.stop.load(.acquire) and !sock.peerClosed(fd)) sock.sleepMs(250);
+        return false;
+    }
+    if (status == .deferred) status = .unimplemented;
+    return finishUnary(&sink, arena, ct, status, text, details, reject, fr);
+}
+
 /// A bidi call over gRPC-web (reflection): the whole request is here, so each message is
 /// dispatched in turn after the headers. As tonic-reflection: a call that fails ends the
 /// response with its status; a request message that does not decode (bad flag, over the size
@@ -675,7 +757,7 @@ fn finishUnary(sink: *Sink, arena: Allocator, ct: []const u8, status: Status, te
         if (sink.track) |t| t.status(obs.grpcLabel(status), meta.monoNs());
         try fr.statusLine(&sink.out, gpa, "200 OK");
         try hdrs(&sink.out, gpa, list.items);
-        try commonHdrs(&sink.out, gpa, arena, sink.handler, sink.t0);
+        if (sink.plain) try hdr(&sink.out, gpa, "grpc-path-req", sink.path) else try commonHdrs(&sink.out, gpa, arena, sink.handler, sink.t0);
         try fr.connHdr(&sink.out, gpa);
         try hdr(&sink.out, gpa, "content-length", "0");
         try dateHdr(&sink.out, gpa);

@@ -46,6 +46,13 @@ pub const suites = [_]harness.Suite{
         .inputs = .{ .dir = "vectors/move-vm-load", .suffix = ".jsonl" },
     },
     .{
+        .name = "move-vm-arena",
+        .lane = "move-vm",
+        .doc = "the JIT's package arena (package_arena_size_in_bytes, PACKAGE_ARENA_LIMIT_REACHED; arena.zig): every corpus and framework snapshot package at the protocol limit, none and smaller limits, adversarial packages through Rust's publish path, and random sequences on the bare bumpalo arena: the same refusals and the same allocated_bytes as Rust",
+        .run = runArena,
+        .inputs = .{ .dir = "vectors/move-vm-arena", .suffix = ".jsonl" },
+    },
+    .{
         .name = "move-vm-trace",
         .lane = "move-vm",
         .doc = "per-instruction trace (frames, instructions with gas left, push/pop/read/write/data-load effects with annotated values, reference locations and snapshots, execution errors) equals Rust move-trace-format, event for event and byte for byte",
@@ -223,14 +230,22 @@ pub fn loadPackages(rt: *loader.Runtime, bytes: []const u8) !void {
 /// `loadPackages`; with `skip_present`, a package whose version id is already loaded is skipped
 /// (exec-history-vm: a cut's framework overlay replaces the base framework).
 pub fn loadPackagesSkipping(rt: *loader.Runtime, bytes: []const u8, skip_present: bool) !void {
-    const arena = rt.arena_state.allocator();
+    for (try readPackageInputs(rt.arena_state.allocator(), bytes)) |in| {
+        if (skip_present and rt.package(&in.version_id) != null) continue;
+        _ = try rt.addPackage(in);
+    }
+}
+
+/// The packages of a packages.bin, in file order (they borrow `bytes`).
+pub fn readPackageInputs(arena: Allocator, bytes: []const u8) ![]loader.PackageInput {
     if (bytes.len < 12 or !std.mem.eql(u8, bytes[0..8], "ZUIMVPK1")) return error.BadPackages;
     var r = loader.Reader{ .bytes = bytes, .pos = 8 };
     const n = try rd32(&r);
-    for (0..n) |_| {
+    const out = try arena.alloc(loader.PackageInput, n);
+    for (out) |*in| {
         // Every field without a default is set below; the rest keep their defaults (`pre` is
         // read by `addPackage`: left undefined it is a wild pointer).
-        var in: loader.PackageInput = .{ .version_id = undefined, .original_id = undefined, .version = undefined, .linkage = undefined, .type_origins = undefined, .modules = undefined };
+        in.* = .{ .version_id = undefined, .original_id = undefined, .version = undefined, .linkage = undefined, .type_origins = undefined, .modules = undefined };
         in.version_id = (try r.take(32))[0..32].*;
         in.original_id = (try r.take(32))[0..32].*;
         in.version = std.mem.readInt(u64, (try r.take(8))[0..8], .little);
@@ -253,9 +268,8 @@ pub fn loadPackagesSkipping(rt: *loader.Runtime, bytes: []const u8, skip_present
             m.* = .{ .name = name, .bytes = try r.take(try rd32(&r)) };
         }
         in.modules = mods;
-        if (skip_present and rt.package(&in.version_id) != null) continue;
-        _ = try rt.addPackage(in);
     }
+    return out;
 }
 
 fn rd32(r: *loader.Reader) !u32 {
@@ -378,6 +392,97 @@ fn runLoad(ctx: *harness.Ctx) !void {
         }
         _ = chk.finish();
     }
+}
+
+/// move-vm-arena (tools/truth/move-vm `arena`): bump.jsonl (sequences on the bare arena),
+/// arena.jsonl over packages.bin (corpus and framework packages, one line per limit) and
+/// synth.jsonl over synth.bin (adversarial packages at the protocol limit and none).
+fn runArena(ctx: *harness.Ctx) !void {
+    var suite_arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer suite_arena.deinit();
+    const sa = suite_arena.allocator();
+    const pv = protocol.max_protocol_version;
+    const binary = try binaryConfig(pv);
+    const val = try validation(sa, pv, .mainnet);
+    var name_buf: [256]u8 = undefined;
+
+    if (ctx.corpus.readFileAlloc(ctx.io, "vectors/move-vm-arena/bump.jsonl", sa, .limited(1 << 30))) |text| {
+        var it = harness.lines(text);
+        while (it.next()) |line| {
+            if (ctx.done()) break;
+            ctx.nextItem();
+            const v = try std.json.parseFromSliceLeaky(std.json.Value, ctx.scratch(), line, .{});
+            const o = v.object;
+            const item = try std.fmt.bufPrint(&name_buf, "bump/{d}", .{o.get("seed").?.integer});
+            if (!ctx.selected(item)) continue;
+            var b = loader.jit_arena.Bump.init(arenaLimit(o.get("limit").?));
+            var chk = ctx.check(item);
+            for (o.get("ops").?.array.items, o.get("res").?.array.items, 0..) |op, want, k| {
+                const ok = b.alloc(@intCast(op.array.items[1].integer), @intCast(op.array.items[0].integer));
+                const got: i64 = if (ok) @intCast(b.allocated) else -1;
+                if (got != want.integer) {
+                    chk.failf("op {d} ({d} bytes, align {d}): rust {d}, zui {d}", .{ k, op.array.items[1].integer, op.array.items[0].integer, want.integer, got });
+                    break;
+                }
+            }
+            _ = chk.finish();
+        }
+    } else |e| if (e != error.FileNotFound) return e;
+
+    inline for (.{ .{ "packages.bin", "arena.jsonl" }, .{ "synth.bin", "synth.jsonl" } }) |files| {
+        const pk = try ctx.corpus.readFileAlloc(ctx.io, "vectors/move-vm-arena/" ++ files[0], sa, .limited(1 << 30));
+        const text = try ctx.corpus.readFileAlloc(ctx.io, "vectors/move-vm-arena/" ++ files[1], sa, .limited(1 << 30));
+        const inputs = try readPackageInputs(sa, pk);
+        // each package deserialized once; a fresh runtime per line (its own limit)
+        const pre = try sa.alloc(?*const loader.Predecoded, inputs.len);
+        for (inputs, pre) |in, *p| p.* = try loader.predecode(sa, in.modules, &binary, null);
+        var it = harness.lines(text);
+        while (it.next()) |line| {
+            if (ctx.done()) break;
+            ctx.nextItem();
+            const arena = ctx.scratch();
+            const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+            const o = v.object;
+            const idx_v = o.get("i") orelse continue; // synth: refused before the VM
+            const i: usize = @intCast(idx_v.integer);
+            // arena.jsonl: one limit per line; synth.jsonl: the protocol limit and none
+            const cases: []const [3][]const u8 = if (o.get("name") == null) &.{.{ "limit", "st", "ab" }} else &.{ .{ "", "st", "ab" }, .{ "-", "st_inf", "ab_inf" } };
+            for (cases) |c| {
+                const limit: ?usize = if (c[0].len == 0) loader.jit_arena.LIMIT else if (c[0][0] == '-') null else arenaLimit(o.get(c[0]).?);
+                const item = if (o.get("name")) |n|
+                    try std.fmt.bufPrint(&name_buf, "synth/{s}/{s}", .{ n.string, if (limit == null) "none" else "limit" })
+                else
+                    try std.fmt.bufPrint(&name_buf, "{s}/{d}/{s}/{?d}", .{ o.get("src").?.string, i, o.get("id").?.string, limit });
+                if (!ctx.selected(item)) continue;
+                var rt = loader.Runtime.init(ctx.gpa, binary);
+                defer rt.deinit();
+                rt.validation = val;
+                rt.arena_limit = limit;
+                var in = inputs[i];
+                in.pre = pre[i];
+                const p = try rt.addPackage(in);
+                const want = o.get(c[1]).?.string;
+                var chk = ctx.check(item);
+                if (std.mem.eql(u8, want, "ok")) {
+                    if (p.refused) |rf| chk.failf("rust loads ({d} arena bytes); zui refuses: {s}", .{ o.get(c[2]).?.integer, try loadFailJson(arena, rf.fail) }) else if (@as(i64, @intCast(p.arena_bytes)) != o.get(c[2]).?.integer)
+                        chk.failf("arena bytes: rust {d}, zui {d}", .{ o.get(c[2]).?.integer, p.arena_bytes });
+                } else {
+                    const code: u64 = if (std.mem.eql(u8, want, "arena")) @intFromEnum(move_format.file_format.StatusCode.PACKAGE_ARENA_LIMIT_REACHED) else if (std.mem.startsWith(u8, want, "err:")) try std.fmt.parseInt(u64, want[4..], 10) else return error.BadVector;
+                    if (p.refused) |rf| {
+                        if (@intFromEnum(rf.fail.err.major) != code) chk.failf("rust refuses with {d}; zui with {s}", .{ code, try loadFailJson(arena, rf.fail) });
+                    } else chk.failf("rust refuses with {d}; zui loads ({d} arena bytes)", .{ code, p.arena_bytes });
+                }
+                _ = chk.finish();
+            }
+        }
+    }
+}
+
+fn arenaLimit(v: std.json.Value) ?usize {
+    return switch (v) {
+        .integer => |x| @intCast(x),
+        else => null,
+    };
 }
 
 // ---------------------------------------------------------------------------------------------

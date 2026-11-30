@@ -22,6 +22,7 @@ sui-execution = { path = "../../sui/sui-execution" }
 move-core-types = { path = "../../sui/external-crates/move/crates/move-core-types" }
 move-binary-format = { path = "../../sui/external-crates/move/crates/move-binary-format" }
 move-bytecode-verifier = { path = "../../sui/external-crates/move/crates/move-bytecode-verifier" }
+move-bytecode-verifier-meter = { path = "../../sui/external-crates/move/crates/move-bytecode-verifier-meter" }
 sui-verifier-latest = { path = "../../sui/sui-execution/latest/sui-verifier" }
 shared-crypto = { path = "../../sui/crates/shared-crypto" }
 move-vm-config = { path = "../../sui/external-crates/move/crates/move-vm-config" }
