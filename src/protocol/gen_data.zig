@@ -6,9 +6,9 @@ const Chain = types.Chain;
 const h32 = types.h32;
 const AddrMapEntry = types.AddrMapEntry;
 
-pub const base_changes: usize = 729;
-pub const mainnet_changes: usize = 1582;
-pub const testnet_changes: usize = 1118;
+pub const base_changes: usize = 730;
+pub const mainnet_changes: usize = 1596;
+pub const testnet_changes: usize = 1129;
 
 /// Versions at which mainnet differs from the unknown chain (sorted).
 pub const mainnet_versions = [_]u64{
@@ -144,6 +144,7 @@ pub const mainnet_versions = [_]u64{
     142,
     143,
     144,
+    145,
 };
 
 /// Versions at which testnet differs from the unknown chain (sorted).
@@ -280,6 +281,7 @@ pub const testnet_versions = [_]u64{
     142,
     143,
     144,
+    145,
 };
 
 const amend_0: types.Amendments = &.{
@@ -2264,6 +2266,9 @@ pub fn applyBase(c: *ProtocolConfig, comptime v: u64) void {
             c.object_runtime_max_loaded_child_value_size = 5000000;
             c.staggered_submission_signal_window_commits = 600;
             c.staggered_submission_signal_min_consensus_user_transactions_per_commit = 1000;
+        },
+        145 => {
+            c.feature_flags.reject_mldsa65_in_legacy_multisig = true;
         },
         else => @compileError("no such protocol version"),
     }
@@ -4722,6 +4727,37 @@ pub fn applyChain(c: *ProtocolConfig, comptime chain: Chain, comptime v: u64) vo
                 };
                 c.include_special_package_amendments = amend_0;
             },
+            145 => {
+                c.feature_flags.zklogin_circuit_mode = 0;
+                c.feature_flags.enable_group_ops_native_function_msm = false;
+                c.feature_flags.enable_ristretto255_group_ops = false;
+                c.feature_flags.enable_verify_bulletproofs_ristretto255 = false;
+                c.feature_flags.enable_vdf = false;
+                c.feature_flags.allow_dkg_completion_after_timeout = false;
+                c.feature_flags.create_forwarding_address_registry = false;
+                c.feature_flags.shuffle_consensus_commit_blocks = false;
+                c.feature_flags.enable_timestamp_transaction_expiration = false;
+                c.vdf_verify_vdf_cost = null;
+                c.vdf_hash_to_input_cost = null;
+                c.aliased_addresses = &.{
+                    .{ .original = h32("cd8962dad278d8b50fa0f9eb0186bfa4cbdecc6d59377214c88d0286a0ac9562"), .aliased = h32("0b2da327ba6a4cacbe75dddd50e6e8bbf81d6496e92d66af9154c61c77f7332f"), .allowed_tx_digests = &.{
+                        h32("0291aa4e63f682dd0b35e4f1ca71386978ec8f72a56ad4a5c4b2effd614262c5"),
+                    } },
+                    .{ .original = h32("e28b50cef1d633ea43d3296a3f6b67ff0312a5f1a99f0af753c85b8b5de8ff06"), .aliased = h32("0b2da327ba6a4cacbe75dddd50e6e8bbf81d6496e92d66af9154c61c77f7332f"), .allowed_tx_digests = &.{
+                        h32("fd765eddcd69a4b99241cfb3c288337ede1c4ee6970093782c379b6ff323ad77"),
+                    } },
+                };
+                c.gasless_allowed_token_types = &.{
+                    .{ "0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC", 10000 },
+                    .{ "0x44f838219cf67b058f3b37907b655f226153c18e33dfcd0da559a844fea9b1c1::usdsui::USDSUI", 10000 },
+                    .{ "0x41d587e5336f1c86cad50d38a7136db99333bb9bda91cea4ba69115defeb1402::sui_usde::SUI_USDE", 10000 },
+                    .{ "0x960b531667636f39e85867775f52f6b1f220a058c4de786905bdf761e06a56bb::usdy::USDY", 10000 },
+                    .{ "0xf16e6b723f242ec745dfd7634ad072c42d5c1d9ac9d62a39c381303eaa57693a::fdusd::FDUSD", 10000 },
+                    .{ "0x2053d08c1e2bd02791056171aab0fd12bd7cd7efad2ab8f6b9c8902f14df2ff2::ausd::AUSD", 10000 },
+                    .{ "0xe14726c336e81b32328e92afc37345d159f5b550b09fa92bd43640cfdd0a0cfd::usdb::USDB", 10000 },
+                };
+                c.include_special_package_amendments = amend_0;
+            },
             else => {},
         },
         .testnet => switch (v) {
@@ -6145,6 +6181,21 @@ pub fn applyChain(c: *ProtocolConfig, comptime chain: Chain, comptime v: u64) vo
                 c.include_special_package_amendments = amend_1;
             },
             144 => {
+                c.feature_flags.zklogin_circuit_mode = 0;
+                c.feature_flags.enable_group_ops_native_function_msm = false;
+                c.feature_flags.enable_vdf = false;
+                c.feature_flags.create_forwarding_address_registry = false;
+                c.feature_flags.shuffle_consensus_commit_blocks = false;
+                c.feature_flags.enable_timestamp_transaction_expiration = false;
+                c.vdf_verify_vdf_cost = null;
+                c.vdf_hash_to_input_cost = null;
+                c.staggered_submission_signal_min_consensus_user_transactions_per_commit = 5;
+                c.gasless_allowed_token_types = &.{
+                    .{ "0xa1ec7fc00a6f40db9693ad1415d0c193ad3906494428cf252621037bd7117e29::usdc::USDC", 0 },
+                };
+                c.include_special_package_amendments = amend_1;
+            },
+            145 => {
                 c.feature_flags.zklogin_circuit_mode = 0;
                 c.feature_flags.enable_group_ops_native_function_msm = false;
                 c.feature_flags.enable_vdf = false;

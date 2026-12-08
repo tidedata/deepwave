@@ -90,6 +90,7 @@ pub const FeatureFlags = struct {
     enable_coin_deny_list_v2: bool = false,
     passkey_auth: bool = false,
     mldsa65_auth: bool = false,
+    reject_mldsa65_in_legacy_multisig: bool = false,
     secp256r1_ecrecover_checks_x_below_p: bool = false,
     complete_effects_size_estimate: bool = false,
     authority_capabilities_v2: bool = false,

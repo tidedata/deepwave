@@ -1,16 +1,17 @@
 # Compatibility with sui-node
 
-Deepwave is built to replace Mysten's `sui-node` 1.85.1 as a full node without changes on the
+Deepwave is built to replace Mysten's `sui-node` 1.85.3 as a full node without changes on the
 client side or in operations. This page lists what is the same, what differs and what is not
 done yet.
 
 ## The reference
 
-Every behaviour is checked against Mysten's Rust code at the tag `testnet-v1.85.1` (sui commit
-`25e8dad3`), run on real mainnet and testnet data. Protocol versions 1 to 144 are supported:
-143 and 144 are the versions Sui 1.85 introduces (execution version 5), so Deepwave follows the
-network across those upgrades. `deepwave --protocol-range` prints the range in sui-node's format,
-so update scripts that check a binary against the network's protocol version work unchanged.
+Every behaviour is checked against Mysten's Rust code at the tag `mainnet-v1.85.3` (sui commit
+`f396059c`), run on real mainnet and testnet data. Protocol versions 1 to 145 are supported:
+143 to 145 are the versions Sui 1.85 introduces (execution version 5 and ML-DSA-65 mainnet auth),
+so Deepwave follows the network across those upgrades. `deepwave --protocol-range` prints the
+range in sui-node's format, so update scripts that check a binary against the network's protocol
+version work unchanged.
 
 ## Drop-in surface
 

@@ -149,6 +149,7 @@ pub const drop_in_release_max: u64 = 141;
 const release_lines = [_]struct { line: []const u8, max: u64 }{
     .{ .line = "1.83", .max = 141 },
     .{ .line = "1.84", .max = 142 },
+    .{ .line = "1.85", .max = 145 },
 };
 
 /// `--rpc-release` value: a release (`1.83`, `1.83.1`, `v1.84.0`, `mainnet-v1.83.1`) or a bare
@@ -277,7 +278,9 @@ test "release names and the effective release" {
     try std.testing.expectEqual(@as(?u64, 141), parseRelease("mainnet-v1.83.1"));
     try std.testing.expectEqual(@as(?u64, 142), parseRelease("v1.84.0"));
     try std.testing.expectEqual(@as(?u64, 141), parseRelease("141"));
-    try std.testing.expectEqual(@as(?u64, null), parseRelease("1.85"));
+    try std.testing.expectEqual(@as(?u64, 145), parseRelease("1.85"));
+    try std.testing.expectEqual(@as(?u64, 145), parseRelease("mainnet-v1.85.3"));
+    try std.testing.expectEqual(@as(?u64, null), parseRelease("1.86"));
     try std.testing.expectEqual(@as(?u64, null), parseRelease("1.831"));
     try std.testing.expectEqual(@as(?u64, null), parseRelease("999"));
     try std.testing.expectEqual(@as(?u64, null), parseRelease("1.83.x"));

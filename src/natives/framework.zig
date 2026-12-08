@@ -293,6 +293,6 @@ test "blob loads" {
     defer arena.deinit();
     const vs = try load(arena.allocator());
     try std.testing.expect(vs.len > 100);
-    try std.testing.expectEqual(@as(u64, 144), vs[vs.len - 1].version);
+    try std.testing.expectEqual(@as(u64, 145), vs[vs.len - 1].version);
     try std.testing.expect(snapshot(vs, 0) == null or snapshot(vs, 0).?.version == 0);
 }

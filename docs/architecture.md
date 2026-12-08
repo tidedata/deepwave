@@ -38,7 +38,7 @@ matches the effects. This is verify mode, the default. At the tip it costs 0.08 
 **Execute.** In execute mode every transaction also runs in Deepwave's Move VM and executors, and a
 checkpoint is accepted only when the computed effects, events and object bytes equal the certified
 ones. Every execution version Sui has used is implemented, from the earliest epochs to protocol
-144.
+145.
 
 **Store.** Each checkpoint is one commit group, written with one write and made durable with one
 fdatasync.
@@ -123,7 +123,7 @@ Storage formats are internal: only the bytes the node returns must equal Mysten'
 | `src/crypto/` | hashes, signatures (Ed25519, secp256k1, secp256r1, multisig, passkey), BLS12-381, zkLogin |
 | `src/move/` | Move binary format, verifier and VM |
 | `src/natives/` | Sui and Move native functions |
-| `src/protocol/` | protocol config tables, versions 1 to 144 |
+| `src/protocol/` | protocol config tables, versions 1 to 145 |
 | `src/exec/` | transaction execution, gas, system transactions |
 | `src/checkpoint/`, `src/sync/` | checkpoint verification and state sync |
 | `src/store/` | storage engine |

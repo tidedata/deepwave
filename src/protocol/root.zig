@@ -26,9 +26,9 @@ pub const ExecutionTimeEstimateParams = types.ExecutionTimeEstimateParams;
 pub const AliasedAddress = types.AliasedAddress;
 pub const Amendments = types.Amendments;
 
-/// MIN_PROTOCOL_VERSION and MAX_PROTOCOL_VERSION of sui-protocol-config 1.85.1.
+/// MIN_PROTOCOL_VERSION and MAX_PROTOCOL_VERSION of sui-protocol-config 1.85.3.
 pub const min_protocol_version: u64 = 1;
-pub const max_protocol_version: u64 = 144;
+pub const max_protocol_version: u64 = 145;
 
 /// `FeatureFlags` and `ProtocolConfig` fields each Sui release added, keyed by that release's
 /// max protocol version. A sui-node of an older release has no such field in any surface (its
@@ -52,6 +52,8 @@ pub const release_fields = [_]struct { max: u64, names: []const []const u8 }{
         "staggered_submission_signal_min_consensus_user_transactions_per_commit",
         "vector_copy_range_per_abstract_memory_unit_cost",
     } },
+    // 1.85.3
+    .{ .max = 145, .names = &.{"reject_mldsa65_in_legacy_multisig"} },
 };
 
 /// The max protocol version of the release that added field `name` (0: older than every row).
@@ -132,13 +134,14 @@ test "release_fields name real fields" {
     }
     try std.testing.expectEqual(@as(u64, 142), comptime fieldRelease("clock_borrow_cost_base"));
     try std.testing.expectEqual(@as(u64, 144), comptime fieldRelease("package_publish_charge"));
+    try std.testing.expectEqual(@as(u64, 145), comptime fieldRelease("reject_mldsa65_in_legacy_multisig"));
     try std.testing.expectEqual(@as(u64, 0), comptime fieldRelease("max_move_object_size"));
 }
 
 test "range" {
     try std.testing.expectError(error.UnsupportedVersion, get(0, .mainnet));
-    try std.testing.expectError(error.UnsupportedVersion, get(145, .mainnet));
-    for (1..145) |v| for ([_]Chain{ .unknown, .mainnet, .testnet }) |ch| {
+    try std.testing.expectError(error.UnsupportedVersion, get(146, .mainnet));
+    for (1..146) |v| for ([_]Chain{ .unknown, .mainnet, .testnet }) |ch| {
         const c = try get(v, ch);
         try std.testing.expectEqual(@as(u64, v), c.version);
         try std.testing.expectEqual(ch, c.chain);

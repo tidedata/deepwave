@@ -1111,7 +1111,10 @@ fn signatureCompat(arena: Allocator, cfg: *const protocol.ProtocolConfig, sigs: 
                 if (!ff.upgraded_multisig_supported) return try userInput(arena, "Feature is not supported: upgraded multisig format not enabled on this network", .{});
                 if (!ff.mldsa65_auth and multisigUsesMldsa65(s[1..], false)) return try userInput(arena, "Feature is not supported: ML-DSA-65 multisig members are not enabled on this network", .{});
             },
-            .multisig_legacy => if (!ff.mldsa65_auth and multisigUsesMldsa65(s[1..], true)) return try userInput(arena, "Feature is not supported: ML-DSA-65 multisig members are not enabled on this network", .{}),
+            .multisig_legacy => if (multisigUsesMldsa65(s[1..], true)) {
+                if (!ff.mldsa65_auth) return try userInput(arena, "Feature is not supported: ML-DSA-65 multisig members are not enabled on this network", .{});
+                if (ff.reject_mldsa65_in_legacy_multisig) return try userInput(arena, "Feature is not supported: ML-DSA-65 multisig members are not supported in the legacy multisig format", .{});
+            },
             .zklogin => if (!ff.zklogin_auth) return try userInput(arena, "Feature is not supported: zklogin is not enabled on this network", .{}),
             .passkey => if (!ff.passkey_auth) return try userInput(arena, "Feature is not supported: passkey is not enabled on this network", .{}),
             .mldsa65 => if (!ff.mldsa65_auth) return try userInput(arena, "Feature is not supported: ML-DSA-65 signatures are not enabled on this network", .{}),
@@ -1237,7 +1240,7 @@ pub const ResolvedAllowance = struct { funder: Id, spender: ?Id, funds_type: typ
 pub fn resolveAllowance(arena: Allocator, l: *const Loaded) Allocator.Error!union(enum) { ok: ResolvedAllowance, fail: Fail } {
     const id = l.view.id;
     if (l.view.is_package) return .{ .fail = try invalidWithdraw(arena, "Specified allowance {s} is not a Move object", .{hex(&id).s()}) };
-    const ty = bcs.decode(types.MoveObjectType, arena, l.raw[1..l.view.version_at - 1]) catch
+    const ty = bcs.decode(types.MoveObjectType, arena, l.raw[1 .. l.view.version_at - 1]) catch
         return .{ .fail = try internal(arena, "allowance {s} type does not parse", .{hex(&id).s()}) };
     const tag = switch (ty.@"0") {
         .Other => |t| t,
@@ -1780,4 +1783,95 @@ test "process_funds_withdrawals_for_execution: per account, allowances charge th
         }
     }
     try std.testing.expect(std.mem.order(u8, &got[0].account, &got[1].account) == .lt);
+}
+
+test "signatureCompat: protocol 145 enables mainnet mldsa65_auth and rejects ML-DSA-65 in MultiSigLegacy" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // Valid Ed25519 public key (basepoint, valid point on curve) + dummy 64-byte signature.
+    const ed_kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x42)) catch unreachable;
+    const ed_pk = ed_kp.public_key.bytes;
+    var ed_raw: [1 + 32]u8 = undefined;
+    ed_raw[0] = 0;
+    ed_raw[1..].* = ed_pk;
+    var mldsa_raw: [1 + 1952]u8 = @splat(0);
+    mldsa_raw[0] = 7;
+
+    // Encode base64 public keys for MultiSigLegacy.
+    const enc = std.base64.standard.Encoder;
+    const ed_b64 = try a.alloc(u8, enc.calcSize(ed_raw.len));
+    _ = enc.encode(ed_b64, &ed_raw);
+    const mldsa_b64 = try a.alloc(u8, enc.calcSize(mldsa_raw.len));
+    _ = enc.encode(mldsa_b64, &mldsa_raw);
+
+    // Minimal valid RoaringBitmap with index 0: serial_cookie=12346, size=1, key=0, card-1=0, offset=16, val=0.
+    const roaring_zero = [_]u8{
+        0x3a, 0x30, 0x00, 0x00, // SERIAL_COOKIE = 12346
+        0x01, 0x00, 0x00, 0x00, // container count = 1
+        0x00, 0x00, 0x00, 0x00, // key=0, cardinality-1=0
+        0x10, 0x00, 0x00, 0x00, // offset = 16
+        0x00, 0x00, // value = 0
+    };
+
+    const sigs_slice = [_]types.gen.CompressedSignature{.{ .Ed25519 = .{ .@"0" = @splat(0x11) } }};
+
+    // Build MultiSigLegacy (flag 3 ++ BCS(MultiSigLegacy)).
+    const legacy_inner = try bcs.encodeAlloc(types.hand.MultiSigLegacyOf(types.gen.CompressedSignature), a, &.{
+        .sigs = &sigs_slice,
+        .bitmap = &roaring_zero,
+        .multisig_pk = .{
+            .pk_map = &.{
+                .{ .{ .@"0" = ed_b64 }, 1 },
+                .{ .{ .@"0" = mldsa_b64 }, 1 },
+            },
+            .threshold = 1,
+        },
+    });
+    const legacy_sig = try std.mem.concat(a, u8, &.{ &[_]u8{3}, legacy_inner });
+    try std.testing.expectEqual(@as(?types.GenericSignature.Scheme, .multisig_legacy), types.GenericSignature.classify(legacy_sig));
+
+    // Build upgraded MultiSig (flag 3 ++ BCS(MultiSig)).
+    const upgraded_inner = try bcs.encodeAlloc(types.gen.MultiSig, a, &.{
+        .sigs = &sigs_slice,
+        .bitmap = 1,
+        .multisig_pk = .{
+            .pk_map = &.{
+                .{ .{ .Ed25519 = .{ .@"0" = ed_pk } }, 1 },
+                .{ .{ .MLDSA65 = .{ .@"0" = mldsa_raw[1..].* } }, 1 },
+            },
+            .threshold = 1,
+        },
+    });
+    const upgraded_sig = try std.mem.concat(a, u8, &.{ &[_]u8{3}, upgraded_inner });
+    try std.testing.expectEqual(@as(?types.GenericSignature.Scheme, .multisig), types.GenericSignature.classify(upgraded_sig));
+
+    const v144_main = try protocol.get(144, .mainnet);
+    const v144_test = try protocol.get(144, .testnet);
+    const v145_main = try protocol.get(145, .mainnet);
+    const v145_test = try protocol.get(145, .testnet);
+
+    // v144 mainnet: mldsa65_auth off -> both formats rejected as not enabled.
+    try std.testing.expectEqualStrings(
+        "Feature is not supported: ML-DSA-65 multisig members are not enabled on this network",
+        (try signatureCompat(a, v144_main, &.{legacy_sig})).?.message,
+    );
+    try std.testing.expectEqualStrings(
+        "Feature is not supported: ML-DSA-65 multisig members are not enabled on this network",
+        (try signatureCompat(a, v144_main, &.{upgraded_sig})).?.message,
+    );
+
+    // v144 testnet: mldsa65_auth on, reject_mldsa65_in_legacy_multisig off -> both accepted.
+    try std.testing.expect((try signatureCompat(a, v144_test, &.{legacy_sig})) == null);
+    try std.testing.expect((try signatureCompat(a, v144_test, &.{upgraded_sig})) == null);
+
+    // v145 mainnet & testnet: upgraded accepted, legacy rejected.
+    for ([_]*const protocol.ProtocolConfig{ v145_main, v145_test }) |cfg| {
+        try std.testing.expect((try signatureCompat(a, cfg, &.{upgraded_sig})) == null);
+        try std.testing.expectEqualStrings(
+            "Feature is not supported: ML-DSA-65 multisig members are not supported in the legacy multisig format",
+            (try signatureCompat(a, cfg, &.{legacy_sig})).?.message,
+        );
+    }
 }

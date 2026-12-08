@@ -18,9 +18,9 @@ const messages = @import("../messages.zig");
 
 pub const Error = error{ OutOfMemory, BadTable, UnsupportedVersion };
 
-/// `ProtocolVersion::MIN` / `MAX` of sui-protocol-config at 1.85 (`MAX_PROTOCOL_VERSION` 144).
+/// `ProtocolVersion::MIN` / `MAX` of sui-protocol-config at 1.85.3 (`MAX_PROTOCOL_VERSION` 145).
 pub const supported_min: u64 = 1;
-pub const supported_max: u64 = 144;
+pub const supported_max: u64 = 145;
 
 pub const Flavour = enum { snapshot_text, rust_truth };
 

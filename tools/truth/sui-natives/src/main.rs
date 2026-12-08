@@ -40,7 +40,7 @@ const PV_MAX: u64 = 141;
 #[cfg(all(feature = "sui_184", not(feature = "sui_185")))]
 const PV_MAX: u64 = 142;
 #[cfg(feature = "sui_185")]
-const PV_MAX: u64 = 144;
+const PV_MAX: u64 = 145;
 const PV_MIN_V4: u64 = 119;
 
 struct Item {
