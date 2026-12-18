@@ -1481,6 +1481,11 @@ fn accelerate(s: *Session, f: *Frame, lp: *const Loop) void {
     if (shape.generic) {
         if (f.ty_nodes.len != 1 or f.ty_nodes_sum > MAX_TY_NODES) return;
     } else if (f.ty_nodes.len != 0) return;
+    // `type_instantiation_charge_threshold`: a call in the body whose type argument is charged
+    // for (the summaries do not count it) stays in the interpreter
+    if (shape.callee != null) if (s.cfg.rules.type_instantiation_charge_threshold) |t| {
+        if (@max(f.ty_nodes_sum, 1) > t) return;
+    };
     const pl = plan(s, f, shape) orelse return;
     const sum = &summaries[lp.shape_idx][@intCast(meter.gas_model_version)][@backingInt(pl.dst.kind)];
     if (!sum.valid) return;

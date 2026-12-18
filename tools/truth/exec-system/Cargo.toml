@@ -38,3 +38,7 @@ debug = 1
 
 [patch.crates-io]
 h2 = { git = "https://github.com/nickvikeras/h2", rev = "44260b15da7d6cf15c241295a2d27917c157f4c8" }
+
+[features]
+# built at a Sui release with protocol 146 (1.86): FreezeListCreate
+sui_186 = []

@@ -47,6 +47,8 @@ pub const WdInput = struct {
     allowance: ?Id,
     /// A rewritten coin reservation (`from_compatibility_object`): converted to a `Coin<T>`.
     compat: bool = false,
+    /// `WithdrawalSource::Seize`: `owner` is the frozen address of a SeizeAuth input.
+    seize: bool = false,
 };
 
 /// A coin reservation input (`ParsedObjectRefWithdrawal`): the accumulator object id (unmasked)
@@ -176,6 +178,13 @@ pub const Ptb = struct {
     receiving: std.ArrayList(RecvLoc) = .empty,
     cmds: std.ArrayList(Cmd) = .empty,
     unified: []const [2]Id = &.{},
+    /// Execution version 5: the size formulae the loading VM has resolved, and whether its cache
+    /// can fill up under the unified linkage at all (`resolveFormulas`).
+    loading_formulas: move_vm.interp.FormulaKeys = .{},
+    over_formulas: ?bool = null,
+    /// Execution version 5: each command's `Publish`/`Upgrade` payload as the linking pass
+    /// deserialized it (null for the other commands).
+    linked_publish: []const ?*Publish = &.{},
     gas_ty: Ty = undefined,
     tx_ctx_ty: Ty = undefined,
     /// Typing context: the command being typed.
@@ -573,6 +582,18 @@ pub const ObjSource = struct {
     shared_mutable: ?bool,
 };
 
+/// loading/invariant_checks: at most one seize withdrawal per frozen address, and no Receiving
+/// input next to a SeizeAuth input, as signing requires.
+fn checkLoaded(p: *Ptb) Error!void {
+    for (p.withdrawals.items, 0..) |*w, i| if (w.seize) {
+        for (p.withdrawals.items[0..i]) |*x| if (x.seize and std.mem.eql(u8, &x.owner, &w.owner)) return p.fail(.InvariantViolation);
+    };
+    const receiving = for (p.kinds) |k| {
+        if (k == .receiving) break true;
+    } else false;
+    if (receiving) for (p.objects.items) |*o| if (isDt(o.ty, 2, "coin_regulation", "SeizeAuth")) return p.fail(.InvariantViolation);
+}
+
 pub fn load(p: *Ptb, srcs: []const ?ObjSource) Error!void {
     const cfg = p.cfg;
     const pt = p.pt;
@@ -595,6 +616,11 @@ pub fn load(p: *Ptb, srcs: []const ?ObjSource) Error!void {
         };
         try p.deduct(@max(n, 1) * per_cmd, null);
     }
+
+    // linking/translate.rs `transaction`: from execution version 5 the whole transaction links,
+    // and pays for it, before anything loads
+    const v5 = linksFirst(p.cfg);
+    if (v5) try linkTransaction(p, srcs);
 
     // inputs
     p.kinds = try p.arena.alloc(InputKind, pt.inputs.len);
@@ -649,6 +675,7 @@ pub fn load(p: *Ptb, srcs: []const ?ObjSource) Error!void {
                 const bal = try frameworkOf(p, "balance", "Balance", inner_ty);
                 var owner: Id = p.sender;
                 var allowance: ?Id = null;
+                var seize = false;
                 switch (f.withdraw_from) {
                     .Sender => {},
                     .Sponsor => owner = p.sponsor orelse return p.diag.unsupported("sponsor withdrawal without a sponsor"),
@@ -656,20 +683,25 @@ pub fn load(p: *Ptb, srcs: []const ?ObjSource) Error!void {
                         owner = sa.funder.@"0";
                         allowance = sa.allowance.@"0".@"0";
                     },
-                    .FrozenAddress => return p.diag.unsupported("frozen address withdrawal"),
+                    .FrozenAddress => |fa| {
+                        if (!cfg.feature_flags.enable_coin_regulation) return p.diag.unsupported("frozen address withdrawal before coin regulation");
+                        owner = fa.seized_from.@"0";
+                        seize = true;
+                    },
                 }
                 const ty = if (allowance == null)
                     try frameworkOf(p, "funds_accumulator", "Withdrawal", bal)
                 else
                     try frameworkOf(p, "allowance", "AllowanceWithdrawal", bal);
                 p.kinds[i] = .{ .withdrawal = @intCast(p.withdrawals.items.len) };
-                try p.withdrawals.append(p.arena, .{ .input = @intCast(i), .ty = ty, .owner = owner, .amount = amount, .allowance = allowance });
+                try p.withdrawals.append(p.arena, .{ .input = @intCast(i), .ty = ty, .owner = owner, .amount = amount, .allowance = allowance, .seize = seize });
             },
         }
     }
 
-    // input type resolution linkage (make_vm for the input types)
-    {
+    // input type resolution linkage (make_vm for the input types; version 5 has one VM, the
+    // unified linkage's)
+    if (!v5) {
         var t = try p.linker.withNatives();
         var ids: std.ArrayList(Id) = .empty;
         for (p.kinds) |k| switch (k) {
@@ -725,7 +757,7 @@ pub fn load(p: *Ptb, srcs: []const ?ObjSource) Error!void {
 
     // commands
     for (pt.commands, 0..) |*c, ci| {
-        const cmd = loadCommand(p, c) catch |e| {
+        const cmd = loadCommand(p, c, ci) catch |e| {
             if (e == error.Fail and p.diag.fail.command == null) p.diag.fail.command = ci;
             return e;
         };
@@ -748,17 +780,23 @@ pub fn load(p: *Ptb, srcs: []const ?ObjSource) Error!void {
             for (call.returns) |t| try p.deduct(@max(nodeCount(t), 1) * node, null);
         } else if (c.tag == .make_vec) if (c.ty) |t| try p.deduct(@max(nodeCount(t), 1) * node, null);
     }
+    try checkLoaded(p);
+    if (v5) return; // linkage entries and package bytes were charged while linking
     const per_link = cfg.getOpt("translation_per_linkage_entry_charge") orelse 0;
     for (p.cmds.items) |*c| {
         if (c.call) |call| try p.deduct(@max(call.linkage_entries * per_link, 1), null);
         if (c.publish) |pb| try p.deduct(@max(pb.linkage_entries * per_link, 1), null);
     }
     // charge_package_load: the gas charger's charge_publish_package (deserialized payloads)
-    for (p.cmds.items) |*c| if (c.publish) |pb| {
-        p.meter.chargeBytes(pb.total_bytes, cfg.getOpt("package_publish_cost_per_byte") orelse return p.diag.unsupported("no package_publish_cost_per_byte")) catch return p.diag.failWith(.InsufficientGas, null);
-    };
+    for (p.cmds.items) |*c| if (c.publish) |pb| try chargePackageLoad(p, pb.total_bytes);
 
     try refineLinkage(p);
+}
+
+/// `GasMeter::charge_publish_package`
+fn chargePackageLoad(p: *Ptb, total_bytes: u64) Error!void {
+    const per_byte = p.cfg.getOpt("package_publish_cost_per_byte") orelse return p.diag.unsupported("no package_publish_cost_per_byte");
+    p.meter.chargeBytes(total_bytes, per_byte) catch return p.diag.failWith(.InsufficientGas, null);
 }
 
 /// The mainnet and testnet chain identifiers (genesis checkpoint digests): the coin reservation id
@@ -795,7 +833,10 @@ test "coin reservations unmask with the chain's own identifier" {
 
 /// `AccumulatorValue::get_field_id(owner, Balance<T>)` for a runtime type `T`.
 fn balanceFieldId(p: *Ptb, owner: *const Id, t: Ty) Error!Id {
-    const inner_tag = try move_vm.host.typeTag(p.arena, t, .defining);
+    return balanceFieldIdTag(p, owner, try move_vm.host.typeTag(p.arena, t, .defining));
+}
+
+fn balanceFieldIdTag(p: *Ptb, owner: *const Id, inner_tag: *const types.TypeTag) Error!Id {
     const two: types.AccountAddress = .{ .@"0" = framework(2) };
     const bal_args = try p.arena.alloc(types.TypeTag, 1);
     bal_args[0] = inner_tag.*;
@@ -880,16 +921,17 @@ fn checkLinkage(p: *Ptb, linkage: []const [2]Id) Error!void {
     }
 }
 
-fn loadCommand(p: *Ptb, c: *const types.Command) Error!Cmd {
+fn loadCommand(p: *Ptb, c: *const types.Command, ci: usize) Error!Cmd {
+    const linked: ?*Publish = if (p.linked_publish.len > 0) p.linked_publish[ci] else null;
     return switch (c.*) {
         .MoveCall => |*mc| .{ .tag = .call, .call = try loadFunction(p, mc) },
         .MakeMoveVec => |*m| .{ .tag = .make_vec, .ty = if (m[0]) |*ta| try fromInput(p, 0, ta) else null },
         .TransferObjects => .{ .tag = .transfer },
         .SplitCoins => .{ .tag = .split },
         .MergeCoins => .{ .tag = .merge },
-        .Publish => |*x| .{ .tag = .publish, .publish = try loadPublish(p, x[0], x[1]) },
+        .Publish => |*x| .{ .tag = .publish, .publish = linked orelse try loadPublish(p, x[0], x[1]) },
         .Upgrade => |*x| blk: {
-            const pb = try loadPublish(p, x[0], x[1]);
+            const pb = linked orelse try loadPublish(p, x[0], x[1]);
             pb.current = x[2].@"0".@"0";
             pb.digest = try packageDigest(p.arena, x[0], pb.deps);
             break :blk .{ .tag = .upgrade, .publish = pb };
@@ -911,9 +953,11 @@ fn loadPublish(p: *Ptb, modules: []const []const u8, deps: []const types.ObjectI
     const binary = &p.linker.cache.rt.binary;
     const cms = try p.arena.alloc(ff.CompiledModule, modules.len);
     var total: u64 = 0;
+    for (modules) |b| total += b.len;
+    // execution version 5 pays for the serialized bytes before deserializing them
+    if (p.linker.meter != null) try chargePackageLoad(p, total);
     var inits: std.ArrayList([]const u8) = .empty;
     for (modules, cms) |b, *cm| {
-        total += b.len;
         cm.* = switch (try move_format.deserialize(p.arena, b, binary)) {
             .ok => |x| x,
             .err => return p.fail(.VMVerificationOrDeserializationError),
@@ -1010,6 +1054,9 @@ pub fn loadFunction(p: *Ptb, mc: *const types.ProgrammableMoveCall) Error!*Call 
         var ids: std.ArrayList(Id) = .empty;
         for (ty_args) |ta| try addresses(p.arena, ta, &ids);
         for (ids.items) |*id| try checkLinkage(p, (try p.linker.pkg(id)).linkage);
+    } else if (linksFirst(p.cfg)) {
+        // version 5 has no call linkage: the function loads in the unified linkage's VM
+        linked = .{ p.unified, 0 };
     } else {
         // compute_call_linkage is a function of the callee, its visibility and the type
         // arguments' packages (fixed per epoch cache): memoized per that key.
@@ -1027,7 +1074,7 @@ pub fn loadFunction(p: *Ptb, mc: *const types.ProgrammableMoveCall) Error!*Call 
             for (ids.items) |*id| try p.linker.addPackageDepsFirst(&t, id, false, false);
             const lk = try pkgs.resolved(p.arena, &t);
             try checkLinkage(p, lk);
-            try p.linker.cache.memoLink(key.items, lk, t.all.count());
+            try p.linker.cache.memoLink(key.items, lk, t.all.count(), true);
             linked = .{ lk, t.all.count() };
         }
     }
@@ -1038,6 +1085,8 @@ pub fn loadFunction(p: *Ptb, mc: *const types.ProgrammableMoveCall) Error!*Call 
         const want = m.cm.function_handles[fdef.function].type_parameters[i];
         if (!want.isSubset(abilities(ta))) return p.fail(.VMVerificationOrDeserializationError);
     }
+    if (linksFirst(p.cfg)) try resolveFormulas(p, &p.loading_formulas, ty_args);
+    if (!v3) try checkSignatureNodes(p, func, ty_args);
     const params = try move_vm.types.instantiateAll(p.arena, func.module, func.params, ty_args);
     const returns = try move_vm.types.instantiateAll(p.arena, func.module, func.returns, ty_args);
     const call = try p.arena.create(Call);
@@ -1055,6 +1104,76 @@ pub fn loadFunction(p: *Ptb, mc: *const types.ProgrammableMoveCall) Error!*Call 
         .linkage = linkage,
     };
     return call;
+}
+
+/// `type_size_of` in a VM over the unified linkage that has resolved `keys`: an invariant
+/// violation when the size formula cache cannot take the datatypes of `tys`.
+pub fn resolveFormulas(p: *Ptb, keys: *move_vm.interp.FormulaKeys, tys: []const Ty) Error!void {
+    if (tys.len == 0) return;
+    if (p.over_formulas == null) p.over_formulas = move_vm.interp.linksOverFormulaCapacity(p.rt(), p.unified);
+    if (!p.over_formulas.?) return;
+    for (tys) |t| keys.add(p.arena, t) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Full => return p.fail(.VMInvariantViolation),
+        else => return p.diag.unsupported("a type argument's field type does not load"),
+    };
+}
+
+/// `MAX_TYPE_INSTANTIATION_NODES`. The depth limit (256) needs more nodes than this.
+const max_type_nodes: u64 = 128;
+
+/// The node count of `tok` with `ty_args` in place of its type parameters. Version 5 counts the
+/// realized type (`solve_type_size`); version 4 (`Type::subst`) counts the parameter's node too.
+fn instantiatedNodes(tok: ff.Token, ty_args: []const Ty, v5: bool) u64 {
+    var n: u64 = tok.len;
+    for (tok) |t| if (t.tag == .TypeParameter and t.idx < ty_args.len) {
+        n +|= nodeCount(ty_args[t.idx]);
+        if (v5) n -= 1;
+    };
+    return n;
+}
+
+test "the node count of an instantiated signature type, by execution version" {
+    const n = struct {
+        fn f(tag: ff.Tag, arity: u8) ff.Node {
+            return .{ .tag = tag, .arity = arity };
+        }
+    }.f;
+    const u8_ty: Type = .u8;
+    const vec: Type = .{ .vector = &u8_ty };
+    const vec2: Type = .{ .vector = &vec };
+    const args = [_]Ty{ &vec2, &u8_ty };
+    // &S<T0, vector<T0>, T1> with T0 = vector<vector<u8>>, T1 = u8
+    const tok = [_]ff.Node{ n(.Reference, 0), n(.DatatypeInstantiation, 3), n(.TypeParameter, 0), n(.Vector, 0), n(.TypeParameter, 0), .{ .tag = .TypeParameter, .idx = 1 } };
+    // realized: the reference, S, vector and 3 + 3 + 1 nodes of arguments
+    try std.testing.expectEqual(@as(u64, 10), instantiatedNodes(&tok, &args, true));
+    // `Type::subst` enters each of the three parameters before its argument
+    try std.testing.expectEqual(@as(u64, 13), instantiatedNodes(&tok, &args, false));
+    try std.testing.expectEqual(@as(u64, 1), instantiatedNodes(&.{n(.U64, 0)}, &.{}, true));
+}
+
+/// The size limit on a call's instantiated parameter and return types. Version 5: move-vm-runtime
+/// vm.rs `find_function_with_type_limits`, an error at `Location::Module(original_id)` without an
+/// offset (function 0, instruction 0). Version 4: the adapter's `subst_signature`, an error at
+/// `Location::Undefined`.
+fn checkSignatureNodes(p: *Ptb, func: *const move_vm.Function, ty_args: []const Ty) Error!void {
+    const v5 = linksFirst(p.cfg);
+    for ([_][]const ff.Token{ func.params, func.returns }) |toks| for (toks) |tok| {
+        if (instantiatedNodes(tok, ty_args, v5) <= max_type_nodes) continue;
+        if (!v5) return p.fail(.{ .MovePrimitiveRuntimeError = .{ .@"0" = null } });
+        const m = func.module;
+        return p.fail(.{
+            .MovePrimitiveRuntimeError = .{
+                .@"0" = .{
+                    .module = .{ .address = .{ .@"0" = m.pkg.original_id }, .name = .{ .@"0" = m.name } },
+                    .function = 0,
+                    .instruction = 0,
+                    // the callee's package is pinned exactly: its module is the linked one
+                    .function_name = .{ .@"0" = m.cm.identifierAt(m.cm.function_handles[m.cm.function_defs[0].function].name) },
+                },
+            },
+        });
+    };
 }
 
 /// The linker operations of `refineLinkage` for a transaction without Publish/Upgrade, in
@@ -1150,13 +1269,226 @@ fn refineLinkageMemo(p: *Ptb) Error!void {
     }
     p.unified = try pkgs.resolved(a, &t);
     try checkLinkage(p, p.unified);
-    try cache.memoLink(o.key.items, p.unified, 0);
+    try cache.memoLink(o.key.items, p.unified, 0, true);
+}
+
+/// Execution version 5 links the transaction in a pass of its own (linking/translate.rs), before
+/// loading, instead of refining the loaded commands' linkages (`refineLinkage`).
+pub fn linksFirst(cfg: *const protocol.ProtocolConfig) bool {
+    return versions.executionVersion(cfg) >= 5;
+}
+
+/// The tags of `t` and of every type inside it that could be the `T` of a coin reservation.
+fn tagCandidates(arena: Allocator, out: *std.ArrayList(*const types.TypeTag), t: *const types.TypeTag) Allocator.Error!void {
+    switch (t.*) {
+        .@"struct" => |*st| {
+            try out.append(arena, t);
+            for (st.type_args) |*a| try tagCandidates(arena, out, a);
+        },
+        .vector => |e| try tagCandidates(arena, out, e),
+        else => {},
+    }
+}
+
+/// The `T` of the coin reservation `res` (its input reads `FundsWithdrawal(Balance<T>)` once
+/// rewritten, before linking), by the candidates `reservationTypes` tries after loading. Type
+/// inputs that do not resolve are skipped: the command's own linking reports them.
+fn reservationTag(p: *Ptb, srcs: []const ?ObjSource, res: *const Reservation) Error!*const types.TypeTag {
+    const a = p.arena;
+    var cands: std.ArrayList(*const types.TypeTag) = .empty;
+    const sui_tag = try a.create(types.TypeTag);
+    sui_tag.* = .{ .@"struct" = .{ .address = .{ .@"0" = framework(2) }, .module = .{ .@"0" = "sui" }, .name = .{ .@"0" = "SUI" }, .type_args = &.{} } };
+    try cands.append(a, sui_tag);
+    const saved = p.diag.*;
+    for (p.pt.commands) |*c| switch (c.*) {
+        .MoveCall => |*mc| for (mc.type_arguments, 0..) |*ta, i| {
+            const t = resolveInput(p, i, ta) catch |e| switch (e) {
+                error.Fail => continue,
+                else => return e,
+            };
+            try tagCandidates(a, &cands, t);
+        },
+        .MakeMoveVec => |*m| if (m[0]) |*ta| {
+            const t = resolveInput(p, 0, ta) catch |e| switch (e) {
+                error.Fail => continue,
+                else => return e,
+            };
+            try tagCandidates(a, &cands, t);
+        },
+        else => {},
+    };
+    p.diag.* = saved;
+    for (srcs) |src| if (src) |s| {
+        const t = try a.create(types.TypeTag);
+        t.* = .{ .@"struct" = objectTag(a, s.raw) catch continue };
+        try tagCandidates(a, &cands, t);
+    };
+    for (p.accumulator_types) |*t| try cands.append(a, t);
+    for (cands.items) |t| {
+        if (std.mem.eql(u8, &(try balanceFieldIdTag(p, &p.sender, t)), &res.accumulator)) return t;
+    }
+    return p.diag.unsupported("coin reservation of a type the transaction does not name");
+}
+
+/// linking/translate.rs `transaction` (execution version 5), after the pre-translation meter:
+/// one resolution table takes the native packages, every input's type (used or not, in input
+/// order), then each command as it links, then the upgrades' `init` linkages. Every lookup and
+/// contribution pays `translation_per_linkage_entry_charge` as it happens, so a failure keeps
+/// what was charged before it. Then `make_vm` for the unified linkage (mod.rs `execute`): one
+/// that is not closed or has a module cycle is InvalidLinkage, at no command, before loading.
+fn linkTransaction(p: *Ptb, srcs: []const ?ObjSource) Error!void {
+    const a = p.arena;
+    const entry = @max(p.cfg.getOpt("translation_per_linkage_entry_charge") orelse 0, 1);
+    p.linker.meter = p.meter;
+    p.linker.entry_charge = entry;
+    defer p.linker.meter = null;
+
+    var o: LinkOps = .{};
+    var ids: std.ArrayList(Id) = .empty;
+    try o.key.append(a, 0x55);
+    for (p.pt.inputs, 0..) |*in, i| {
+        ids.clearRetainingCapacity();
+        switch (in.*) {
+            .Pure => continue,
+            .Object => |*oa| switch (oa.*) {
+                .Receiving => continue,
+                .ImmOrOwnedObject, .SharedObject => {
+                    if (p.reservations.len > 0) if (p.reservations[i]) |*res| {
+                        try tagAddresses(a, try reservationTag(p, srcs, res), &ids);
+                        try o.typeLinks(a, null, ids.items);
+                        continue;
+                    };
+                    const raw = srcs[i].?.raw;
+                    const view = objects.ObjectView.parse(raw) catch return p.diag.unsupported("input object does not parse");
+                    if (view.is_package) return p.diag.unsupported("package as object input");
+                    const tag: types.TypeTag = .{ .@"struct" = objectTag(a, raw) catch return p.diag.unsupported("accumulator object input") };
+                    try tagAddresses(a, &tag, &ids);
+                },
+            },
+            .FundsWithdrawal => |*f| switch (f.type_arg) {
+                .Balance => |*t| try tagAddresses(a, t, &ids),
+            },
+        }
+        try o.typeLinks(a, null, ids.items);
+    }
+
+    const publishes = for (p.pt.commands) |*c| {
+        if (c.* == .Publish or c.* == .Upgrade) break true;
+    } else false;
+    if (!publishes) {
+        // The contributions of the commands, up to the first that does not link: what is
+        // charged before that failure is charged below, then the failure is reported.
+        var pending: ?Error = null;
+        var at: usize = 0;
+        for (p.pt.commands, 0..) |*c, ci| {
+            linkCommandOps(p, c, ci, &o, &ids) catch |e| {
+                pending = e;
+                at = ci;
+                break;
+            };
+        }
+        const failure = p.diag.*;
+        const cache = p.linker.cache;
+        if (pending == null) if (cache.link_memo.get(o.key.items)) |hit| {
+            const cost = entry *| @as(u64, hit.entries);
+            if (p.meter.remainingGas() >= cost) {
+                try p.deduct(cost, null);
+                p.unified = hit.linkage;
+                return if (hit.links) {} else p.fail(.InvalidLinkage);
+            }
+        };
+        // the charges are counted on a meter of the same balance, for the memo
+        const before = p.meter.remainingGas();
+        var t = try p.linker.withNatives();
+        for (o.ops.items) |*op| applyLinkOp(p, &t, &o, op) catch |e| {
+            if (op.ci) |ci| if (p.diag.fail.command == null) {
+                p.diag.fail.command = ci;
+            };
+            return e;
+        };
+        if (pending) |e| {
+            p.diag.* = failure;
+            if (e == error.Fail and p.diag.fail.command == null) p.diag.fail.command = at;
+            return e;
+        }
+        p.unified = try pkgs.resolved(a, &t);
+        try checkLinkage(p, p.unified);
+        const links = try p.linker.verifyLinkage(p.unified) == null;
+        // unmetered transactions count nothing: their memo entry would undercharge a metered one
+        if (p.meter.charge_enabled) try cache.memoLink(o.key.items, p.unified, @intCast((before - p.meter.remainingGas()) / entry), links);
+        return if (links) {} else p.fail(.InvalidLinkage);
+    }
+
+    var t = try p.linker.withNatives();
+    for (o.ops.items) |*op| try applyLinkOp(p, &t, &o, op);
+    const pubs = try a.alloc(?*Publish, p.pt.commands.len);
+    @memset(pubs, null);
+    const annotate = struct {
+        fn f(q: *Ptb, e: Error, ci: usize) Error {
+            if (e == error.Fail and q.diag.fail.command == null) q.diag.fail.command = ci;
+            return e;
+        }
+    }.f;
+    for (p.pt.commands, pubs, 0..) |*c, *pb, ci| switch (c.*) {
+        .Publish => |*x| {
+            pb.* = loadPublish(p, x[0], x[1]) catch |e| return annotate(p, e, ci);
+            // `init` runs with the publication linkage: its packages pinned exactly
+            if (pb.*.?.has_init) for (pb.*.?.linkage) |*l| p.linker.addAndUnify(&t, &l[1], true) catch |e| return annotate(p, e, ci);
+        },
+        .Upgrade => |*x| {
+            pb.* = loadPublish(p, x[0], x[1]) catch |e| return annotate(p, e, ci);
+            pb.*.?.current = x[2].@"0".@"0";
+        },
+        else => {
+            const from = o.ops.items.len;
+            linkCommandOps(p, c, ci, &o, &ids) catch |e| return annotate(p, e, ci);
+            for (o.ops.items[from..]) |*op| applyLinkOp(p, &t, &o, op) catch |e| return annotate(p, e, ci);
+        },
+    };
+    for (p.pt.commands, pubs, 0..) |*c, pb, ci| if (c.* == .Upgrade)
+        analyzeUpgrade(p, &t, pb.?) catch |e| return annotate(p, e, ci);
+    p.linked_publish = pubs;
+    p.unified = try pkgs.resolved(a, &t);
+    try checkLinkage(p, p.unified);
+    if (try p.linker.verifyLinkage(p.unified) != null) return p.fail(.InvalidLinkage);
+}
+
+fn applyLinkOp(p: *Ptb, t: *pkgs.Table, o: *const LinkOps, op: *const LinkOps.Op) Error!void {
+    if (op.self) return p.linker.addPackageSelfFirst(t, &op.id, true, op.dep_exact);
+    return p.linker.addTypeLinkages(t, o.ids.items[op.lo..op.hi]);
+}
+
+/// linking/translate.rs `command` (type arguments to defining ids, then the callee's package,
+/// module and function) and single_linkage.rs `analyze_command` for a command that publishes
+/// nothing: the linker calls it makes, in order.
+fn linkCommandOps(p: *Ptb, c: *const types.Command, ci: usize, o: *LinkOps, ids: *std.ArrayList(Id)) Error!void {
+    const a = p.arena;
+    ids.clearRetainingCapacity();
+    switch (c.*) {
+        .MoveCall => |*mc| {
+            for (mc.type_arguments, 0..) |*ta, i| try tagAddresses(a, try resolveInput(p, i, ta), ids);
+            const id = mc.package.@"0".@"0";
+            const vpkg = p.linker.cache.load(try p.linker.pkg(&id)) catch return p.diag.unsupported("package does not load");
+            if (vpkg.refused != null) return p.diag.unsupported("package refused by the loader");
+            const m = vpkg.module(mc.module.@"0") orelse return p.fail(.FunctionNotFound);
+            const func = m.functionByName(mc.function.@"0") orelse return p.fail(.FunctionNotFound);
+            try o.selfFirst(a, ci, &id, fdefOf(func).visibility != .Public);
+            try o.typeLinks(a, ci, ids.items);
+        },
+        .MakeMoveVec => |*m| if (m[0]) |*ta| {
+            try tagAddresses(a, try resolveInput(p, 0, ta), ids);
+            try o.typeLinks(a, ci, ids.items);
+        },
+        .TransferObjects, .SplitCoins, .MergeCoins => {},
+        .Publish, .Upgrade => unreachable,
+    }
 }
 
 /// single_linkage.rs `refine_to_single_linkage` (no Publish/Upgrade here).
 fn refineLinkage(p: *Ptb) Error!void {
     // Off: every call keeps its own linkage (run.zig links each call separately).
     if (!p.cfg.feature_flags.enable_unified_linkage) return;
+    std.debug.assert(!linksFirst(p.cfg));
     for (p.cmds.items) |*c| {
         if (c.tag == .publish or c.tag == .upgrade) break;
     } else return refineLinkageMemo(p);
@@ -1241,6 +1573,7 @@ fn analyzeUpgrade(p: *Ptb, t: *pkgs.Table, pb: *const Publish) Error!void {
         return;
     }
     for (pb.linkage) |*l| {
+        try p.linker.chargeLinkage(); // the membership and equality check (version 5)
         if (t.res.get(l[0])) |existing| {
             if (!std.mem.eql(u8, &existing.id, &l[1])) return p.fail(.InvalidLinkage);
             if (p.cfg.feature_flags.harden_linkage_consistency) try p.linker.addAndUnify(t, &l[1], true);

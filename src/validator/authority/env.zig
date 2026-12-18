@@ -24,6 +24,8 @@ pub const Params = struct {
     per_commit_budget_randomness: u64 = 0,
     max_tx_per_checkpoint: u64 = 10_000,
     min_checkpoint_interval_ms: u64 = 0,
+    /// `checkpoint_queue_force_drain_ms` (null before protocol 146).
+    checkpoint_queue_force_drain_ms: ?u64 = null,
     record_additional_state_digest: bool = false,
     commit_rate_window: u32 = 0,
     randomness_state_enabled: bool = false,
@@ -58,6 +60,7 @@ pub const Params = struct {
         p.per_commit_budget_randomness = cfg.max_accumulated_randomness_txn_cost_per_object_in_mysticeti_commit orelse p.per_commit_budget;
         p.max_tx_per_checkpoint = cfg.max_transactions_per_checkpoint orelse 10_000;
         p.min_checkpoint_interval_ms = cfg.min_checkpoint_interval_ms orelse 0;
+        p.checkpoint_queue_force_drain_ms = protocol.derived.checkpointQueueForceDrainMs(cfg);
         p.record_additional_state_digest = ff.record_additional_state_digest_in_prologue;
         p.commit_rate_window = cfg.consensus_commit_rate_estimation_window_size orelse 0;
         p.randomness_state_enabled = ff.random_beacon;

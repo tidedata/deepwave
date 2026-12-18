@@ -581,6 +581,8 @@ const deep_plan: Plan = .{ .exhaustive_cap = 12_000, .samples = 64, .edge = 96, 
 const SuiteWorker = struct {
     ctx: harness.Ctx,
     next: *std.atomic.Value(u64),
+    /// The v147 set (the type instantiation charge) instead of the main one.
+    v147: bool,
     tally: Tally = .{},
     err: ?anyerror = null,
 
@@ -592,7 +594,7 @@ const SuiteWorker = struct {
 
     fn work(w: *SuiteWorker) !void {
         const ctx = &w.ctx;
-        var vec = try conf.loadVectors(ctx);
+        var vec = if (w.v147) (try conf.loadLater(ctx, "v147", 147)) orelse return else try conf.loadVectors(ctx);
         defer vec.deinit(ctx.gpa);
         var cache = interp.LinkCache.init(ctx.gpa);
         defer cache.deinit();
@@ -606,7 +608,7 @@ const SuiteWorker = struct {
             ctx.nextItem();
             const arena = ctx.scratch();
             const c = try Call.parse(arena, line);
-            const item = try std.fmt.bufPrint(&name_buf, "{d}/{s}::{s}", .{ c.id, c.module_name, c.func });
+            const item = try std.fmt.bufPrint(&name_buf, "{s}{d}/{s}::{s}", .{ if (w.v147) "v147/" else "", c.id, c.module_name, c.func });
             if (!ctx.selected(item)) continue;
             const plan = if (n % DEEP_EVERY == 0) deep_plan else light_plan;
             const msg = diffCall(ctx.gpa, vec.rt, &cache, &c, plan, &w.tally, c.id) catch |e| {
@@ -622,6 +624,10 @@ const SuiteWorker = struct {
 };
 
 pub fn runSuite(ctx: *harness.Ctx) !void {
+    for ([_]bool{ false, true }) |v147| try runSet(ctx, v147);
+}
+
+fn runSet(ctx: *harness.Ctx, v147: bool) !void {
     const jobs: usize = @max(1, ctx.opts.jobs);
     var next: std.atomic.Value(u64) = .init(0);
     const workers = try ctx.gpa.alloc(SuiteWorker, jobs);
@@ -632,7 +638,7 @@ pub fn runSuite(ctx: *harness.Ctx) !void {
     defer ctx.gpa.free(threads);
     for (workers, arenas) |*w, *a| {
         a.* = .init(std.heap.page_allocator);
-        w.* = .{ .ctx = ctx.*, .next = &next };
+        w.* = .{ .ctx = ctx.*, .next = &next, .v147 = v147 };
         w.ctx.arena = a;
         w.ctx.stats = .{};
     }

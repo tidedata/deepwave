@@ -216,6 +216,7 @@ const tx_dir = "vectors/grpc-v2-tx";
 const misc_dir = "vectors/grpc-v2-misc";
 
 fn runGrpc(ctx: *harness.Ctx) !void {
+    @import("render_tx.zig").before_186 = true; // sui-node 1.83.1's answers
     const masks_txt = try ctx.corpus.readFileAlloc(ctx.io, rec_dir ++ "/masks.txt", ctx.gpa, .limited(1 << 20));
     defer ctx.gpa.free(masks_txt);
     try ctx.forEachFile(rec_dir, ".rec.zst", masks_txt, runOne);

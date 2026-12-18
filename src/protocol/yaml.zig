@@ -75,7 +75,9 @@ pub const Emitter = struct {
                 }
             },
             .@"struct" => |s| {
-                if (s.is_tuple) {
+                if (T == types.AccountAddr) {
+                    try e.hexKey(val.b);
+                } else if (s.is_tuple) {
                     try e.seqTuple(val);
                 } else {
                     try e.hash(val);
@@ -181,7 +183,7 @@ pub const Emitter = struct {
 
     fn isHashLike(comptime T: type) bool {
         switch (@typeInfo(T)) {
-            .@"struct" => |s| return !s.is_tuple,
+            .@"struct" => |s| return !s.is_tuple and T != types.AccountAddr,
             .@"union" => return false, // payload unions are hashes; decided at runtime in `val`
             .pointer => return T == types.Amendments or T == []const types.AddrPair,
             else => return false,

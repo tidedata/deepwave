@@ -55,6 +55,8 @@ impl GasMeter for RecMeter {
     fn charge_ld_const(&mut self, _: u64) -> PR<()> { Ok(()) }
     #[cfg(feature = "sui_185")]
     fn charge_ld_const(&mut self, _: move_core_types::gas_algebra::GasQuantity<move_core_types::gas_algebra::AbstractMemoryUnit>) -> PR<()> { Ok(()) }
+    #[cfg(feature = "sui_186")]
+    fn charge_type_instantiation(&mut self, _: u64) -> PR<()> { Ok(()) }
     fn charge_ld_const_after_deserialization(&mut self, _: impl ValueView) -> PR<()> { Ok(()) }
     fn charge_copy_loc(&mut self, _: impl ValueView) -> PR<()> { Ok(()) }
     fn charge_move_loc(&mut self, _: impl ValueView) -> PR<()> { Ok(()) }
@@ -205,7 +207,9 @@ impl Env {
             _ => Chain::Mainnet,
         };
         let cfg = ProtocolConfig::get_for_version(ProtocolVersion::new(pv), ch);
-        anyhow::ensure!(cfg.execution_version() == 4, "pv {pv} is not served by the latest executor");
+        // the version `sui_execution::executor` gives the tree's latest cut
+        let latest = if cfg!(feature = "sui_185") { 5 } else { 4 };
+        anyhow::ensure!(cfg.execution_version() == latest, "pv {pv} is not served by the latest executor");
         let natives = sui_move_natives::all_natives(/* silent */ true, &cfg);
         let runtime = MoveRuntime::new(
             NativeFunctions::new(natives).map_err(|e| anyhow!("natives: {e:?}"))?,

@@ -324,6 +324,7 @@ pub fn factsOf(arena: Allocator, st: *ExecStore, rctx: *const runner_mod.EpochCt
     f.display_registry_exists = st.latest(&objectId(0xd)) != null;
     f.address_alias_state_exists = st.latest(&objectId(0xa)) != null;
     f.forwarding_address_registry_exists = st.latest(&objectId(0xfa)) != null;
+    f.freeze_list_exists = st.latest(&objectId(0xcf)) != null;
     if (f.accumulator_root_exists) {
         const id = accumulatorCountId();
         if (st.latest(&id)) |raw| {

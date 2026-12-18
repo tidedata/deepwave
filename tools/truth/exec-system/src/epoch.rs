@@ -16,6 +16,9 @@
 //!     shared, owned, frozen; an event) in `process_system_packages`;
 //!   `new-package-safe-mode`: the same after a wrong-epoch abort (ids continue the counter);
 //!   `upgrade-and-new`: 0x2 upgraded in place (version 2) and the new package in one ChangeEpoch.
+//!   `freeze-list-create`, `freeze-list-create-safe-mode` (feature sui_186, protocol 146 on):
+//!     FreezeListCreate before the ChangeEpoch, over the genesis state without the FreezeList its
+//!     genesis transaction created (`"drop"`); then the same with the wrong-epoch abort.
 //!
 //! One JSON line per case: name, pv, chain, epoch, epoch_start_ms, data, digest, effects, events
 //! (hex or null), base ("genesis": the case runs over the genesis transaction's output objects).
@@ -133,7 +136,7 @@ fn run(cfg: &ProtocolConfig, store: &Store, tx: &Transaction, epoch: u64, epoch_
         sui_types::base_types::SystemObjectVersions::empty(),
         &sui_types::accumulator_root::EmptyUnsettledObjectFunds,
         gas,
-        sui_types::gas::SuiGasStatus::new_unmetered(cfg),
+        crate::unmetered(cfg),
         data.kind().clone(),
         None,
         data.sender(),
@@ -259,7 +262,8 @@ pub fn cmd_epoch_vectors(out: &Path) -> Result<()> {
     let fw_modules: Vec<Vec<u8>> = fw.data.try_as_package().context("0x2 package")?.serialized_module_map().values().cloned().collect();
     let fw_next = fw.version().next();
 
-    let cases: Vec<(&str, Vec<EndOfEpochTransactionKind>)> = vec![
+    #[allow(unused_mut)]
+    let mut cases: Vec<(&str, Vec<EndOfEpochTransactionKind>)> = vec![
         ("advance", vec![change_epoch(1, 1_000, 5_000, 0, vec![])]),
         ("safe-mode-wrong-epoch", vec![change_epoch(5, 1_000, 5_000, 0, vec![])]),
         ("safe-mode-rebate", vec![change_epoch(1, 1_000, 5_000, 1_000_000_000_000, vec![])]),
@@ -277,10 +281,22 @@ pub fn cmd_epoch_vectors(out: &Path) -> Result<()> {
             vec![change_epoch(1, 1_000, 5_000, 0, vec![(fw_next, fw_modules.clone(), vec![ObjectID::from_single_byte(1)]), (start, new_modules.clone(), new_deps.clone())])],
         ),
     ];
+    #[cfg(feature = "sui_186")]
+    if pv >= 146 {
+        cases.push(("freeze-list-create", vec![EndOfEpochTransactionKind::new_freeze_list_create(), change_epoch(1, 1_000, 5_000, 0, vec![])]));
+        cases.push(("freeze-list-create-safe-mode", vec![EndOfEpochTransactionKind::new_freeze_list_create(), change_epoch(5, 1_000, 5_000, 0, vec![])]));
+    }
+    if let Ok(only) = std::env::var("ZUI_EPOCH_ONLY") {
+        cases.retain(|(n, _)| only.split(',').any(|p| n.starts_with(p)));
+    }
     for chain in [Chain::Unknown, Chain::Mainnet] {
         let cfg = ProtocolConfig::get_for_version(ProtocolVersion::new(pv), chain);
-        let store = Store { objects: base.clone() };
         for (name, kinds) in &cases {
+            let mut store = Store { objects: base.clone() };
+            let drop = name.starts_with("freeze-list-create").then(|| ObjectID::from_single_byte(0xcf));
+            if let Some(id) = &drop {
+                store.objects.remove(id).context("genesis FreezeList")?;
+            }
             let tx = VerifiedTransaction::new_end_of_epoch_transaction(kinds.clone()).into_inner();
             let r = run(&cfg, &store, &tx, 0, GENESIS_MS, false)?;
             eprintln!(
@@ -295,7 +311,11 @@ pub fn cmd_epoch_vectors(out: &Path) -> Result<()> {
             if !r.fx.status().is_ok() {
                 bail!("{name}: end of epoch failed");
             }
-            lines.push(line(name, chain, 0, GENESIS_MS, &tx, &r));
+            let mut l = line(name, chain, 0, GENESIS_MS, &tx, &r);
+            if let Some(id) = drop {
+                l["drop"] = hex::encode(id.as_ref()).into();
+            }
+            lines.push(l);
         }
     }
 

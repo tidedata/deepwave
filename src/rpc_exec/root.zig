@@ -14,6 +14,7 @@ pub const remote = @import("remote.zig");
 pub const epoch_env = @import("epoch_env.zig");
 pub const congestion = @import("congestion.zig");
 pub const checks = @import("checks.zig");
+pub const regulation = @import("regulation.zig");
 pub const pkgverify = @import("pkgverify.zig");
 pub const render = @import("render.zig");
 pub const failure = @import("failure.zig");
@@ -44,4 +45,5 @@ pub const EpochEnv = struct {
 test {
     std.testing.refAllDecls(@This());
     _ = live;
+    _ = @import("layoutlimits.zig");
 }

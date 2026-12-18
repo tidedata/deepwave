@@ -277,9 +277,20 @@ pub const Public = struct {
         };
     }
 
+    /// GETs the bucket's `epochs.json` into `out` (cleared first): a JSON array whose entry e is the
+    /// last checkpoint of epoch e. Mysten's buckets carry it; another origin may not (`.missing`).
+    pub fn epochEnds(p: *Public, out: *std.ArrayList(u8)) !Result {
+        return p.requestName("epochs.json", out, false);
+    }
+
     fn requestHttp(p: *Public, seq: u64, out: *std.ArrayList(u8), first_byte: bool) !Result {
+        var nb: [48]u8 = undefined;
+        return p.requestName(std.fmt.bufPrint(&nb, "{d}.binpb.zst", .{seq}) catch unreachable, out, first_byte);
+    }
+
+    fn requestName(p: *Public, name: []const u8, out: *std.ArrayList(u8), first_byte: bool) !Result {
         var url_buf: [256]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "{s}/{d}.binpb.zst", .{ p.base, seq });
+        const url = try std.fmt.bufPrint(&url_buf, "{s}/{s}", .{ p.base, name });
         var hdrs: [1]std.http.Header = undefined;
         var nh: usize = 0;
         if (first_byte) {
@@ -343,7 +354,7 @@ pub const Public = struct {
             else => {
                 _ = p.stats.errors.fetchAdd(1, .monotonic);
                 const body = aw.writer.buffered();
-                std.log.warn("public bucket GET {d}: HTTP {d} {s}", .{ seq, @intFromEnum(res), body[0..@min(body.len, 200)] });
+                std.log.warn("public bucket GET {s}: HTTP {d} {s}", .{ name, @intFromEnum(res), body[0..@min(body.len, 200)] });
                 aw.writer.end = 0;
                 return error.HttpStatus;
             },

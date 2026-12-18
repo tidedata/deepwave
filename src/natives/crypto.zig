@@ -81,6 +81,9 @@ fn EcdsaNatives(comptime is_k1: bool) type {
             const pk = try abi.bytesOf(c.arena, args[1]);
             const s = try abi.bytesOf(c.arena, args[0]);
             if (!c.charge(msgCost(c, per_byte, per_block, msg.len, block))) return c.oog();
+            // v146 `secp256r1_strict_public_keys` (Secp256r1PublicKey::from_bytes_strict): the SEC1
+            // compact encoding (0x05 || x) is no longer a key.
+            if (!is_k1 and c.cfg.feature_flags.secp256r1_strict_public_keys and pk.len != 0 and pk[0] == 0x05) return c.ok1(.{ .bool = false });
             return c.ok1(.{ .bool = E.verifySlices(pk, msg, s, kind) == .valid });
         }
     };
@@ -635,6 +638,7 @@ const BP_NOT_SUPPORTED: u64 = 0;
 const BP_INVALID_PROOF: u64 = 1;
 const BP_INVALID_RANGE: u64 = 2;
 const BP_INVALID_BATCH_SIZE: u64 = 3;
+const BP_INVALID_COMMITMENT: u64 = 6;
 /// rangeproofs.rs `DEFAULT_MAX_TOTAL_BITS` (max_bulletproofs_total_bits unset: before 137).
 const BP_DEFAULT_MAX_TOTAL_BITS: u64 = 512;
 
@@ -661,11 +665,13 @@ pub fn verify_bulletproofs_with_dst_ristretto255(c: *Ctx, _: []const TyArg, args
     const per_bit = c.popt("verify_bulletproofs_ristretto255_cost_per_bit_and_commitment") orelse return Ctx.invariant();
     if (!c.charge(per_bit *| total_bits)) return c.oog();
     // PedersenCommitment(RistrettoPoint::from_trusted_byte_array): 32 bytes that decompress,
-    // else INTERNAL_TYPE_ERROR (the framework only passes Element<ristretto255::G> bytes).
+    // else INVALID_COMMITMENT (1.86.1 execution version 5; the v4 cut keeps INTERNAL_TYPE_ERROR).
     const cs = try c.arena.alloc([32]u8, commitments.len);
     for (commitments, cs) |b, *o| {
-        if (b.len != 32) return Ctx.err(.INTERNAL_TYPE_ERROR, null);
-        if (sig.ristretto255.Ristretto.decode(b[0..32]) == null) return Ctx.err(.INTERNAL_TYPE_ERROR, null);
+        if (b.len != 32 or sig.ristretto255.Ristretto.decode(b[0..32]) == null) {
+            if ((c.cfg.execution_version orelse 0) < 5) return Ctx.err(.INTERNAL_TYPE_ERROR, null);
+            return c.abort(BP_INVALID_COMMITMENT);
+        }
         o.* = b[0..32].*;
     }
     const dst = try abi.bytesOf(c.arena, args[3]);
@@ -801,6 +807,30 @@ test "vdf natives v142: NOT_SUPPORTED on mainnet and testnet before any charge; 
     }
 }
 
+test "secp256r1_verify: the SEC1 compact key encoding stops at v146" {
+    // sui-framework ecdsa_r1_tests.move test_secp256r1_verify_success_with_nonrecoverable_sig and
+    // test_secp256r1_verify_rejects_compact_public_key.
+    var t: NativeTest = .{ .arena_state = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    defer t.arena_state.deinit();
+    const s = try t.hex("209841acabd0fdf6d25fa0948b2f5c6c74f930eede89c6fce59502218a3134a147535921bf0cdf5d1990f6f0b3dadb8c05069ddc531db057d325857ce198a529");
+    const x = "27322b3a891a0a280d6bc1fb2cbb23d28f54906fd6407f5f741f6def5762609a";
+    const cases = [_]struct { v: u64, pk: []const u8, ok: bool }{
+        .{ .v = 145, .pk = "02" ++ x, .ok = true },
+        .{ .v = 145, .pk = "05" ++ x, .ok = true },
+        .{ .v = 146, .pk = "02" ++ x, .ok = true },
+        .{ .v = 146, .pk = "05" ++ x, .ok = false },
+    };
+    var cost: ?u64 = null;
+    for (cases) |k| {
+        var c = try t.ctx(k.v, .mainnet);
+        var args = [_]Value{ s, try t.hex(k.pk), .{ .bytes = "Hello, world!" }, .{ .u8 = KECCAK256 } };
+        const out = try r1.verify(&c, &.{}, &args);
+        try std.testing.expectEqual(k.ok, out.ok.rets[0].bool);
+        // A refused key is charged like any other.
+        if (cost) |want| try std.testing.expectEqual(want, out.ok.cost) else cost = out.ok.cost;
+    }
+}
+
 test "verify_bulletproofs_with_dst_ristretto255 v142: gating, abort order and per-bit gas" {
     var t: NativeTest = .{ .arena_state = std.heap.ArenaAllocator.init(std.testing.allocator) };
     defer t.arena_state.deinit();
@@ -866,13 +896,20 @@ test "verify_bulletproofs_with_dst_ristretto255 v142: gating, abort order and pe
         try std.testing.expectEqual(base, out.abort.cost);
     }
     {
-        const bad = try a.dupe(Value, cs);
+        // Not a point, and a wrong length.
         const ff32: [32]u8 = @splat(0xff);
-        bad[0] = .{ .bytes = &ff32 };
-        var c = try t.ctx(142, .unknown);
-        var args = [_]Value{ proof, .{ .u8 = 32 }, .{ .vector = bad }, dst };
-        const out = try verify_bulletproofs_with_dst_ristretto255(&c, &.{}, &args);
-        try std.testing.expectEqual(abi.StatusCode.INTERNAL_TYPE_ERROR, out.err.status);
+        for ([_][]const u8{ &ff32, ff32[0..31] }) |b| {
+            const bad = try a.dupe(Value, cs);
+            bad[0] = .{ .bytes = b };
+            var args = [_]Value{ proof, .{ .u8 = 32 }, .{ .vector = bad }, dst };
+            var c = try t.ctx(142, .unknown);
+            const old = try verify_bulletproofs_with_dst_ristretto255(&c, &.{}, &args);
+            try std.testing.expectEqual(abi.StatusCode.INTERNAL_TYPE_ERROR, old.err.status);
+            c = try t.ctx(143, .unknown);
+            const out = try verify_bulletproofs_with_dst_ristretto255(&c, &.{}, &args);
+            try std.testing.expectEqual(BP_INVALID_COMMITMENT, out.abort.code);
+            try std.testing.expectEqual(base + per_bit * 256, out.abort.cost);
+        }
     }
 }
 

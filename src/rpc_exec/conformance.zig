@@ -97,6 +97,7 @@ fn loadFetchedPackages(ctx: *harness.Ctx, arena: Allocator, pkgs: *exec.packages
 }
 
 fn run(ctx: *harness.Ctx) !void {
+    serve.render_tx.before_186 = true; // sui-node 1.83.1's answers
     var arena_state: std.heap.ArenaAllocator = .init(ctx.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

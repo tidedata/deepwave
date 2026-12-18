@@ -115,6 +115,72 @@ pub const list_package_versions_request: Msg = .{ .name = "ListPackageVersionsRe
 pub const lookup_name_request: Msg = .{ .name = "LookupNameRequest", .fields = &.{.{ .n = 1, .name = "name", .kind = .string }} };
 pub const reverse_lookup_name_request: Msg = .{ .name = "ReverseLookupNameRequest", .fields = &.{.{ .n = 1, .name = "address", .kind = .string }} };
 
+// ---- StateService ----
+const query_options: Msg = .{ .name = "QueryOptions", .fields = &.{
+    .{ .n = 1, .name = "limit", .kind = .u64 },
+    .{ .n = 2, .name = "after", .kind = .bytes },
+    .{ .n = 3, .name = "before", .kind = .bytes },
+    .{ .n = 4, .name = "ordering", .kind = .u64 },
+} };
+const object_type_filter: Msg = .{ .name = "ObjectTypeFilter", .fields = &.{.{ .n = 1, .name = "object_type", .kind = .string }} };
+const object_literal: Msg = .{ .name = "ObjectLiteral", .fields = &.{
+    .{ .n = 1, .name = "negated", .kind = .u64 },
+    .{ .n = 2, .name = "object_type", .kind = .msg, .sub = &object_type_filter, .as = "predicate" },
+} };
+const object_term: Msg = .{ .name = "ObjectTerm", .fields = &.{.{ .n = 1, .name = "literals", .kind = .msg, .sub = &object_literal }} };
+const object_filter: Msg = .{ .name = "ObjectFilter", .fields = &.{.{ .n = 1, .name = "terms", .kind = .msg, .sub = &object_term }} };
+const name_type_filter: Msg = .{ .name = "DynamicFieldNameTypeFilter", .fields = &.{.{ .n = 1, .name = "name_type", .kind = .string }} };
+const dynamic_field_literal: Msg = .{ .name = "DynamicFieldLiteral", .fields = &.{
+    .{ .n = 1, .name = "negated", .kind = .u64 },
+    .{ .n = 2, .name = "name_type", .kind = .msg, .sub = &name_type_filter, .as = "predicate" },
+    .{ .n = 3, .name = "dynamic_object_field", .kind = .msg, .sub = &dynamic_object_field_filter, .as = "predicate" },
+} };
+const dynamic_object_field_filter: Msg = .{ .name = "DynamicObjectFieldFilter", .fields = &.{} };
+const dynamic_field_term: Msg = .{ .name = "DynamicFieldTerm", .fields = &.{.{ .n = 1, .name = "literals", .kind = .msg, .sub = &dynamic_field_literal }} };
+const dynamic_field_filter: Msg = .{ .name = "DynamicFieldFilter", .fields = &.{.{ .n = 1, .name = "terms", .kind = .msg, .sub = &dynamic_field_term }} };
+pub const get_balance_request: Msg = .{ .name = "GetBalanceRequest", .fields = &.{
+    .{ .n = 1, .name = "owner", .kind = .string },
+    .{ .n = 2, .name = "coin_type", .kind = .string },
+    .{ .n = 3, .name = "at_checkpoint", .kind = .u64 },
+} };
+pub const batch_get_balances_request: Msg = .{ .name = "BatchGetBalancesRequest", .fields = &.{.{ .n = 1, .name = "requests", .kind = .msg, .sub = &get_balance_request }} };
+pub const list_balances_request: Msg = .{ .name = "ListBalancesRequest", .fields = &.{
+    .{ .n = 1, .name = "owner", .kind = .string },
+    .{ .n = 2, .name = "page_size", .kind = .u64 },
+    .{ .n = 3, .name = "page_token", .kind = .bytes },
+    .{ .n = 4, .name = "options", .kind = .msg, .sub = &query_options },
+    .{ .n = 5, .name = "at_checkpoint", .kind = .u64 },
+} };
+pub const list_dynamic_fields_request: Msg = .{ .name = "ListDynamicFieldsRequest", .fields = &.{
+    .{ .n = 1, .name = "parent", .kind = .string },
+    .{ .n = 2, .name = "page_size", .kind = .u64 },
+    .{ .n = 3, .name = "page_token", .kind = .bytes },
+    .{ .n = 4, .name = "read_mask", .kind = .msg, .sub = &field_mask },
+    .{ .n = 5, .name = "filter", .kind = .msg, .sub = &dynamic_field_filter },
+    .{ .n = 6, .name = "options", .kind = .msg, .sub = &query_options },
+    .{ .n = 7, .name = "at_checkpoint", .kind = .u64 },
+} };
+pub const list_owned_objects_request: Msg = .{ .name = "ListOwnedObjectsRequest", .fields = &.{
+    .{ .n = 1, .name = "owner", .kind = .string },
+    .{ .n = 2, .name = "page_size", .kind = .u64 },
+    .{ .n = 3, .name = "page_token", .kind = .bytes },
+    .{ .n = 4, .name = "read_mask", .kind = .msg, .sub = &field_mask },
+    .{ .n = 5, .name = "object_type", .kind = .string },
+    .{ .n = 6, .name = "filter", .kind = .msg, .sub = &object_filter },
+    .{ .n = 7, .name = "options", .kind = .msg, .sub = &query_options },
+    .{ .n = 8, .name = "at_checkpoint", .kind = .u64 },
+    .{ .n = 9, .name = "owner_kind", .kind = .u64 },
+} };
+pub const list_objects_request: Msg = .{ .name = "ListObjectsRequest", .fields = &.{
+    .{ .n = 1, .name = "filter", .kind = .msg, .sub = &object_filter },
+    .{ .n = 2, .name = "read_mask", .kind = .msg, .sub = &field_mask },
+    .{ .n = 3, .name = "options", .kind = .msg, .sub = &query_options },
+    .{ .n = 4, .name = "at_checkpoint", .kind = .u64 },
+    .{ .n = 5, .name = "owner", .kind = .string },
+    .{ .n = 6, .name = "owner_kind", .kind = .u64 },
+} };
+pub const get_coin_info_request: Msg = .{ .name = "GetCoinInfoRequest", .fields = &.{.{ .n = 1, .name = "coin_type", .kind = .string }} };
+
 // ---- SignatureVerificationService (sui-rpc 8c356d6 protos) ----
 const bcs_msg: Msg = .{ .name = "Bcs", .fields = &.{
     .{ .n = 1, .name = "name", .kind = .string },

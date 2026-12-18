@@ -231,6 +231,7 @@ pub const Cursor = struct {
                 };
                 pos_bytes = try proto.Reader.bytesOf(f);
             },
+            10 => space = null, // a state cursor is not valid for ledger history
             9 => {
                 var p: Point = public orelse .{ .cp = 0 };
                 var pr = proto.Reader.init(try proto.Reader.bytesOf(f));
@@ -925,4 +926,12 @@ test "cursor roundtrip" {
     try std.testing.expectEqual(c.kind, d.kind);
     try std.testing.expectEqual(c.pos.tx_seq, d.pos.tx_seq);
     try std.testing.expect(d.public != null);
+}
+
+test "a StateService cursor is not a ledger cursor" {
+    // sui-rpc-cursor CursorToken { kind: ITEM, position: State { checkpoint: 7 } }; a position read
+    // before it loses (prost keeps the last of a oneof)
+    try std.testing.expect(Cursor.decode(&.{ 0x28, 0x01, 0x52, 0x02, 0x08, 0x07 }) == null);
+    try std.testing.expect(Cursor.decode(&.{ 0x28, 0x01, 0x32, 0x02, 0x08, 0x05 }) != null);
+    try std.testing.expect(Cursor.decode(&.{ 0x28, 0x01, 0x32, 0x02, 0x08, 0x05, 0x52, 0x02, 0x08, 0x07 }) == null);
 }

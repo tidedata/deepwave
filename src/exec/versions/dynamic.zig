@@ -938,6 +938,7 @@ const Ctx = struct {
             });
         }
         c.events_taken = evs.len;
+        c.host.rt.events_taken = evs.len;
     }
 
     /// `push_command_results` with the per-command shared object rules.

@@ -1,18 +1,20 @@
-//! sui.rpc.v2 SignatureVerificationService.VerifySignature, as sui-node 1.83.1 answers it.
+//! sui.rpc.v2 SignatureVerificationService.VerifySignature, as sui-node 1.86.1 answers it.
 //!
 //! sui-node does not use fastcrypto here: `sui-rpc-api` `signature_verification_service.rs` parses
 //! the signature with sui-sdk-types (`UserSignature::try_from(proto)`), hashes the message as
 //! sui-sdk-types `Transaction`/`PersonalMessage` signing digests and verifies with sui-crypto's
-//! `UserSignatureVerifier` (sui-rust-sdk 8c356d6). The rules that differ from the consensus path
+//! `UserSignatureVerifier` (sui-rust-sdk e0130f1). The rules that differ from the consensus path
 //! (`sig.user`) and that this file follows:
 //! - Ed25519 is ed25519-dalek `verify_strict` (canonical s, no small-order A or R, R compared as
 //!   bytes), not ZIP-215.
 //! - secp256r1 accepts high-s (p256), secp256k1 rejects it (k256); every ECDSA failure reads
 //!   "signature error".
-//! - zkLogin: no epoch check (max_epoch is only a proof input), no provider list, JWK lookup by
-//!   the exact (iss, kid), mainnet/testnet use only the v1 production key (circuit mode Both
+//! - zkLogin: no provider list, JWK lookup by the exact (iss, kid), mainnet/testnet use only the v1 production key (circuit mode Both
 //!   falls back to v1), the JWK set is the request's `jwks` or else the chain's authenticator
 //!   state (0x7) at the read.
+//! - A signature that may hold a zkLogin one first goes through sui-types: the GenericSignature
+//!   conversion and `verify_user_authenticator_epoch` at the live epoch (1.86; `epochError`).
+//!   Their texts are the whole reason, without the "signature error: " prefix.
 //! - Multisig: committee validity, bitmap and weight checks with sui-crypto's texts.
 //! Every failure is `signature error: <source>` (signature::Error's Display), and the response is
 //! `{ is_valid, reason, address_aliases_checked }`.
@@ -52,6 +54,17 @@ pub const Env = struct {
     /// Live object bytes (BCS `Object`) by id, or null.
     ctx: *anyopaque,
     liveObject: *const fn (ctx: *anyopaque, id: *const [32]u8) ?[]const u8,
+    /// The live epoch and its zkLogin bound. Null: no epoch check (sui-node before 1.86).
+    epochFacts: ?*const fn (ctx: *anyopaque) EpochFacts = null,
+};
+
+pub const EpochFacts = union(enum) {
+    /// `zklogin_max_epoch_upper_bound_delta` of the epoch's protocol config.
+    ok: struct { epoch: u64, max_epoch_delta: ?u64 },
+    /// The live protocol version has no config here.
+    unsupported: u64,
+    /// The system state cannot be read (INTERNAL with this text).
+    err: []const u8,
 };
 
 pub const Reply = union(enum) {
@@ -244,6 +257,15 @@ pub fn handle(arena: Allocator, env: *const Env, body: []const u8) E!Reply {
 
     var v: Verifier = .{ .arena = arena, .env = env };
     if (mayContainZkLogin(user)) {
+        if (env.epochFacts) |facts| switch (facts(env.ctx)) {
+            .ok => |f| if (try epochError(arena, user, f.epoch, f.max_epoch_delta)) |reason| {
+                resp.valid = false;
+                resp.reason = reason;
+                return .{ .ok = try resp.encode(arena) };
+            },
+            .unsupported => |pv| return .{ .err = .{ .code = .internal, .message = try std.fmt.allocPrint(arena, "protocol version {d} is not supported", .{pv}) } },
+            .err => |text| return .{ .err = .{ .code = .internal, .message = text } },
+        };
         if (try v.loadJwks(q.jwks.items)) |bad| return bad;
     }
     if (try v.verifyUser(&digest, user)) |reason| {
@@ -740,6 +762,88 @@ const UserSig = union(enum) {
     zklogin: *ZkAuth,
     passkey: *Passkey,
 };
+
+/// The reason `GenericSignature::try_from(UserSignature)` (a BCS round trip into sui-types) or
+/// `verify_user_authenticator_epoch` rejects a signature that may hold a zkLogin one, or null.
+fn epochError(arena: Allocator, u: UserSig, epoch: u64, max_delta: ?u64) E!?[]const u8 {
+    switch (u) {
+        .zklogin => |z| {
+            if (try zkFromBytes(arena, z)) |f| return try displayFail(arena, f);
+            return zkEpochError(arena, z.max_epoch, epoch, max_delta);
+        },
+        .multisig => |*m| {
+            // `MultiSig::init_and_validate`; the legacy form it then tries cannot parse these bytes
+            if (m.sigs.len > m.members.len or m.sigs.len == 0 or m.bitmap > 0x3ff or !committeeValid(m))
+                return try displayFail(arena, .invalid_input);
+            for (m.sigs) |s| if (s == .zklogin and (try zkFromBytes(arena, s.zklogin)) != null)
+                return "Signature is not valid: Invalid zklogin authenticator bytes";
+            for (m.sigs) |s| if (s == .zklogin) {
+                if (try zkEpochError(arena, s.zklogin.max_epoch, epoch, max_delta)) |r| return r;
+            };
+            return null;
+        },
+        else => return null,
+    }
+}
+
+/// `ZkLoginAuthenticator::verify_user_authenticator_epoch` (sui-types).
+fn zkEpochError(arena: Allocator, max_epoch: u64, epoch: u64, max_delta: ?u64) E!?[]const u8 {
+    if (max_delta) |d| if (max_epoch > epoch +% d)
+        return try std.fmt.allocPrint(arena, "Signature is not valid: ZKLogin max epoch too large {d}, current epoch {d}, max accepted: {d}", .{ max_epoch, epoch, epoch +% d });
+    if (epoch > max_epoch)
+        return try std.fmt.allocPrint(arena, "Signature is not valid: ZKLogin expired at epoch {d}, current epoch {d}", .{ max_epoch, epoch });
+    return null;
+}
+
+/// `ZkLoginAuthenticator::from_bytes` (sui-types) of the authenticator's serialized form.
+fn zkFromBytes(arena: Allocator, z: *const ZkAuth) E!?zk.errors.Fail {
+    const bytes = try zkBcs(arena, z);
+    const scratch = try arena.alloc(u8, zk.zklogin.scratchLen(bytes.len));
+    var out: zk.zklogin.Authenticator = undefined;
+    var fail: zk.errors.Fail = .none;
+    return if (zk.zklogin.Authenticator.parse(bytes, scratch, &out, &fail)) null else fail;
+}
+
+fn displayFail(arena: Allocator, f: zk.errors.Fail) E![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    f.display(&aw.writer) catch return error.OutOfMemory;
+    return aw.written();
+}
+
+/// BCS(ZkLoginAuthenticator), without the flag.
+fn zkBcs(arena: Allocator, z: *const ZkAuth) E![]const u8 {
+    var o: std.ArrayList(u8) = .empty;
+    const W = struct {
+        fn bytes(a: Allocator, out: *std.ArrayList(u8), b: []const u8) E!void {
+            var n = b.len;
+            while (n >= 0x80) : (n >>= 7) try out.append(a, @as(u8, @truncate(n)) | 0x80);
+            try out.append(a, @truncate(n));
+            try out.appendSlice(a, b);
+        }
+        fn field(a: Allocator, out: *std.ArrayList(u8), x: *const [32]u8) E!void {
+            var buf: [80]u8 = undefined;
+            try bytes(a, out, std.fmt.bufPrint(&buf, "{d}", .{std.mem.readInt(u256, x, .big)}) catch unreachable);
+        }
+    };
+    try o.append(arena, 3);
+    for (&z.a) |*x| try W.field(arena, &o, x);
+    try o.append(arena, 3);
+    for (&z.b) |*row| {
+        try o.append(arena, 2);
+        for (row) |*x| try W.field(arena, &o, x);
+    }
+    try o.append(arena, 3);
+    for (&z.c) |*x| try W.field(arena, &o, x);
+    try W.bytes(arena, &o, z.iss_value);
+    try o.append(arena, z.index_mod_4);
+    try W.bytes(arena, &o, z.header);
+    try W.field(arena, &o, &z.seed);
+    var ep: [8]u8 = undefined;
+    std.mem.writeInt(u64, &ep, z.max_epoch, .little);
+    try o.appendSlice(arena, &ep);
+    try W.bytes(arena, &o, try std.mem.concat(arena, u8, &.{ &.{z.simple.scheme}, z.simple.sig, z.simple.pk }));
+    return o.items;
+}
 
 fn mayContainZkLogin(u: UserSig) bool {
     return switch (u) {
@@ -1995,4 +2099,55 @@ test "structured multisig member converts like sui-rpc" {
     const big = [_]u8{ 0x10, 0xf0, 0xa2, 0x04 };
     try std.testing.expectError(error.Parse, p.multisigProto(&big));
     try std.testing.expectEqualStrings("error converting from protobuf: field: bitmap reason: FIELD_INVALID description: out of range integral type conversion attempted", p.err);
+}
+
+test "zkLogin epoch rules and dev keys equal sui-node 1.86.1 (vectors/verifysig-zklogin-1.86.1.txt)" {
+    // tools/truth/rpc-misc `verifysig`: name, chain, live epoch, max-epoch delta, request, response
+    const Ctx = struct {
+        epoch: u64,
+        delta: ?u64,
+        fn none(_: *anyopaque, _: *const [32]u8) ?[]const u8 {
+            return null;
+        }
+        fn facts(ctx: *anyopaque) EpochFacts {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            return .{ .ok = .{ .epoch = c.epoch, .max_epoch_delta = c.delta } };
+        }
+        fn old(_: *anyopaque) EpochFacts {
+            return .{ .unsupported = 148 };
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var n: usize = 0;
+    var last_req: []u8 = &.{};
+    var lines = std.mem.tokenizeScalar(u8, @embedFile("vectors/verifysig-zklogin-1.86.1.txt"), '\n');
+    while (lines.next()) |line| : (n += 1) {
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        const name = cols.next().?;
+        const chain = cols.next().?;
+        const epoch = try std.fmt.parseInt(u64, cols.next().?, 10);
+        const delta_text = cols.next().?;
+        var c: Ctx = .{ .epoch = epoch, .delta = if (delta_text[0] == '-') null else try std.fmt.parseInt(u64, delta_text, 10) };
+        const req_hex = cols.next().?;
+        const req = try a.alloc(u8, req_hex.len / 2);
+        _ = try std.fmt.hexToBytes(req, req_hex);
+        last_req = req;
+        const want_hex = cols.next().?;
+        const want = try a.alloc(u8, want_hex.len / 2);
+        _ = try std.fmt.hexToBytes(want, want_hex);
+        const env: Env = .{ .chain_name = chain, .ctx = &c, .liveObject = Ctx.none, .epochFacts = Ctx.facts };
+        const r = try handle(a, &env, req);
+        std.testing.expectEqualSlices(u8, want, r.ok) catch |e| {
+            std.debug.print("case {s}\n", .{name});
+            return e;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 19), n);
+    var c: Ctx = .{ .epoch = 1, .delta = null };
+    const env: Env = .{ .chain_name = "unknown", .ctx = &c, .liveObject = Ctx.none, .epochFacts = Ctx.old };
+    const r = try handle(a, &env, last_req);
+    try std.testing.expectEqual(h2.Status.internal, r.err.code);
+    try std.testing.expectEqualStrings("protocol version 148 is not supported", r.err.message);
 }

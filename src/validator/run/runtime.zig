@@ -811,6 +811,10 @@ pub const Epoch = struct {
         if (rt.exec.latest(&runner_mod.randomness_id)) |raw| params.randomness_isv = objects.startVersion(raw);
         if (rt.exec.latest(&runner_mod.acc_root_id)) |raw| params.implicit.accumulator_root = objects.startVersion(raw);
         if (rt.exec.latest(&authority.versions.Implicit.fwd_id)) |raw| params.implicit.forwarding_registry = objects.startVersion(raw);
+        params.implicit.clock = 1; // SUI_CLOCK_OBJECT_SHARED_VERSION
+        if (e.cfg.feature_flags.enable_coin_regulation) if (rt.exec.latest(&authority.versions.Implicit.freeze_id)) |raw| {
+            params.implicit.freeze_list = objects.startVersion(raw);
+        };
         if (params.randomness_state_enabled and params.randomness_isv == null) params.randomness_state_enabled = false;
 
         // ---- zkLogin: the JWK map (authenticator state at epoch start when enabled) and env

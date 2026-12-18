@@ -92,8 +92,8 @@ const Framing = struct {
 
     fn statusLine(f: Framing, out: *std.ArrayList(u8), a: Allocator, code: []const u8) !void {
         // Request metrics: a reply that is not gRPC is labelled with its HTTP status (a gRPC
-        // reply set its label before writing the status line).
-        if (obs.current) |t| t.status(obs.httpLabel(std.fmt.parseInt(u16, code[0..3], 10) catch 0), meta.monoNs());
+        // reply reported its head before writing the status line).
+        if (obs.current) |t| if (!t.headed) t.status(obs.httpLabel(std.fmt.parseInt(u16, code[0..3], 10) catch 0), meta.monoNs());
         try out.appendSlice(a, if (f.http10) "HTTP/1.0 " else "HTTP/1.1 ");
         try out.appendSlice(a, code);
         try out.appendSlice(a, "\r\n");
@@ -433,7 +433,9 @@ const Sink = struct {
     path: []const u8 = "",
 
     fn startHeaders(s: *Sink) !void {
-        if (s.track) |t| t.status(obs.grpcLabel(.ok), meta.monoNs());
+        // gRPC-web is counted here (sui-node does not parse its trailers frame); plain gRPC by
+        // its trailers
+        if (s.track) |t| if (s.plain) t.head(meta.monoNs()) else t.status(obs.grpcLabel(.ok), meta.monoNs());
         try s.fr.statusLine(&s.out, s.gpa, "200 OK");
         try hdr(&s.out, s.gpa, "content-type", s.content_type);
         if (s.encoding != .identity) try hdr(&s.out, s.gpa, "grpc-encoding", s.encoding.name());
@@ -451,6 +453,7 @@ const Sink = struct {
     fn trailers(s: *Sink, status: Status, text: []const u8, details: []const u8) !void {
         if (!s.headers_sent) try s.startHeaders();
         if (s.plain) {
+            if (s.track) |t| t.status(obs.grpcLabel(status), meta.monoNs());
             // hyper drops trailers no `trailer` header declares: just the last chunk
             if (!s.fr.http10) try s.out.appendSlice(s.gpa, "0\r\n\r\n");
             return;

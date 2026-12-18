@@ -2,6 +2,8 @@
 //! by Mysten's sui 1.83.1 code (README.md). One subcommand per suite; each writes one
 //! zstd-compressed vector file that a Zig test embeds.
 
+#[cfg(feature = "sui_186")]
+mod coinreg;
 mod common;
 mod denycfg;
 mod signing;
@@ -11,7 +13,7 @@ mod verifier_corpus;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: zui-truth-validity <validity|denycfg|signing|verifier> <out.txt.zst>\n       zui-truth-validity verifier-corpus <packs dir> <out dir>";
+    let usage = "usage: zui-truth-validity <validity|denycfg|signing|verifier|coinreg> <out.txt.zst>\n       zui-truth-validity verifier-corpus <packs dir> <out dir>";
     if let [_, cmd, packs, out] = args.as_slice()
         && cmd == "verifier-corpus"
     {
@@ -25,6 +27,8 @@ fn main() -> anyhow::Result<()> {
         "validity" => validity::run(out),
         "denycfg" => denycfg::run(out),
         "signing" => signing::run(out),
+        #[cfg(feature = "sui_186")]
+        "coinreg" => coinreg::run(out),
         "verifier" => verifier::run(out),
         _ => anyhow::bail!(usage),
     }

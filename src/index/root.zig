@@ -1,20 +1,19 @@
 //! index: the live-state secondary indexes behind sui.rpc.v2 StateService (DROP-IN.md G4), with
-//! the key layouts and orderings of sui-node 1.83.1's embedded `sui-rpc-store`:
+//! the key layouts and orderings of sui-node's embedded `sui-rpc-store`:
 //!
 //! - owner index (`object_by_owner`): per owner `kind(1) || address(32)` a sorted set of
 //!   `bcs(StructTag) || balance_tag(1) || !balance(8 BE)? || object_id(32)` -> version. Kind 0 is
 //!   AddressOwner (ConsensusAddressOwner folds into it), 1 is ObjectOwner (dynamic fields and
-//!   objects sent to an object). Shared and immutable objects are not listed by any method and are
-//!   not kept. Coins carry their balance inverted so the richest coin of a type sorts first.
+//!   objects sent to an object). Shared and immutable objects are not kept: listing them, or all
+//!   objects of a type, needs rows for every object there is. Coins carry their balance inverted so the richest coin of a type sorts first.
 //! - balance index (`balance`): per owner a sorted map `bcs(TypeTag coin type)` -> (coin, address)
 //!   sums: address-owned `Coin<T>` objects add to `coin`, accumulator fields
 //!   (`Field<Key<Balance<T>>, U128>` under 0xacc) add to `address`. A row is created by a non-zero
 //!   change and stays when its sum reaches zero (a coin spent, an address balance drained, whose
-//!   accumulator field is then deleted): ListBalances lists it with balance 0, as sui-node 1.83.1
-//!   lists its merged RocksDB row (sui-rpc-store reader/indexes.rs `balance_iter` has no zero
-//!   filter), until a merge into the oldest run drops it, as sui-node's compaction filter does
-//!   (schema/balance.rs `compact`). So this table, unlike the other two, is not a function of the
-//!   live set alone: an index built from a live set has no zero rows.
+//!   accumulator field is then deleted) until a merge into the oldest run drops it, as sui-node's
+//!   compaction filter does (schema/balance.rs `compact`). Reads leave such rows out (`balance_iter`
+//!   since sui-node 1.86). So this table, unlike the other two, is not a function of the live set
+//!   alone: an index built from a live set has no zero rows.
 //! - coin index (`object_by_type`, restricted to the three wrapper types GetCoinInfo looks up):
 //!   `kind(1) || bcs(TypeTag coin type) || object_id(32)` for CoinMetadata<T> (0),
 //!   TreasuryCap<T> (1), RegulatedCoinMetadata<T> (2); the lowest id wins, as the node's first row.
@@ -36,6 +35,10 @@ pub const feed = @import("feed.zig");
 pub const lsm = @import("lsm.zig");
 pub const bulk = @import("bulk.zig");
 pub const verify = @import("verify.zig");
+pub const window = @import("window.zig");
+pub const cursor = @import("cursor.zig");
+pub const filter = @import("filter.zig");
+pub const moveparse = @import("moveparse.zig");
 
 pub const Kind = enum(u8) { address = 0, object = 1 };
 pub const CoinWrapper = enum(u8) { metadata = 0, treasury = 1, regulated = 2 };
@@ -187,6 +190,8 @@ pub const Index = struct {
     /// Objects inserted and checkpoint changes applied since open (stats).
     inserted: u64 = 0,
     changes: u64 = 0,
+    /// The checkpoints before the current one whose state can still be read (window.zig).
+    window: window.Window = .{},
 
     /// In memory (tests, fixtures).
     pub fn init(gpa: Allocator) !Index {
@@ -204,11 +209,24 @@ pub const Index = struct {
     }
 
     pub fn deinit(ix: *Index) void {
+        ix.window.deinit(ix.gpa);
         ix.db.deinit();
     }
 
-    /// Sets the checkpoint the index reflects (the writer's `checkpoint` and the readers' copy).
+    /// Serves checkpoint-pinned reads from the current checkpoint on (before readers exist).
+    pub fn retain(ix: *Index, cfg: window.Config) void {
+        ix.window.cfg = cfg;
+        ix.window.reset(ix.gpa, ix.checkpoint);
+    }
+
+    /// Sets the checkpoint of an index filled other than by `applyChanges`.
     pub fn setCheckpoint(ix: *Index, seq: ?u64) void {
+        ix.window.reset(ix.gpa, seq);
+        ix.publishCheckpoint(seq);
+    }
+
+    /// The writer's `checkpoint` and the readers' copy.
+    fn publishCheckpoint(ix: *Index, seq: ?u64) void {
         ix.checkpoint = seq;
         ix.live.store(seq orelse std.math.maxInt(u64), .release);
     }
@@ -249,8 +267,10 @@ pub const Index = struct {
         var arena_state = std.heap.ArenaAllocator.init(ix.gpa);
         defer arena_state.deinit();
         const rows = try ix.planChanges(arena_state.allocator(), changes);
+        var step = ix.planWindow(arena_state.allocator(), seq, rows);
+        defer window.Window.finish(ix.gpa, &step);
         ix.lock.lock();
-        const backlog = ix.applyRowsHeld(seq, rows, changes.len) catch |e| {
+        const backlog = ix.applyRowsHeld(seq, rows, changes.len, &step) catch |e| {
             ix.lock.unlock();
             return e;
         };
@@ -269,11 +289,20 @@ pub const Index = struct {
     pub fn applyChangesHeld(ix: *Index, seq: ?u64, changes: []const Change) !bool {
         var arena_state = std.heap.ArenaAllocator.init(ix.gpa);
         defer arena_state.deinit();
-        return ix.applyRowsHeld(seq, try ix.planChanges(arena_state.allocator(), changes), changes.len);
+        const rows = try ix.planChanges(arena_state.allocator(), changes);
+        var step = ix.planWindow(arena_state.allocator(), seq, rows);
+        defer window.Window.finish(ix.gpa, &step);
+        return ix.applyRowsHeld(seq, rows, changes.len, &step);
     }
 
-    /// One planned index row (key and value in the planning arena).
-    pub const Planned = struct { key: []const u8, val: lsm.Val };
+    /// The window's block for `rows`. Without memory for it the window starts over at `seq`.
+    fn planWindow(ix: *const Index, arena: Allocator, seq: ?u64, rows: []const Planned) window.Window.Step {
+        return ix.window.plan(ix.gpa, arena, ix.checkpoint, seq orelse return .{}, rows) catch .{};
+    }
+
+    /// One planned index row (key and value in the planning arena). `was`: the version an owner
+    /// row that goes away had.
+    pub const Planned = struct { key: []const u8, val: lsm.Val, was: u64 = 0 };
 
     /// Test hook: called after each change is planned (the index lock must be free there).
     pub var test_on_plan: ?*const fn (ix: *Index) void = null;
@@ -296,17 +325,26 @@ pub const Index = struct {
         fn emit(ctx: *anyopaque, key: []const u8, val: lsm.Val) anyerror!void {
             const p: *Planner = @ptrCast(@alignCast(ctx));
             // rowsOf allocates keys in the same arena, so they stay valid.
-            try p.rows.append(p.arena, .{ .key = key, .val = val });
+            try p.rows.append(p.arena, .{ .key = key, .val = storedVal(val), .was = val.version() });
         }
     };
 
-    fn applyRowsHeld(ix: *Index, seq: ?u64, rows: []const Planned, n_changes: usize) !bool {
+    /// What the index stores for a row of `rowsOf`: a delete without the version it carries.
+    fn storedVal(v: lsm.Val) lsm.Val {
+        return if (v.op == .del) .del else v;
+    }
+
+    fn applyRowsHeld(ix: *Index, seq: ?u64, rows: []const Planned, n_changes: usize, step: *window.Window.Step) !bool {
+        // a failure below leaves the rows half applied: no older state can be derived from them
+        errdefer ix.window.reset(ix.gpa, null);
         for (rows) |r| try ix.db.apply(r.key, r.val);
         ix.changes += n_changes;
         if (seq) |s| {
-            ix.setCheckpoint(s);
+            ix.publishCheckpoint(s);
+            ix.window.commit(ix.gpa, step, s) catch ix.window.reset(ix.gpa, s);
             return try ix.db.endCheckpoint(s);
         }
+        ix.window.reset(ix.gpa, null);
         return false;
     }
 
@@ -318,12 +356,98 @@ pub const Index = struct {
 
     fn dbEmit(ctx: *anyopaque, key: []const u8, val: lsm.Val) anyerror!void {
         const db: *lsm.Db = @ptrCast(@alignCast(ctx));
-        try db.apply(key, val);
+        try db.apply(key, storedVal(val));
     }
 
     // ------------------------------------------------------------------ reads (hold lock shared)
     // Iterators and their block buffers come from `a` (the request arena); keys they return are
     // valid until their next call.
+
+    /// The rows under `prefix` whose key suffixes lie in `ranges`, in key order or backward,
+    /// seeking over the gaps between ranges (sui-rpc-store `FilteredScan`).
+    pub const Scan = struct {
+        a: Allocator,
+        m: lsm.MergeIter,
+        prefix: []const u8,
+        ranges: filter.Ranges,
+        back: bool,
+        /// Ranges done with.
+        n: usize = 0,
+        primed: bool = false,
+
+        pub const Row = struct { key: []const u8, val: lsm.Val };
+
+        /// The next row (its key suffix, valid until the next call).
+        pub fn next(it: *Scan) !?Row {
+            while (it.n < it.ranges.len) {
+                const r = it.ranges[if (it.back) it.ranges.len - 1 - it.n else it.n];
+                if (!it.primed) {
+                    try it.seek(r);
+                    it.primed = true;
+                }
+                const e = try it.m.next() orelse return null;
+                if (!std.mem.startsWith(u8, e.key, it.prefix)) return null;
+                const k = e.key[it.prefix.len..];
+                if (if (it.back) std.mem.order(u8, k, r.start) != .lt else filter.beforeEnd(k, r.end)) return .{ .key = k, .val = e.val };
+                // Past this range: the first range the row is not past either holds it or is
+                // behind a gap.
+                it.n += 1;
+                while (it.n < it.ranges.len) : (it.n += 1) {
+                    const q = it.ranges[if (it.back) it.ranges.len - 1 - it.n else it.n];
+                    if (it.back) {
+                        if (std.mem.order(u8, k, q.start) == .lt) continue;
+                        if (filter.beforeEnd(k, q.end)) return .{ .key = k, .val = e.val };
+                    } else {
+                        if (!filter.beforeEnd(k, q.end)) continue;
+                        if (std.mem.order(u8, k, q.start) != .lt) return .{ .key = k, .val = e.val };
+                    }
+                    break;
+                }
+                it.primed = false;
+            }
+            return null;
+        }
+
+        fn seek(it: *Scan, r: filter.Range) !void {
+            if (!it.back) return it.m.seek(try std.mem.concat(it.a, u8, &.{ it.prefix, r.start }));
+            const end = if (r.end) |x| try std.mem.concat(it.a, u8, &.{ it.prefix, x }) else try filter.nextPrefix(it.a, it.prefix);
+            try it.m.seekBack(end);
+        }
+    };
+
+    /// `at`: read the state at that checkpoint (`window.readable(at)`); null: the current one.
+    /// `rest`: after so many rows that are not there (any more, or not yet) `next` gives the last of them
+    /// (`Val.empty`).
+    pub const ScanOptions = struct { at: ?u64 = null, back: bool = false, rest: u32 = 0 };
+
+    pub fn scan(ix: *const Index, a: Allocator, prefix: []const u8, ranges: filter.Ranges, o: ScanOptions) !Scan {
+        var m = try ix.db.sources(a, if (o.at) |k| try ix.window.sources(a, k) else &.{});
+        m.rest = o.rest;
+        return .{
+            .a = a,
+            .m = m,
+            .prefix = try a.dupe(u8, prefix),
+            .ranges = ranges,
+            .back = o.back,
+        };
+    }
+
+    /// The key prefix of an owner's rows in the owner table, and in the balance table.
+    pub fn ownedPrefix(kind: Kind, addr: *const [32]u8) [34]u8 {
+        return [1]u8{@intFromEnum(Table.owner)} ++ ownerKey(kind, addr);
+    }
+    pub fn balancePrefix(owner: *const [32]u8) [33]u8 {
+        return [1]u8{@intFromEnum(Table.balance)} ++ owner.*;
+    }
+
+    /// `balance` at a checkpoint.
+    pub fn balanceAt(ix: *const Index, a: Allocator, owner: *const [32]u8, coin_type_bcs: []const u8, at: ?u64) !Bal {
+        const end = try std.mem.concat(a, u8, &.{ coin_type_bcs, &.{0} });
+        var it = try ix.scan(a, &balancePrefix(owner), &.{.{ .start = coin_type_bcs, .end = end }}, .{ .at = at, .rest = 1 });
+        const r = try it.next() orelse return .{};
+        const p = r.val.pair();
+        return .{ .coin = p[0], .address = p[1] };
+    }
 
     pub const Owned = struct {
         m: lsm.MergeIter,
@@ -353,12 +477,13 @@ pub const Index = struct {
         m: lsm.MergeIter,
         prefix: [33]u8,
         pub const Row = struct { key: []const u8, val: Bal };
-        /// The next (BCS coin TypeTag, balance) of the owner; a row whose sum went to zero is
-        /// returned with a zero balance (see the balance table above).
+        /// The next (BCS coin TypeTag, balance) of the owner that does not read as zero.
         pub fn next(it: *Balances) !?Row {
-            const e = try it.m.next() orelse return null;
-            if (!std.mem.startsWith(u8, e.key, &it.prefix)) return null;
-            const p = e.val.pair();
+            const e, const p = while (try it.m.next()) |e| {
+                if (!std.mem.startsWith(u8, e.key, &it.prefix)) return null;
+                const p = e.val.pair();
+                if (p[0] > 0 or p[1] > 0) break .{ e, p };
+            } else return null;
             return .{ .key = e.key[it.prefix.len..], .val = .{ .coin = p[0], .address = p[1] } };
         }
     };
@@ -428,7 +553,7 @@ pub fn rowsOf(arena: Allocator, raw: []const u8, sign: i2, emit: lsm.Emit) anyer
         @memcpy(key[1 + ok.len ..], suffix);
         var ver: [8]u8 = undefined;
         std.mem.writeInt(u64, &ver, mo.version.@"0", .little);
-        try emit.f(emit.ctx, key, if (sign > 0) lsm.Val.put(&ver) else lsm.Val.del);
+        try emit.f(emit.ctx, key, if (sign > 0) lsm.Val.put(&ver) else lsm.Val.delOf(&ver));
     }
 
     // balance index: address-owned coins, and accumulator balances
@@ -587,6 +712,8 @@ test {
     std.testing.refAllDecls(feed);
     std.testing.refAllDecls(feed.Feed);
     std.testing.refAllDecls(Index);
+    _ = @import("statesvc_test.zig");
+    _ = @import("window_test.zig");
     _ = @import("live_test.zig");
     _ = @import("lsm_test.zig");
     _ = @import("bulk_test.zig");

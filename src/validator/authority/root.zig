@@ -92,5 +92,6 @@ test {
     _ = @import("deny_vectors_test.zig");
     _ = @import("validity_vectors_test.zig");
     _ = @import("signing_vectors_test.zig");
+    _ = @import("coinreg_vectors_test.zig");
     _ = @import("pkgverify_test.zig");
 }

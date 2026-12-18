@@ -21,7 +21,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const json = std.json;
 
-const Kind = enum { boolean, uint, enum_, set, option_prim, aliased, gasless, amend, perobject, version, chain, flags };
+const Kind = enum { boolean, uint, enum_, set, option_prim, aliased, gasless, addrset, amend, perobject, version, chain, flags };
 
 const Field = struct {
     name: []const u8,
@@ -143,6 +143,8 @@ fn classify(name: []const u8, ty: []const u8, is_cfg: bool) !Field {
     if (std.mem.eql(u8, ty, "BTreeSet<String>")) return .{ .name = name, .ty = "[]const []const u8", .default = "&.{}", .kind = .set };
     if (std.mem.eql(u8, ty, "Vec<AliasedAddress>")) return .{ .name = name, .ty = "[]const AliasedAddress", .default = "&.{}", .kind = .aliased };
     if (std.mem.eql(u8, ty, "Option<Vec<(String, u64)>>")) return .{ .name = name, .ty = "?[]const GaslessToken", .default = "null", .kind = .gasless };
+    // 1.86 (protocol 146): `#[skip_accessor]`, sorted.
+    if (std.mem.eql(u8, ty, "Option<BTreeSet<AccountAddress>>")) return .{ .name = name, .ty = "?[]const AccountAddr", .default = "null", .kind = .addrset };
     if (std.mem.eql(u8, ty, "Option<Arc<Amendments>>")) return .{ .name = name, .ty = "?Amendments", .default = "null", .kind = .amend };
     if (std.mem.startsWith(u8, ty, "Option<") and ty[ty.len - 1] == '>') {
         const inner = ty[7 .. ty.len - 1];
@@ -197,6 +199,7 @@ fn emitTypes(w: *Io.Writer, flags: []const Field, cfgf: []const Field) !void {
         \\const BinaryFormatLimitsProfile = types.BinaryFormatLimitsProfile;
         \\const AliasedAddress = types.AliasedAddress;
         \\const GaslessToken = types.GaslessToken;
+        \\const AccountAddr = types.AccountAddr;
         \\const Amendments = types.Amendments;
         \\const Chain = types.Chain;
         \\
@@ -360,6 +363,11 @@ fn literal(cx: *Ctx, w: *Io.Writer, f: Field, v: ?json.Value) !void {
                 try zigStr(w, t.array.items[0].string);
                 try w.print(", {d} }},", .{t.array.items[1].integer});
             }
+            try w.writeAll(" }");
+        },
+        .addrset => {
+            try w.writeAll("&.{");
+            for (val.array.items) |a| try w.print(" .{{ .b = h32(\"{s}\") }},", .{a.string});
             try w.writeAll(" }");
         },
         .amend => {

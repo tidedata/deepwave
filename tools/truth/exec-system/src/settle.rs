@@ -249,7 +249,7 @@ fn run_any(ctx: &Ctx, objects: &HashMap<ObjectID, Object>, tx: &Transaction) -> 
         sui_types::base_types::SystemObjectVersions::empty(),
         &sui_types::accumulator_root::EmptyUnsettledObjectFunds,
         data.gas_data().clone(),
-        sui_types::gas::SuiGasStatus::new_unmetered(&ctx.cfg),
+        crate::unmetered(&ctx.cfg),
         data.kind().clone(),
         None,
         data.sender(),

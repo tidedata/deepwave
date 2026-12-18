@@ -434,12 +434,11 @@ test "reads are not blocked while a commit decodes its objects" {
 
 // ---------------------------------------------------------------- balances emptied to zero
 //
-// sui-node 1.83.1 keeps a balance row whose (coin, address) sum went to zero: the merge operator
-// sums it to zero and only the compaction filter removes it later (sui-rpc-store schema/balance.rs
-// `merge`, `compact`); `balance_iter` (reader/indexes.rs) has no zero filter, so ListBalances lists
-// it, rendered by get_balance.rs `render_balance` as `balance: 0` with no coin_balance or
-// address_balance (recorded: `recorded_page`). The owner is the live case of 2026-11-10: all its SUI is an address balance,
-// and its USDC address balance was drained (the settlement then deletes the accumulator field,
+// sui-node 1.86.1 leaves rows that read as zero out of `balance_iter` (reader/balance.rs), so
+// ListBalances answers from what an owner holds whether or not a compaction already dropped the
+// emptied row. Up to 1.85 it listed such a row with `balance: 0` (recorded: `recorded_page`). The
+// owner is the live case of 2026-11-10: all its SUI is an address balance, and its USDC address
+// balance was drained (the settlement then deletes the accumulator field,
 // accumulator_settlement.move).
 
 const owner_ab: [32]u8 = blk: {
@@ -461,13 +460,14 @@ const recorded_page = @embedFile("vectors/listbalances-drained-usdc-sui-node-1.8
 /// The recording's SUI amount; the test's state holds the same, so the whole page compares.
 const recorded_sui: u64 = 647035315152;
 
-/// `recorded_page` back to wire bytes: each entry as field 1, its fields in number order (as prost
-/// writes them), a component only when the JSON has it.
+/// `recorded_page` without its zero rows, back to wire bytes: each entry as field 1, its fields in
+/// number order (as prost writes them), a component only when the JSON has it.
 fn recordedMessage(a: std.mem.Allocator, buf: []u8) ![]const u8 {
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, recorded_page, .{});
     var w = proto.Writer.init(buf);
     for (v.object.get("balances").?.array.items) |b| {
         const o = b.object;
+        if (std.mem.eql(u8, o.get("balance").?.string, "0")) continue;
         const m = try w.begin(1, 128);
         try w.string(1, o.get("coinType").?.string);
         try w.uint(3, try std.fmt.parseInt(u64, o.get("balance").?.string, 10));
@@ -559,7 +559,7 @@ fn wantBalance(w: *proto.Writer, field: u32, coin_type: []const u8, coin_half: u
     try w.end(m);
 }
 
-test "ListBalances lists a coin type emptied to zero with balance 0, as sui-node's uncompacted row" {
+test "ListBalances leaves out a coin type emptied to zero" {
     var e: Env = undefined;
     try e.init();
     defer e.deinit();
@@ -581,41 +581,33 @@ test "ListBalances lists a coin type emptied to zero with balance 0, as sui-node
     const ta = arena_state.allocator();
     const buf = try ta.alloc(u8, 4096);
 
-    // full page: SUI (address balance only), then USDC at 0; no next_page_token. Recorded
-    // (decoded JSON, transcoded back); the derived bytes say the same.
+    // full page: SUI (address balance only); no USDC, no next_page_token
     {
         const rep = try e.call(ta, "ListBalances", try listBalancesBody(ta, &owner_ab, 50, null));
         try testing.expectEqual(@as(u8, 0), rep.status);
         try testing.expectEqualSlices(u8, try recordedMessage(ta, buf), rep.message);
         var w = proto.Writer.init(try ta.alloc(u8, 4096));
         try wantBalance(&w, 1, sui_str, 0, recorded_sui);
-        try wantBalance(&w, 1, usdc_str, 0, 0);
         try testing.expectEqualSlices(u8, w.bytesWritten(), rep.message);
     }
-    // page_size 1: SUI and a token naming USDC (BCS PageToken { owner, coin_type: StructTag })
+    // page_size 1: SUI, and no token: the emptied row is no next row. A token an older server
+    // gave for it still resumes there (BCS PageToken { owner, coin_type: StructTag }).
     const token = owner_ab ++ usdc_tag_bcs;
     {
         const rep = try e.call(ta, "ListBalances", try listBalancesBody(ta, &owner_ab, 1, null));
         try testing.expectEqual(@as(u8, 0), rep.status);
         var w = proto.Writer.init(buf);
         try wantBalance(&w, 1, sui_str, 0, recorded_sui);
-        try w.bytes(2, &token);
         try testing.expectEqualSlices(u8, w.bytesWritten(), rep.message);
     }
-    {
-        const rep = try e.call(ta, "ListBalances", try listBalancesBody(ta, &owner_ab, 1, &token));
+    for ([_][]const u8{
+        try listBalancesBody(ta, &owner_ab, 1, &token),
+        // owner B: the spent coin's type
+        try listBalancesBody(ta, &owner_b, null, null),
+    }) |body| {
+        const rep = try e.call(ta, "ListBalances", body);
         try testing.expectEqual(@as(u8, 0), rep.status);
-        var w = proto.Writer.init(buf);
-        try wantBalance(&w, 1, usdc_str, 0, 0);
-        try testing.expectEqualSlices(u8, w.bytesWritten(), rep.message);
-    }
-    // owner B: the spent coin's type at 0
-    {
-        const rep = try e.call(ta, "ListBalances", try listBalancesBody(ta, &owner_b, null, null));
-        try testing.expectEqual(@as(u8, 0), rep.status);
-        var w = proto.Writer.init(buf);
-        try wantBalance(&w, 1, usdc_str, 0, 0);
-        try testing.expectEqualSlices(u8, w.bytesWritten(), rep.message);
+        try testing.expectEqual(@as(usize, 0), rep.message.len);
     }
     // GetBalance: an emptied type and a never-held type answer alike (unwrap_or_default)
     for ([_][]const u8{ usdc_str, "0x3::never::HELD" }, [_][]const u8{ usdc_str, "0x0000000000000000000000000000000000000000000000000000000000000003::never::HELD" }) |ask, canon| {

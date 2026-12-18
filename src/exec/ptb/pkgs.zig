@@ -17,6 +17,7 @@ const move_vm = @import("move_vm");
 const natives = @import("natives");
 const objects = @import("../objects.zig");
 const packages = @import("../packages.zig");
+const deps_verifier = move_format.verifier.dependencies;
 
 const Allocator = std.mem.Allocator;
 pub const Id = [32]u8;
@@ -56,6 +57,9 @@ pub const Pkg = struct {
     vm: ?*move_vm.Package = null,
     /// `linkageTable` result (amendments applied), memoized for the cache's protocol version.
     amended: ?[]const [2]Id = null,
+    /// The original ids its modules import from, its own included when they import each other
+    /// (`Linker.importsOf`).
+    imports: ?[]const Id = null,
     /// The shared-table entry the metadata slices point into (pinned by the cache); null for a
     /// package the thread parsed itself and for one the running transaction published.
     shared: ?*Shared.Entry = null,
@@ -105,6 +109,8 @@ pub const Cache = struct {
     /// Linkage results by the linker operations that made them (typing.zig: a call's
     /// `compute_call_linkage`, a transaction's unified linkage), for this cache's packages.
     link_memo: std.StringHashMapUnmanaged(LinkMemo) = .empty,
+    /// (importer, dependency) packages of this cache whose imports link (`Linker.verifyLinkage`).
+    linked_pairs: std.AutoHashMapUnmanaged([2]*const Pkg, void) = .empty,
     /// Link contexts by root linkage (the unified linkage of transactions without Publish or
     /// Upgrade): the VM's resolved external calls stay cached across transactions. Each one is
     /// the `ctx` of a `Link`.
@@ -130,7 +136,7 @@ pub const Cache = struct {
     /// only for what no cache pins.
     pub fn held(c: *const Cache) usize {
         return c.arena.queryCapacity() + c.rt.arena_state.queryCapacity() + c.ty_args.bytes() +
-            mapBytes(c.map) + mapBytes(c.objs) + mapBytes(c.tx_pkgs) + mapBytes(c.link_memo) + mapBytes(c.link_ctxs) +
+            mapBytes(c.map) + mapBytes(c.objs) + mapBytes(c.tx_pkgs) + mapBytes(c.link_memo) + mapBytes(c.linked_pairs) + mapBytes(c.link_ctxs) +
             mapBytes(c.rt.by_version) + mapBytes(c.rt.by_original) + c.link_bytes + mapBytes(c.pins) + c.shared_bytes;
     }
 
@@ -172,7 +178,8 @@ pub const Cache = struct {
 
     pub const PackageObject = struct { view: objects.ObjectView, owner: types.Owner, gas_size: u64 };
 
-    pub const LinkMemo = struct { linkage: []const [2]Id, entries: usize };
+    /// `links`: the linkage passed `Linker.verifyLinkage` (execution version 5).
+    pub const LinkMemo = struct { linkage: []const [2]Id, entries: usize, links: bool = true };
 
     pub fn linkCtx(c: *Cache, linkage: []const [2]Id) Allocator.Error!*move_vm.LinkCtx {
         const key = std.mem.sliceAsBytes(linkage);
@@ -185,9 +192,9 @@ pub const Cache = struct {
         return &l.ctx;
     }
 
-    pub fn memoLink(c: *Cache, key: []const u8, linkage: []const [2]Id, entries: usize) Allocator.Error!void {
+    pub fn memoLink(c: *Cache, key: []const u8, linkage: []const [2]Id, entries: usize, links: bool) Allocator.Error!void {
         const a = c.arena.allocator();
-        try c.link_memo.put(c.gpa, try a.dupe(u8, key), .{ .linkage = try a.dupe([2]Id, linkage), .entries = entries });
+        try c.link_memo.put(c.gpa, try a.dupe(u8, key), .{ .linkage = try a.dupe([2]Id, linkage), .entries = entries, .links = links });
     }
 
     /// The package object for `id` as a transaction input (null: the store does not hold it).
@@ -225,6 +232,7 @@ pub const Cache = struct {
         c.* = .{ .gpa = gpa, .arena = .init(gpa), .epoch = epoch, .pv = pv, .chain = chain, .rt = try gpa.create(move_vm.Runtime), .store = store, .ty_args = .init(gpa) };
         const cfg = try protocol.get(pv, chain);
         c.rt.* = move_vm.Runtime.init(gpa, try binaryConfig(cfg));
+        c.rt.setArena(cfg.execution_version, cfg.package_arena_size_in_bytes);
         c.rt.validation = try move_vm.conformance.validation(c.rt.arena_state.allocator(), pv, chain);
         if (keep_across_epochs) c.sys = systemVersions(store, epoch);
         _ = cache_count.fetchAdd(1, .monotonic);
@@ -881,6 +889,7 @@ fn destroy(old: *Cache) void {
     old.objs.deinit(gpa);
     old.tx_pkgs.deinit(gpa);
     old.link_memo.deinit(gpa);
+    old.linked_pairs.deinit(gpa);
     {
         var it = old.link_ctxs.valueIterator();
         while (it.next()) |lc| lc.*.deinit();
@@ -1594,6 +1603,17 @@ pub const Linker = struct {
     diag: *Diag,
     /// `Env.authoritative_packages`: the store holds every package there is.
     authoritative: bool = false,
+    /// `LinkageMeter` (execution version 5): set while the linking pass runs, it pays
+    /// `entry_charge` internal units for each metadata lookup and constraint contribution.
+    /// Null is `UnmeteredLinkageMeter` (and every cut before 5, which charges after loading).
+    meter: ?*move_vm.Meter = null,
+    entry_charge: u64 = 0,
+
+    /// `LinkageMeter::charge_linkage`
+    pub fn chargeLinkage(l: *Linker) Error!void {
+        const m = l.meter orelse return;
+        m.deductGas(l.entry_charge) catch return l.diag.failWith(.InsufficientGas, null);
+    }
 
     /// `get_package` over `CachedPackageStore`: a missing package is not `Ok(None)` (the
     /// InvalidLinkage branch) but a store error, since the VM's `load_packages` answers
@@ -1617,12 +1637,13 @@ pub const Linker = struct {
     }
 
     fn amendedLinkage(l: *Linker, p: *const Pkg) Error![]const [2]Id {
-        const am = l.cfg.include_special_package_amendments orelse return p.linkage;
         // the cache outlives the transaction (and its cfg is the cache's protocol version)
         const keep = l.cache.arena.allocator();
+        const own = if ((l.cfg.execution_version orelse 0) >= 5) try ownVersion(keep, p.linkage, &p.original_id, &p.version_id) else p.linkage;
+        const am = l.cfg.include_special_package_amendments orelse return own;
         for (am) |e| if (std.mem.eql(u8, &e.k, &p.version_id)) {
             var out: std.ArrayList([2]Id) = .empty;
-            try out.appendSlice(keep, p.linkage);
+            try out.appendSlice(keep, own);
             for (e.v) |pair| {
                 for (out.items) |*x| {
                     if (std.mem.eql(u8, &x[0], &pair.k)) {
@@ -1634,10 +1655,11 @@ pub const Linker = struct {
             std.mem.sort([2]Id, out.items, {}, idLess);
             return out.items;
         };
-        return p.linkage;
+        return own;
     }
 
     pub fn addAndUnify(l: *Linker, t: *Table, id: *const Id, exact: bool) Error!void {
+        try l.chargeLinkage();
         const p = try l.pkg(id);
         const c: Constraint = .{ .exact = exact, .version = p.version, .id = p.version_id };
         const gop = try t.res.getOrPut(l.arena, p.original_id);
@@ -1673,6 +1695,7 @@ pub const Linker = struct {
     pub fn addTypeLinkages(l: *Linker, t: *Table, ids: []const Id) Error!void {
         for (ids) |*id| {
             if ((try t.seen.getOrPut(l.arena, id.*)).found_existing) continue;
+            try l.chargeLinkage();
             const p = try l.pkg(id);
             const deps = try l.linkageTable(p);
             try l.addAndUnify(t, &p.version_id, false);
@@ -1695,7 +1718,148 @@ pub const Linker = struct {
         for (deps) |*d| try l.addAndUnify(t, &d[1], dep_exact);
         try l.addAndUnify(t, id, self_exact);
     }
+
+    /// move-vm-runtime linkage.rs `verify_linkage_and_cyclic_checks` over `linkage` (original
+    /// id, version id; sorted): every module a package imports is in the linkage, what it
+    /// imports from it is declared compatibly, and no module depends on itself through any of
+    /// them. Null when it links. The packages are loaded and none is refused, so no package has
+    /// a cycle of its own modules (the JIT stage refuses one).
+    ///
+    /// Whether one package's imports link against one version of another is fixed, so each
+    /// pair is checked once per cache. Modules are searched for a cycle only when the packages
+    /// themselves have one.
+    pub fn verifyLinkage(l: *Linker, linkage: []const [2]Id) Error!?move_format.file_format.StatusCode {
+        const set: LinkedSet = .{ .linkage = linkage, .pkgs = try l.arena.alloc(*Pkg, linkage.len) };
+        for (linkage, set.pkgs) |*e, *p| {
+            p.* = try l.pkg(&e[1]);
+            _ = try l.cache.load(p.*);
+        }
+        const r: deps_verifier.Resolver = .{ .ctx = &set, .find = LinkedSet.find };
+        var decls: deps_verifier.Declarations = .{ .arena = l.arena };
+        for (set.pkgs) |p| for (try l.importsOf(p)) |*addr| {
+            const dep = set.pkgs[set.at(addr) orelse return .MISSING_DEPENDENCY];
+            if (l.cache.linked_pairs.contains(.{ p, dep })) continue;
+            for (p.vm.?.modules) |*m| if (try deps_verifier.verifyModule(&decls, &m.cm, r, addr)) |code| return code;
+            if (!l.ofTransaction(p) and !l.ofTransaction(dep)) try l.cache.linked_pairs.put(l.cache.gpa, .{ p, dep }, {});
+        };
+        if (!try packageCycle(l.arena, &set)) return null;
+        var mods: std.ArrayList(*const move_format.file_format.CompiledModule) = .empty;
+        for (set.pkgs) |p| for (p.vm.?.modules) |*m| try mods.append(l.arena, &m.cm);
+        return deps_verifier.verifyAcyclic(l.arena, mods.items, r);
+    }
+
+    /// Two or more packages of `set` depend on each other. Depth-first, each package once: the
+    /// depth is the number of packages at most, so it keeps its own stack.
+    fn packageCycle(arena: Allocator, set: *const LinkedSet) Allocator.Error!bool {
+        const Frame = struct { at: usize, next: usize = 0 };
+        const state = try arena.alloc(enum { new, visiting, done }, set.pkgs.len);
+        @memset(state, .new);
+        var stack: std.ArrayList(Frame) = .empty;
+        for (0..set.pkgs.len) |root| {
+            if (state[root] != .new) continue;
+            state[root] = .visiting;
+            try stack.append(arena, .{ .at = root });
+            while (stack.items.len > 0) {
+                const f = &stack.items[stack.items.len - 1];
+                const imports = set.pkgs[f.at].imports.?;
+                if (f.next == imports.len) {
+                    state[f.at] = .done;
+                    _ = stack.pop();
+                    continue;
+                }
+                const dep = set.at(&imports[f.next]).?;
+                f.next += 1;
+                if (dep == f.at) continue; // its own modules
+                switch (state[dep]) {
+                    .new => {
+                        state[dep] = .visiting;
+                        try stack.append(arena, .{ .at = dep });
+                    },
+                    .visiting => return true,
+                    .done => {},
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Published or upgraded by the running transaction: gone when it ends.
+    fn ofTransaction(l: *const Linker, p: *const Pkg) bool {
+        return l.cache.tx_pkgs.contains(p.version_id);
+    }
+
+    fn importsOf(l: *Linker, p: *Pkg) Error![]const Id {
+        if (p.imports) |x| return x;
+        var out: std.ArrayList(Id) = .empty;
+        for (p.vm.?.modules) |*m| for (m.cm.module_handles, 0..) |h, hi| {
+            if (hi == m.cm.self_module_handle_idx) continue;
+            const addr = &m.cm.address_identifiers[h.address];
+            for (out.items) |*x| {
+                if (std.mem.eql(u8, x, addr)) break;
+            } else try out.append(l.arena, addr.*);
+        };
+        p.imports = if (l.ofTransaction(p)) out.items else try l.cache.arena.allocator().dupe(Id, out.items);
+        return p.imports.?;
+    }
 };
+
+/// sui-types `into_serialized_move_package`: the package itself is the last entry collected, so it
+/// replaces an older version of itself that an upgrade named as a dependency.
+pub fn ownVersion(arena: Allocator, linkage: []const [2]Id, original: *const Id, version: *const Id) Allocator.Error![]const [2]Id {
+    for (linkage) |*e| {
+        if (std.mem.eql(u8, &e[0], original) and !std.mem.eql(u8, &e[1], version)) break;
+    } else return linkage;
+    var out: std.ArrayList([2]Id) = try .initCapacity(arena, linkage.len);
+    for (linkage) |e| {
+        if (!std.mem.eql(u8, &e[0], original) or std.mem.eql(u8, &e[1], version)) out.appendAssumeCapacity(e);
+    }
+    return out.items;
+}
+
+/// The packages of a linkage (sorted by original id) as `dependencies.Resolver`.
+const LinkedSet = struct {
+    linkage: []const [2]Id,
+    pkgs: []*Pkg,
+
+    fn at(s: *const LinkedSet, original: *const Id) ?usize {
+        return std.sort.binarySearch([2]Id, s.linkage, original, struct {
+            fn order(addr: *const Id, e: [2]Id) std.math.Order {
+                return std.mem.order(u8, addr, &e[0]);
+            }
+        }.order);
+    }
+
+    fn find(ctx: *const anyopaque, addr: *const Id, name: []const u8) ?*const move_format.file_format.CompiledModule {
+        const s: *const LinkedSet = @ptrCast(@alignCast(ctx));
+        const p = s.pkgs[s.at(addr) orelse return null];
+        const m = p.vm.?.module(name) orelse return null;
+        return &m.cm;
+    }
+};
+
+test "packages that depend on each other, at any distance and away from the first one" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const n = 4000;
+    const linkage = try a.alloc([2]Id, n);
+    const set: LinkedSet = .{ .linkage = linkage, .pkgs = try a.alloc(*Pkg, n) };
+    for (linkage, set.pkgs, 0..) |*l, *p, i| {
+        var id: Id = @splat(0);
+        std.mem.writeInt(u32, id[0..4], @intCast(i), .big);
+        l.* = .{ id, id };
+        p.* = try a.create(Pkg);
+        p.*.imports = &.{};
+    }
+    // a chain, each package importing the next one and itself; 100 also imports the last
+    for (set.pkgs[0 .. n - 1], 0..) |p, i| p.imports = try a.dupe(Id, &.{ linkage[i][0], linkage[i + 1][0] });
+    set.pkgs[100].imports = try a.dupe(Id, &.{ linkage[n - 1][0], linkage[101][0] });
+    try std.testing.expect(!try Linker.packageCycle(a, &set));
+    set.pkgs[n - 1].imports = linkage[n - 1][0..1];
+    try std.testing.expect(!try Linker.packageCycle(a, &set)); // its own modules
+    set.pkgs[n - 1].imports = linkage[n - 3][0..1];
+    try std.testing.expect(try Linker.packageCycle(a, &set));
+}
 
 /// `ResolvedLinkage::linkage`: (original, version id) sorted by original id.
 pub fn resolved(arena: Allocator, t: *const Table) Allocator.Error![]const [2]Id {

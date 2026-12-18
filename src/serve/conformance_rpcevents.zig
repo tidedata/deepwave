@@ -47,6 +47,7 @@ pub fn run(ctx: *harness.Ctx) !void {
 /// cases.jsonl) as suite `suite`; items are `<feature>/<case name>`. Suite rpc-proof
 /// (conformance_proof.zig) runs `proof/` through it.
 pub fn runFeatures(ctx: *harness.Ctx, suite: []const u8, feats: []const []const u8) !void {
+    @import("render_tx.zig").before_186 = true; // sui-node 1.83.1's answers
     const gpa = ctx.gpa;
     var keep = std.heap.ArenaAllocator.init(gpa);
     defer keep.deinit();
@@ -588,6 +589,15 @@ fn find(list: []const [2][]const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
+/// 1.86 refuses one subscriber too many as RESOURCE_EXHAUSTED "subscription service is at capacity";
+/// the captures are 1.83.1's (UNAVAILABLE).
+fn wantTrailer(name: []const u8, captured: []const u8, full: bool) []const u8 {
+    if (!full) return captured;
+    if (std.mem.eql(u8, name, "grpc-status") and std.mem.eql(u8, captured, "14")) return "8";
+    if (std.mem.eql(u8, name, "grpc-message") and std.mem.eql(u8, captured, "subscription%20service%20is%20unavailable")) return "subscription%20service%20is%20at%20capacity";
+    return captured;
+}
+
 fn runCase(ctx: *harness.Ctx, w: *World, c: *const Case) !void {
     const a = ctx.scratch();
     w.svc.history = if (c.no_index) null else w.ix;
@@ -612,7 +622,7 @@ fn runCase(ctx: *harness.Ctx, w: *World, c: *const Case) !void {
     var ck = ctx.check(c.item);
     ck.text("http status", c.want.http_status, rep.status);
     if (c.status_only) {
-        for (trailer_names) |n| ck.text(n, find(c.want.trailers, n) orelse find(c.want.headers, n) orelse "", find(rep.trailers.items, n) orelse find(rep.headers.items, n) orelse "");
+        for (trailer_names) |n| ck.text(n, wantTrailer(n, find(c.want.trailers, n) orelse find(c.want.headers, n) orelse "", holder != null), find(rep.trailers.items, n) orelse find(rep.headers.items, n) orelse "");
         _ = ck.finish();
         return;
     }
@@ -646,7 +656,7 @@ fn runCase(ctx: *harness.Ctx, w: *World, c: *const Case) !void {
     }
     // trailers (only for a stream that ended: a subscription the client closed has none)
     if (!c.subscription or find(want_all.items, "grpc-status") != null) for (trailer_names) |n| {
-        const want = find(want_all.items, n) orelse "";
+        const want = wantTrailer(n, find(want_all.items, n) orelse "", holder != null);
         const got = find(got_all.items, n) orelse "";
         ck.text(n, want, got);
     };

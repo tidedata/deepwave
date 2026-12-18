@@ -111,7 +111,7 @@ fn tokLayout(tok: anytype, tys: []const abi.TyArg) ?*const Layout {
         return null;
     const idx = tok[i].idx;
     if (idx >= tys.len) return null;
-    return tys[idx].traversal();
+    return tys[idx].layout;
 }
 const Watch = struct { lo: usize, hi: usize, slot: *LV };
 
@@ -224,9 +224,8 @@ fn call(ctx: *interp.NativeContext, data: ?*const anyopaque, ty_args: []const *c
             .tag = tag,
             .runtime_tag = rtag,
             .layout = layout,
-            .shape = if (layout == null) try layoutLimited(arena, t, Limits.none) else null,
             .annotated = if (keeps) try annotatedLimited(arena, t, lim) else null,
-            .layout_nodes = try typeLayoutNodes(scratch, t),
+            .layout_nodes = try typeLayoutNodes(scratch, t, if (host.ty_cache) |tc| tc.forms() else null),
         };
     }
     const is_df = short == 2 and std.mem.eql(u8, m.name, "dynamic_field");
@@ -250,6 +249,10 @@ fn call(ctx: *interp.NativeContext, data: ?*const anyopaque, ty_args: []const *c
             },
         };
     }
+    // A type over the layout limits: the natives that walk its values get the shape of these.
+    for (tys, ty_args, 0..) |*o, t, i| if (o.layout == null) {
+        o.shape = try argShape(arena, t, @intCast(i), func.params, largs);
+    };
     var nctx = abi.Ctx.init(arena, host.cfg, ctx.gas_budget, &host.tx, &host.rt);
     const out = try f(&nctx, tys, largs);
     switch (out) {
@@ -360,6 +363,84 @@ pub fn conforms(l: *const Layout, v: LV) bool {
     };
 }
 
+/// The layout of `t` as far as the values `vs` of it reach: a datatype none of them holds is an
+/// empty struct, a variant none of them is has no fields. The full layout of a type over the
+/// limits has no bound (each level of structs can multiply it by 32); this one has the size of
+/// the values, and walks them as the full one does.
+pub fn shapeOf(arena: Allocator, t: *const Type, vs: []const *const LV) loader.LoadError!*const Layout {
+    const out = try arena.create(Layout);
+    out.* = switch (t.*) {
+        inline .bool, .u8, .u16, .u32, .u64, .u128, .u256, .address, .signer => |_, tag| @unionInit(Layout, @tagName(tag), {}),
+        .vector => |e| blk: {
+            var n: usize = 0;
+            if (e.* == .vector or e.* == .datatype) for (vs) |v| {
+                if (v.* == .vector) n += v.vector.len;
+            };
+            const items = try arena.alloc(*const LV, n);
+            n = 0;
+            if (items.len > 0) for (vs) |v| if (v.* == .vector) for (v.vector) |*x| {
+                items[n] = x;
+                n += 1;
+            };
+            break :blk .{ .vector = try shapeOf(arena, e, items) };
+        },
+        .datatype => |d| blk: {
+            if (vs.len == 0) {
+                const sl = try arena.create(types_mod.layout.MoveStructLayout);
+                sl.* = .{ .@"0" = &.{} };
+                break :blk .{ .@"struct" = sl };
+            }
+            if (!d.dt.is_enum) {
+                const sl = try arena.create(types_mod.layout.MoveStructLayout);
+                sl.* = .{ .@"0" = try fieldShapes(arena, d, d.dt.fields, null, vs) };
+                break :blk .{ .@"struct" = sl };
+            }
+            const variants = try arena.alloc([]const Layout, d.dt.variants.len);
+            for (d.dt.variants, variants, 0..) |vd, *o, i| {
+                o.* = for (vs) |v| {
+                    if (v.* == .variant and v.variant.tag == i) break try fieldShapes(arena, d, vd.fields, i, vs);
+                } else &.{};
+            }
+            const el = try arena.create(types_mod.layout.MoveEnumLayout);
+            el.* = .{ .@"0" = variants };
+            break :blk .{ .@"enum" = el };
+        },
+        .ref, .mut_ref, .param => return error.BadModule,
+    };
+    return out;
+}
+
+/// The shapes of a struct's fields (or of variant `tag`'s) in the values `vs`.
+fn fieldShapes(arena: Allocator, d: Type.Inst, fields: anytype, tag: ?usize, vs: []const *const LV) loader.LoadError![]const Layout {
+    const out = try arena.alloc(Layout, fields.len);
+    const items = try arena.alloc(*const LV, vs.len);
+    for (fields, out, 0..) |fd, *o, i| {
+        var n: usize = 0;
+        for (vs) |v| {
+            const fs: []const LV = if (tag) |k| (if (v.* == .variant and v.variant.tag == k) v.variant.fields else &.{}) else if (v.* == .@"struct") v.@"struct" else &.{};
+            if (i >= fs.len) continue;
+            items[n] = &fs[i];
+            n += 1;
+        }
+        o.* = (try shapeOf(arena, try vm_types.instantiate(arena, d.dt.module, fd.signature, d.args), items[0..n])).*;
+    }
+    return out;
+}
+
+/// `shapeOf` over the arguments of type `T`, `vector<T>` or a reference to either, for type
+/// argument `idx` (no native nests a type parameter deeper and walks its values).
+fn argShape(arena: Allocator, t: *const Type, idx: u16, params: []const loader.Token, largs: []const LV) loader.LoadError!*const Layout {
+    var vs: std.ArrayList(*const LV) = .empty;
+    for (params, largs) |tok, *lv| {
+        const in = if (tok[0].tag == .Reference or tok[0].tag == .MutableReference) tok[1..] else tok;
+        const last = in[in.len - 1];
+        if (last.tag != .TypeParameter or last.idx != idx) continue;
+        if (in.len == 1) try vs.append(arena, lv);
+        if (in.len == 2 and in[0].tag == .Vector and lv.* == .vector) for (lv.vector) |*x| try vs.append(arena, x);
+    }
+    return shapeOf(arena, t, vs.items);
+}
+
 fn isPrimLayout(l: *const Layout) bool {
     return switch (l.*) {
         .bool, .u8, .u16, .u32, .u64, .u128, .u256, .address => true,
@@ -428,17 +509,17 @@ const ResultTyping = union(enum) {
 /// values, the slot behind a returned reference) against their declared types.
 fn resultTyping(scratch: Allocator, m: *loader.Module, func: *const loader.Function, tys: []const abi.TyArg, ty_args: []const *const Type, params: []const *const Type, largs: []const LV, writes_back: bool, out: abi.Outcome) loader.LoadError!ResultTyping {
     const of = struct {
-        fn layout(a: Allocator, tok: anytype, tys_: []const abi.TyArg, t: *const Type) Allocator.Error!*const Layout {
+        fn layout(a: Allocator, tok: anytype, tys_: []const abi.TyArg, t: *const Type, v: *const LV) loader.LoadError!*const Layout {
             if (tokLayout(tok, tys_)) |l| return l;
             const inner: *const Type = switch (t.*) {
                 .ref, .mut_ref => |i| i,
                 else => t,
             };
-            return (try layoutLimited(a, inner, Limits.none)).?;
+            return shapeOf(a, inner, &.{v});
         }
     };
     if (writes_back) for (params, largs, func.params) |p, lv, tok| {
-        if (p.* == .mut_ref and !conforms(try of.layout(scratch, tok, tys, p), lv)) return .unknown;
+        if (p.* == .mut_ref and !conforms(try of.layout(scratch, tok, tys, p, &lv), lv)) return .unknown;
     };
     const o = switch (out) {
         .ok => |o| o,
@@ -447,13 +528,13 @@ fn resultTyping(scratch: Allocator, m: *loader.Module, func: *const loader.Funct
     if (o.ref) |slot| {
         if (func.returns.len != 1) return .typed;
         const rty = try vm_types.instantiate(scratch, m, func.returns[0], ty_args);
-        return if (conforms(try of.layout(scratch, func.returns[0], tys, rty), slot.*)) .typed else .unknown;
+        return if (conforms(try of.layout(scratch, func.returns[0], tys, rty, slot), slot.*)) .typed else .unknown;
     }
     if (o.rets.len != func.returns.len) return .typed;
     var as_is: ?*const Layout = null;
     for (func.returns, o.rets, 0..) |tok, lv, i| {
         const rt = try vm_types.instantiate(scratch, m, tok, ty_args);
-        const declared = try of.layout(scratch, tok, tys, rt);
+        const declared = try of.layout(scratch, tok, tys, rt, &lv);
         if (i == 0) if (o.actual) |actual| {
             // the native built the value with `actual`: Rust's serializer decides
             if (!conforms(actual, lv)) return .unknown;
@@ -557,12 +638,15 @@ fn writeThrough(heap: value.Heap, r: Value, v: Value) void {
 }
 
 /// Native type arguments by type: the type tags (defining and original ids), the layout under
-/// the call's limits (or its shape), and the annotated layout. A key is the type's structure
+/// the call's limits, and the annotated layout. A key is the type's structure
 /// (datatypes by pointer, stable while the runtime that loaded them lives) and the limits; the
 /// owner drops the cache with that runtime. Natives only read what a type argument points to.
 pub const TyArgCache = struct {
     arena: std.heap.ArenaAllocator,
     map: std.StringHashMapUnmanaged(abi.TyArg) = .empty,
+    /// Node count forms of the datatypes met so far. A type argument can hold every datatype of a
+    /// linkage: they are resolved once, not once per type argument or native call.
+    node_forms: NodeForms = .{ .arena = undefined },
 
     pub fn init(gpa: Allocator) TyArgCache {
         return .{ .arena = .init(gpa) };
@@ -576,14 +660,22 @@ pub const TyArgCache = struct {
         return c.arena.queryCapacity();
     }
 
+    fn forms(c: *TyArgCache) *NodeForms {
+        c.node_forms.arena = c.arena.allocator();
+        return &c.node_forms;
+    }
+
     /// The cached type argument for `t` (computed on a miss); null for a type with no key
-    /// (references, parameters, or a key over 512 bytes).
+    /// (references, parameters, or more nodes than a type can have).
     pub fn get(c: *TyArgCache, t: *const Type, lim: Limits) Allocator.Error!?abi.TyArg {
-        var buf: [512]u8 = undefined;
+        // the limits, then at most 10 bytes a node (MAX_TYPE_INSTANTIATION_NODES): without the
+        // cache a native call in a loop builds the layouts again each time, in memory the
+        // transaction keeps
+        var buf: [2 * @sizeOf(u64) + 2 + 128 * 10]u8 = undefined;
         var w: KeyWriter = .{ .buf = &buf };
         w.put(std.mem.asBytes(&lim.max_depth));
         w.put(std.mem.asBytes(&lim.max_nodes));
-        w.put(&.{@intFromBool(lim.legacy)});
+        w.put(&.{ @intFromBool(lim.legacy), @intFromEnum(lim.field) });
         if (!w.ty(t) or w.over) return null;
         const key = buf[0..w.len];
         if (c.map.get(key)) |hit| return hit;
@@ -593,9 +685,12 @@ pub const TyArgCache = struct {
             .tag = try typeTag(a, t, .defining),
             .runtime_tag = try typeTag(a, t, .original),
             .layout = layout,
-            .shape = if (layout == null) try layoutLimited(a, t, Limits.none) else null,
             .annotated = try annotatedLimited(a, t, lim),
-            .layout_nodes = try typeLayoutNodes(a, t),
+            .layout_nodes = blk: {
+                var scratch = std.heap.ArenaAllocator.init(c.arena.child_allocator);
+                defer scratch.deinit();
+                break :blk try typeLayoutNodes(scratch.allocator(), t, c.forms());
+            },
         };
         try c.map.put(a, try a.dupe(u8, key), v);
         return v;
@@ -968,10 +1063,20 @@ pub const Limits = struct {
     /// before each node is counted (max + 1 nodes pass), variants do not count, and the depth
     /// limit is VALUE_DEPTH_MAX (128) checked before descending.
     legacy: bool = false,
+    /// The limit on each field's type once the arguments are substituted.
+    field: FieldRule = .none,
+
+    /// MAX_TYPE_INSTANTIATION_NODES (128) on a substituted field type. Version 5
+    /// (`substitute_field_type`) counts the nodes of the realized type, version 4
+    /// (`TypeSubst::subst`) also the type parameter each argument replaces. (The depth limit,
+    /// 256, cannot trip first.)
+    pub const FieldRule = enum(u8) { none, v4, v5 };
+
     pub const none: Limits = .{ .max_depth = std.math.maxInt(u64), .max_nodes = std.math.maxInt(u64) };
     pub fn of(cfg: interp.ExecConfig) Limits {
         if (cfg.rules.legacy_layout_count) return .{ .max_depth = 128, .max_nodes = cfg.max_type_nodes, .legacy = true };
-        return .{ .max_depth = cfg.max_value_depth orelse 128, .max_nodes = cfg.max_type_nodes };
+        const field: FieldRule = if (cfg.rules.execution_version >= 5) .v5 else if (cfg.rules.execution_version == 4) .v4 else .none;
+        return .{ .max_depth = cfg.max_value_depth orelse 128, .max_nodes = cfg.max_type_nodes, .field = field };
     }
 };
 
@@ -1028,12 +1133,13 @@ fn layoutImpl(arena: Allocator, t: *const Type, z: *TypeSize) LayoutError!*const
         .vector => |e| .{ .vector = try layoutImpl(arena, e, z) },
         .datatype => |d| blk: {
             try z.check();
+            var fl: FieldLimit = .{ .rule = z.lim.field, .args = d.args };
             if (d.dt.is_enum) {
                 const vs = try arena.alloc([]const Layout, d.dt.variants.len);
                 for (d.dt.variants, vs) |vd, *o| {
                     try z.incrNodes();
                     const fs = try arena.alloc(Layout, vd.fields.len);
-                    for (vd.fields, fs) |fd, *fo| fo.* = (try layoutImpl(arena, try fieldType(arena, d, fd.signature), z)).*;
+                    for (vd.fields, fs) |fd, *fo| fo.* = (try layoutImpl(arena, try fieldType(arena, d, fd.signature, &fl), z)).*;
                     o.* = fs;
                 }
                 try z.check();
@@ -1042,7 +1148,7 @@ fn layoutImpl(arena: Allocator, t: *const Type, z: *TypeSize) LayoutError!*const
                 break :blk .{ .@"enum" = el };
             }
             const fs = try arena.alloc(Layout, d.dt.fields.len);
-            for (d.dt.fields, fs) |fd, *fo| fo.* = (try layoutImpl(arena, try fieldType(arena, d, fd.signature), z)).*;
+            for (d.dt.fields, fs) |fd, *fo| fo.* = (try layoutImpl(arena, try fieldType(arena, d, fd.signature, &fl), z)).*;
             try z.check();
             const sl = try arena.create(types_mod.layout.MoveStructLayout);
             sl.* = .{ .@"0" = fs };
@@ -1089,6 +1195,7 @@ fn annotatedImpl(arena: Allocator, t: *const Type, z: *TypeSize) LayoutError!ALa
         },
         .datatype => |d| blk: {
             try z.check();
+            var fl: FieldLimit = .{ .rule = z.lim.field, .args = d.args };
             const tag = (try typeTag(arena, t, .defining)).@"struct";
             const cm = d.dt.module.cm;
             if (d.dt.is_enum) {
@@ -1096,7 +1203,7 @@ fn annotatedImpl(arena: Allocator, t: *const Type, z: *TypeSize) LayoutError!ALa
                 for (d.dt.variants, vs, 0..) |vd, *o, vi| {
                     try z.incrNodes();
                     const fs = try arena.alloc(abi.objrt.AField, vd.fields.len);
-                    for (vd.fields, fs) |fd, *fo| fo.* = .{ .name = .{ .@"0" = cm.identifiers[fd.name] }, .layout = try annotatedImpl(arena, try fieldType(arena, d, fd.signature), z) };
+                    for (vd.fields, fs) |fd, *fo| fo.* = .{ .name = .{ .@"0" = cm.identifiers[fd.name] }, .layout = try annotatedImpl(arena, try fieldType(arena, d, fd.signature, &fl), z) };
                     o.* = .{ .key = .{ .name = .{ .@"0" = cm.identifiers[vd.variant_name] }, .tag = @intCast(vi) }, .fields = fs };
                 }
                 // Rust keys variants by (name, tag) in a BTreeMap: name order.
@@ -1107,7 +1214,7 @@ fn annotatedImpl(arena: Allocator, t: *const Type, z: *TypeSize) LayoutError!ALa
                 break :blk .{ .@"enum" = e };
             }
             const fs = try arena.alloc(abi.objrt.AField, d.dt.fields.len);
-            for (d.dt.fields, fs) |fd, *fo| fo.* = .{ .name = .{ .@"0" = cm.identifiers[fd.name] }, .layout = try annotatedImpl(arena, try fieldType(arena, d, fd.signature), z) };
+            for (d.dt.fields, fs) |fd, *fo| fo.* = .{ .name = .{ .@"0" = cm.identifiers[fd.name] }, .layout = try annotatedImpl(arena, try fieldType(arena, d, fd.signature, &fl), z) };
             try z.check();
             const st = try arena.create(abi.objrt.AStruct);
             st.* = .{ .type_ = tag, .fields = fs };
@@ -1128,7 +1235,45 @@ fn variantLess(_: void, a: abi.objrt.AVariant, b: abi.objrt.AVariant) bool {
     };
 }
 
-fn fieldType(arena: Allocator, d: Type.Inst, tok: loader.Token) LayoutError!*const Type {
+/// `Limits.FieldRule` for the fields of one datatype instantiation. Without arguments a field
+/// type is the token the JIT already limited.
+const FieldLimit = struct {
+    rule: Limits.FieldRule,
+    args: []const *const Type,
+    sizes: [32]u64 = undefined,
+    sized: bool = false,
+
+    const MAX_NODES = 128;
+
+    fn check(l: *FieldLimit, tok: loader.Token) error{Limit}!void {
+        if (l.rule == .none or l.args.len == 0) return;
+        var nodes: u64 = tok.len;
+        for (tok) |n| if (n.tag == .TypeParameter and n.idx < l.args.len) {
+            if (!l.sized) {
+                for (l.args[0..@min(l.args.len, l.sizes.len)], l.sizes[0..@min(l.args.len, l.sizes.len)]) |a, *o| o.* = typeNodes(a);
+                l.sized = true;
+            }
+            nodes +|= if (n.idx < l.sizes.len) l.sizes[n.idx] else typeNodes(l.args[n.idx]);
+            if (l.rule == .v5) nodes -= 1;
+        };
+        if (nodes > MAX_NODES) return error.Limit;
+    }
+};
+
+fn typeNodes(t: *const Type) u64 {
+    return switch (t.*) {
+        .vector, .ref, .mut_ref => |e| 1 +| typeNodes(e),
+        .datatype => |d| blk: {
+            var n: u64 = 1;
+            for (d.args) |a| n +|= typeNodes(a);
+            break :blk n;
+        },
+        else => 1,
+    };
+}
+
+fn fieldType(arena: Allocator, d: Type.Inst, tok: loader.Token, lim: *FieldLimit) LayoutError!*const Type {
+    try lim.check(tok);
     return vm_types.instantiate(arena, d.dt.module, tok, d.args) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.Limit,
@@ -1436,7 +1581,7 @@ fn fastToBytes(ctx: *interp.NativeContext, _: ?*const anyopaque, ty_args: []cons
     var c = try gasCtx(ctx);
     const t = ty_args[0];
     const scratch = ctx.scratch();
-    if (!c.chargeLayoutNodes(try typeLayoutNodes(scratch, t))) return oog(&c);
+    if (!c.chargeLayoutNodes(try typeLayoutNodes(scratch, t, null))) return oog(&c);
     var z: TypeSize = .{ .lim = Limits.of(ctx.session.cfg) };
     layoutFits(scratch, t, &z) catch |e| switch (e) {
         error.Limit => {
@@ -1457,66 +1602,174 @@ fn fastToBytes(ctx: *interp.NativeContext, _: ?*const anyopaque, ty_args: []cons
 
 /// Expanded runtime layout node count (`VMDispatchTables::type_size_of(ty).layout_size`):
 /// primitive = 1, vector/ref = 1 + inner, struct = 1 + sum(fields), enum = 1 + sum(1 + sum(variant_fields)).
-/// Computes through datatype signatures using argument counts (linear in type AST + datatype DAG,
-/// avoiding exponential instantiation blowup on nested generic types).
-pub fn typeLayoutNodes(arena: Allocator, t: *const Type) Allocator.Error!u64 {
-    return switch (t.*) {
-        .bool, .u8, .u16, .u32, .u64, .u128, .u256, .address, .signer => 1,
-        .vector, .ref, .mut_ref => |e| 1 +| try typeLayoutNodes(arena, e),
-        .datatype => |d| blk: {
-            const arg_counts = try arena.alloc(u64, d.args.len);
-            for (d.args, arg_counts) |a, *o| o.* = try typeLayoutNodes(arena, a);
-            break :blk try datatypeLayoutNodes(arena, d.dt, arg_counts);
+/// Computes through datatype signatures using argument counts. The walk visits a datatype once
+/// per use, which nested structs multiply without bound: past WALK_VISITS the count comes from
+/// the per-datatype linear forms, as in Rust (`forms`: those known already, null: none kept).
+fn typeLayoutNodes(arena: Allocator, t: *const Type, forms: ?*NodeForms) Allocator.Error!u64 {
+    var w: NodeWalk = .{ .arena = arena };
+    return w.ty(t) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Many => {
+            var f: NodeForms = .{ .arena = arena };
+            return (forms orelse &f).ty(t);
         },
-        .param => 1,
     };
 }
 
-fn datatypeLayoutNodes(arena: Allocator, dt: *const loader.Datatype, arg_counts: []const u64) Allocator.Error!u64 {
-    var acc: u64 = 1;
-    if (dt.is_enum) {
-        for (dt.variants) |vd| {
-            acc +|= 1;
-            for (vd.fields) |fd| {
+const NodeWalk = struct {
+    arena: Allocator,
+    left: u32 = WALK_VISITS,
+
+    const WALK_VISITS = 1024;
+    const Error = Allocator.Error || error{Many};
+
+    fn ty(w: *NodeWalk, t: *const Type) Error!u64 {
+        return switch (t.*) {
+            .bool, .u8, .u16, .u32, .u64, .u128, .u256, .address, .signer => 1,
+            .vector, .ref, .mut_ref => |e| 1 +| try w.ty(e),
+            .datatype => |d| blk: {
+                const arg_counts = try w.arena.alloc(u64, d.args.len);
+                for (d.args, arg_counts) |a, *o| o.* = try w.ty(a);
+                break :blk try w.datatype(d.dt, arg_counts);
+            },
+            .param => 1,
+        };
+    }
+
+    fn datatype(w: *NodeWalk, dt: *const loader.Datatype, arg_counts: []const u64) Error!u64 {
+        var acc: u64 = 1;
+        if (dt.is_enum) {
+            for (dt.variants) |vd| {
+                acc +|= 1;
+                for (vd.fields) |fd| {
+                    var i: usize = 0;
+                    acc +|= try w.token(dt.module, fd.signature, &i, arg_counts);
+                }
+            }
+        } else {
+            for (dt.fields) |fd| {
                 var i: usize = 0;
-                acc +|= try tokenLayoutNodes(arena, dt.module, fd.signature, &i, arg_counts);
+                acc +|= try w.token(dt.module, fd.signature, &i, arg_counts);
             }
         }
-    } else {
-        for (dt.fields) |fd| {
-            var i: usize = 0;
-            acc +|= try tokenLayoutNodes(arena, dt.module, fd.signature, &i, arg_counts);
+        return acc;
+    }
+
+    fn token(w: *NodeWalk, m: *loader.Module, tok: loader.Token, i: *usize, arg_counts: []const u64) Error!u64 {
+        if (w.left == 0) return error.Many;
+        w.left -= 1;
+        const n = tok[i.*];
+        i.* += 1;
+        if (loader.primType(n.tag) != null) return 1;
+        return switch (n.tag) {
+            .TypeParameter => if (n.idx < arg_counts.len) arg_counts[n.idx] else 1,
+            .Vector, .Reference, .MutableReference => 1 +| try w.token(m, tok, i, arg_counts),
+            .Datatype, .DatatypeInstantiation => blk: {
+                const dt = m.datatype(n.idx) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return 1,
+                };
+                const sub = try w.arena.alloc(u64, if (n.tag == .Datatype) 0 else n.arity);
+                for (sub) |*s| s.* = try w.token(m, tok, i, arg_counts);
+                break :blk try w.datatype(dt, sub);
+            },
+            else => 1,
+        };
+    }
+};
+
+/// type_size_formulae.rs `LinearForm` of `layout_size`, per datatype: `[0]` the constant, `[1 + k]`
+/// the coefficient of parameter `k`. `resolve` is `resolve_size_formulas`: dependencies first, on
+/// a stack of its own (the datatypes can nest deeper than the thread's stack).
+const NodeForms = struct {
+    arena: Allocator,
+    forms: std.AutoHashMapUnmanaged(*const loader.Datatype, ?[]const u64) = .empty, // null: being resolved
+
+    fn ty(f: *NodeForms, t: *const Type) Allocator.Error!u64 {
+        return switch (t.*) {
+            .vector, .ref, .mut_ref => |e| 1 +| try f.ty(e),
+            .datatype => |d| blk: {
+                try f.resolve(d.dt);
+                const form = f.forms.get(d.dt).?.?;
+                var n = form[0];
+                for (d.args, 1..) |a, k| if (k < form.len and form[k] > 0) {
+                    n +|= form[k] *| try f.ty(a);
+                };
+                break :blk n;
+            },
+            else => 1,
+        };
+    }
+
+    fn resolve(f: *NodeForms, root: *const loader.Datatype) Allocator.Error!void {
+        if (f.forms.contains(root)) return;
+        // never leave a datatype half resolved
+        errdefer f.forms = .empty;
+        var stack: std.ArrayList(*const loader.Datatype) = .empty;
+        defer stack.deinit(f.arena);
+        try stack.append(f.arena, root);
+        while (stack.getLastOrNull()) |dt| {
+            const gop = try f.forms.getOrPut(f.arena, dt);
+            if (gop.found_existing) {
+                _ = stack.pop();
+                if (gop.value_ptr.* != null) continue;
+                const form = try f.arena.alloc(u64, 1 + @as(usize, dt.n_type_params));
+                @memset(form, 0);
+                form[0] = 1;
+                if (dt.is_enum) {
+                    for (dt.variants) |vd| {
+                        form[0] +|= 1;
+                        for (vd.fields) |fd| _ = try f.add(dt.module, fd.signature, 0, 1, form);
+                    }
+                } else for (dt.fields) |fd| {
+                    _ = try f.add(dt.module, fd.signature, 0, 1, form);
+                }
+                try f.forms.put(f.arena, dt, form);
+                continue;
+            }
+            gop.value_ptr.* = null;
+            if (dt.is_enum) {
+                for (dt.variants) |vd| for (vd.fields) |fd| try f.deps(dt.module, fd.signature, &stack);
+            } else for (dt.fields) |fd| try f.deps(dt.module, fd.signature, &stack);
         }
     }
-    return acc;
-}
 
-fn tokenLayoutNodes(arena: Allocator, m: *loader.Module, tok: loader.Token, i: *usize, arg_counts: []const u64) Allocator.Error!u64 {
-    const n = tok[i.*];
-    i.* += 1;
-    if (loader.primType(n.tag) != null) return 1;
-    return switch (n.tag) {
-        .TypeParameter => if (n.idx < arg_counts.len) arg_counts[n.idx] else 1,
-        .Vector, .Reference, .MutableReference => 1 +| try tokenLayoutNodes(arena, m, tok, i, arg_counts),
-        .Datatype => blk: {
-            const dt = m.datatype(n.idx) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return 1,
-            };
-            break :blk try datatypeLayoutNodes(arena, dt, &.{});
-        },
-        .DatatypeInstantiation => blk: {
-            const dt = m.datatype(n.idx) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return 1,
-            };
-            const sub = try arena.alloc(u64, n.arity);
-            for (sub) |*s| s.* = try tokenLayoutNodes(arena, m, tok, i, arg_counts);
-            break :blk try datatypeLayoutNodes(arena, dt, sub);
-        },
-        else => 1,
-    };
-}
+    fn deps(f: *NodeForms, m: *loader.Module, tok: loader.Token, stack: *std.ArrayList(*const loader.Datatype)) Allocator.Error!void {
+        for (tok) |n| if (n.tag == .Datatype or n.tag == .DatatypeInstantiation) {
+            const dt = (try find(m, n.idx)) orelse continue;
+            if (!f.forms.contains(dt)) try stack.append(f.arena, dt);
+        };
+    }
+
+    fn find(m: *loader.Module, h: u16) Allocator.Error!?*const loader.Datatype {
+        return m.datatype(h) catch |e| switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => null,
+        };
+    }
+
+    /// Adds `mult` times the node at `tok[i]` to `form`; returns the index after it.
+    fn add(f: *NodeForms, m: *loader.Module, tok: loader.Token, i: usize, mult: u64, form: []u64) Allocator.Error!usize {
+        const n = tok[i];
+        switch (n.tag) {
+            .TypeParameter => form[if (1 + @as(usize, n.idx) < form.len) 1 + @as(usize, n.idx) else 0] +|= mult,
+            .Vector, .Reference, .MutableReference => {
+                form[0] +|= mult;
+                return f.add(m, tok, i + 1, mult, form);
+            },
+            .Datatype, .DatatypeInstantiation => {
+                // a datatype that is missing (or holds itself: never loaded) counts one node
+                const sub: []const u64 = if (try find(m, n.idx)) |dt| (f.forms.get(dt) orelse null) orelse &.{1} else &.{1};
+                form[0] +|= mult *| sub[0];
+                var j = i + 1;
+                for (0..if (n.tag == .Datatype) 0 else n.arity) |k| j = try f.add(m, tok, j, if (1 + k < sub.len) mult *| sub[1 + k] else 0, form);
+                return j;
+            },
+            else => form[0] +|= mult,
+        }
+        return i + 1;
+    }
+};
 
 /// `layoutImpl`'s limit checks without building the layout (field types go to `a`).
 fn layoutFits(a: Allocator, t: *const Type, z: *TypeSize) LayoutError!void {
@@ -1525,12 +1778,13 @@ fn layoutFits(a: Allocator, t: *const Type, z: *TypeSize) LayoutError!void {
         .vector => |e| try layoutFits(a, e, z),
         .datatype => |d| {
             try z.check();
+            var fl: FieldLimit = .{ .rule = z.lim.field, .args = d.args };
             if (d.dt.is_enum) {
                 for (d.dt.variants) |vd| {
                     try z.incrNodes();
-                    for (vd.fields) |fd| try layoutFits(a, try fieldType(a, d, fd.signature), z);
+                    for (vd.fields) |fd| try layoutFits(a, try fieldType(a, d, fd.signature, &fl), z);
                 }
-            } else for (d.dt.fields) |fd| try layoutFits(a, try fieldType(a, d, fd.signature), z);
+            } else for (d.dt.fields) |fd| try layoutFits(a, try fieldType(a, d, fd.signature, &fl), z);
             try z.check();
         },
         .ref, .mut_ref, .param => return error.Limit,
@@ -1538,4 +1792,207 @@ fn layoutFits(a: Allocator, t: *const Type, z: *TypeSize) LayoutError!void {
     }
     try z.check();
     z.depth -= 1;
+}
+
+// Package and answers from `zui-truth-move-vm arena layouts` (Mysten `runtime_type_layout` and
+// `annotated_type_layout` at protocols 147 and 142), layout.jsonl rows of package 1042. Every
+// type is `n1<vector^(a-1)<u8>, vector^(b-1)<u8>>`.
+test "type layouts: the 128-node limit on substituted field types, versions 4 and 5" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hex = "a11ceb0b070000050a0100020202120314120526bb0107e10123088402600ae402330c9703cb010de204020ee4040200000001000300000000000000030002000000000009000200000a030403000000000b05000000030a040a0b01020b0102040f0b0003040d0401010b0003050b01020b00030f030e0b0102010d0b01020e0a0403070a0b01020b00030b0003090209010f0a090009010b010209020a01070a0b00030a0b00030509020900090101060a0f030b01020e0b01020b0102090109010a0a09000b010209010b00030209010a090204010a0a0b01020d0b00030b0003030e010b0102040f0b01020d03090e030305020a0e030e0b00030b00030101020b0003020d040a0a0b0003040301026d30026e300164026e31027830027831027832027833027834026e32026e33026e34a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20002010201010205040901050a0900060900070b00030a0b000303090109010b0003090109010f0b000309010900090008090100010000000c08014a0700000000000000000000000000000000000000000000000000000000000000014a0700000000000000000000000000000000000000000000000000000000000000010801320700000000000000000000000000000001061204000000000000270001010000000608010801061204000000000000270002010000060c0801080132070000000000000000000000000000000108014a07000000000000000000000000000000000000000000000000000000000000000106120400000000000027000000000100";
+    const bytes = try a.alloc(u8, hex.len / 2);
+    _ = try std.fmt.hexToBytes(bytes, hex);
+    var rt = loader.Runtime.init(gpa, .{});
+    defer rt.deinit();
+    const me: loader.Address = @splat(0xa7);
+    const p = try rt.addPackage(.{
+        .version_id = me,
+        .original_id = me,
+        .version = 1,
+        .linkage = &.{.{ me, me }},
+        .type_origins = &.{ .{ .module = "m0", .name = "n0", .defining = me }, .{ .module = "m0", .name = "n1", .defining = me } },
+        .modules = &.{.{ .name = "m0", .bytes = bytes }},
+    });
+    try std.testing.expect(p.refused == null);
+    const l5: Limits = .of(try .fromProtocol(try protocol.get(147, .mainnet)));
+    const l4: Limits = .of(try .fromProtocol(try protocol.get(142, .mainnet)));
+    for ([_]struct { usize, usize, bool, bool }{
+        .{ 1, 1, true, true },
+        .{ 56, 1, true, false }, // each argument's parameter node counts in version 4
+        .{ 1, 70, false, false },
+        .{ 31, 51, false, false },
+    }) |c| {
+        var tag: std.ArrayList(u8) = .empty;
+        try tag.appendSlice(a, &.{7});
+        try tag.appendSlice(a, &me);
+        try tag.appendSlice(a, "\x02m0\x02n1\x02");
+        try tag.appendNTimes(a, 6, c[0] - 1);
+        try tag.append(a, 1);
+        try tag.appendNTimes(a, 6, c[1] - 1);
+        try tag.append(a, 1);
+        const t = try vm_types.fromTagBytes(a, &rt, tag.items);
+        for ([2]Limits{ l5, l4 }, [2]bool{ c[2], c[3] }) |lim, want| {
+            try std.testing.expectEqual(want, (try layoutLimited(a, t, lim)) != null);
+            try std.testing.expectEqual(want, (try annotatedLimited(a, t, lim)) != null);
+            var z: TypeSize = .{ .lim = lim };
+            try std.testing.expectEqual(want, if (layoutFits(a, t, &z)) |_| true else |_| false);
+        }
+    }
+}
+
+// The edges: Rust allows MAX_TYPE_INSTANTIATION_NODES (128) and refuses 129. Version 5
+// (`check_syntactic_limits`) sums the realized type, version 4 (`apply_subst` counts the
+// parameter, then `clone_impl` every node of its argument) one more per parameter.
+test "FieldLimit counts realized nodes in version 5 and the parameters too in version 4" {
+    const u: Type = .u8;
+    var vs: [126]Type = undefined;
+    for (&vs, 0..) |*v, i| v.* = .{ .vector = if (i == 0) &u else &vs[i - 1] };
+    // P<T0, T0>
+    const tok: loader.Token = &.{ .{ .tag = .DatatypeInstantiation, .arity = 2 }, .{ .tag = .TypeParameter }, .{ .tag = .TypeParameter } };
+    // nodes of T0: 2k + 1 realized, 2k + 3 in version 4
+    for ([_]struct { usize, bool, bool }{ .{ 62, true, true }, .{ 63, true, false }, .{ 64, false, false } }) |c| {
+        const args = [1]*const Type{&vs[c[0] - 2]};
+        for ([2]Limits.FieldRule{ .v5, .v4 }, [2]bool{ c[1], c[2] }) |rule, want| {
+            var l: FieldLimit = .{ .rule = rule, .args = &args };
+            try std.testing.expectEqual(want, if (l.check(tok)) |_| true else |_| false);
+        }
+        var none: FieldLimit = .{ .rule = .none, .args = &args };
+        try none.check(tok);
+    }
+}
+
+/// Module `m`: `S0 { 32 x u64 }`, `S<i> { 32 x S<i-1> }` up to `S<levels>`, then
+/// `struct P<phantom T, phantom U> { bool }` and `enum E<T> { A, B(vector<T>, S0), C(P<T, T>) }`.
+fn nestedModule(a: Allocator, levels: usize) ![]const u8 {
+    const ff = @import("move_format").file_format;
+    const n = levels + 1;
+    const idents = try a.alloc([]const u8, n + 6);
+    const handles = try a.alloc(ff.DatatypeHandle, n + 2);
+    const structs = try a.alloc(ff.StructDefinition, n + 1);
+    const all: ff.AbilitySet = .{ .bits = 0x7 };
+    for (structs[0..n], 0..) |*s, i| {
+        idents[i] = try std.fmt.allocPrint(a, "S{d}", .{i});
+        handles[i] = .{ .module = 0, .name = @intCast(i), .abilities = all, .type_parameters = &.{} };
+        const tok = try a.dupe(ff.Node, &.{if (i == 0) .{ .tag = .U64 } else .{ .tag = .Datatype, .idx = @intCast(i - 1) }});
+        const fields = try a.alloc(ff.FieldDefinition, 32);
+        for (fields) |*f| f.* = .{ .name = @intCast(n), .signature = tok };
+        s.* = .{ .struct_handle = @intCast(i), .native = false, .fields = fields };
+    }
+    idents[n..][0..6].* = .{ "f", "m", "E", "B", "P", "C" };
+    handles[n] = .{ .module = 0, .name = @intCast(n + 2), .abilities = all, .type_parameters = try a.dupe(ff.DatatypeTyParameter, &.{.{ .constraints = .EMPTY, .is_phantom = false }}) };
+    const ph: ff.DatatypeTyParameter = .{ .constraints = .EMPTY, .is_phantom = true };
+    handles[n + 1] = .{ .module = 0, .name = @intCast(n + 4), .abilities = all, .type_parameters = try a.dupe(ff.DatatypeTyParameter, &.{ ph, ph }) };
+    structs[n] = .{ .struct_handle = @intCast(n + 1), .native = false, .fields = try a.dupe(ff.FieldDefinition, &.{.{ .name = @intCast(n), .signature = try a.dupe(ff.Node, &.{.{ .tag = .Bool }}) }}) };
+    const ptt = try a.dupe(ff.Node, &.{ .{ .tag = .DatatypeInstantiation, .arity = 2, .idx = @intCast(n + 1) }, .{ .tag = .TypeParameter }, .{ .tag = .TypeParameter } });
+    const cf = try a.dupe(ff.FieldDefinition, &.{.{ .name = @intCast(n), .signature = ptt }});
+    const bf = try a.dupe(ff.FieldDefinition, &.{
+        .{ .name = @intCast(n), .signature = try a.dupe(ff.Node, &.{ .{ .tag = .Vector }, .{ .tag = .TypeParameter } }) },
+        .{ .name = @intCast(n), .signature = try a.dupe(ff.Node, &.{.{ .tag = .Datatype }}) },
+    });
+    const m: ff.CompiledModule = .{
+        .version = 7,
+        .module_handles = &.{.{ .address = 0, .name = @intCast(n + 1) }},
+        .identifiers = idents,
+        .address_identifiers = &.{@as([32]u8, @splat(0xa7))},
+        .datatype_handles = handles,
+        .struct_defs = structs,
+        .enum_defs = &.{.{ .enum_handle = @intCast(n), .variants = &.{ .{ .variant_name = @intCast(n + 1), .fields = &.{} }, .{ .variant_name = @intCast(n + 3), .fields = bf }, .{ .variant_name = @intCast(n + 5), .fields = cf } } }},
+    };
+    return @import("move_format").serializer.serializeAlloc(a, &m, 7);
+}
+
+/// Adds `nestedModule` to `rt` as package 0xa7...a7.
+pub fn addNested(a: Allocator, rt: *loader.Runtime, levels: usize) !void {
+    const me: loader.Address = @splat(0xa7);
+    const origins = try a.alloc(loader.TypeOrigin, levels + 3);
+    for (origins, 0..) |*o, i| o.* = .{ .module = "m", .name = if (i > levels) ([_][]const u8{ "E", "P" })[i - levels - 1] else try std.fmt.allocPrint(a, "S{d}", .{i}), .defining = me };
+    const p = try rt.addPackage(.{
+        .version_id = me,
+        .original_id = me,
+        .version = 1,
+        .linkage = &.{.{ me, me }},
+        .type_origins = origins,
+        .modules = &.{.{ .name = "m", .bytes = try nestedModule(a, levels) }},
+    });
+    try std.testing.expect(p.refused == null);
+}
+
+// Nested structs multiply the layout (33 * 32^i nodes here, past u64 at S12): Rust counts with
+// per-datatype linear forms (type_size_formulae.rs, saturating) and refuses to build past 512.
+test "layout nodes and shapes of types far over the layout limit" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rt = loader.Runtime.init(gpa, .{});
+    defer rt.deinit();
+    try addNested(a, &rt, 12);
+    const me: loader.Address = @splat(0xa7);
+    var s: [13]Type = undefined;
+    for (&s, 0..) |*t, i| t.* = .{ .datatype = .{ .dt = try rt.datatypeByDefiningId(&me, "m", try std.fmt.allocPrint(a, "S{d}", .{i})), .args = &.{} } };
+    const e = try rt.datatypeByDefiningId(&me, "m", "E");
+    const e_s0: Type = .{ .datatype = .{ .dt = e, .args = &.{&s[0]} } };
+    const v_e: Type = .{ .vector = &e_s0 };
+    const e_e: Type = .{ .datatype = .{ .dt = e, .args = &.{&v_e} } };
+
+    // E<T>: 1 + 1 (A) + 1 (B) + 1 (vector) + T + 33 (S0) + 1 (C) + 2 (P)
+    for ([_]struct { *const Type, u64 }{
+        .{ &s[0], 33 },
+        .{ &s[1], 1057 },
+        .{ &e_s0, 73 },
+        .{ &e_e, 114 },
+        .{ &s[2], 33825 },
+        .{ &s[11], 1190112520884487201 },
+        .{ &s[12], std.math.maxInt(u64) },
+    }) |c| {
+        try std.testing.expectEqual(c[1], try typeLayoutNodes(a, c[0], null));
+        var f: NodeForms = .{ .arena = a };
+        try std.testing.expectEqual(c[1], try f.ty(c[0]));
+    }
+
+    const l5: Limits = .of(try .fromProtocol(try protocol.get(147, .mainnet)));
+    var tc = TyArgCache.init(gpa);
+    defer tc.deinit();
+    const big = (try tc.get(&s[12], l5)).?;
+    try std.testing.expect(big.layout == null and big.annotated == null and big.traversal() == null);
+    try std.testing.expect(tc.bytes() < 1 << 20);
+    // the datatypes are resolved once for every type argument that holds them
+    try std.testing.expectEqual(@as(usize, 13), tc.node_forms.forms.count());
+    const v_big: Type = .{ .vector = &s[11] };
+    try std.testing.expectEqual(@as(u64, 1190112520884487202), (try tc.get(&v_big, l5)).?.layout_nodes);
+    try std.testing.expectEqual(@as(usize, 13), tc.node_forms.forms.count());
+    // 128 nodes, the widest key: a vector of P<P<.., S0>, S0>, 63 deep
+    const p = try rt.datatypeByDefiningId(&me, "m", "P");
+    var nest: [64]Type = undefined;
+    for (&nest, 0..) |*t, i| t.* = .{ .datatype = .{ .dt = p, .args = if (i == 0) &.{ &s[0], &s[0] } else try a.dupe(*const Type, &.{ &nest[i - 1], &s[0] }) } };
+    const widest: Type = .{ .vector = &nest[62] };
+    try std.testing.expectEqual(@as(u64, 128), typeNodes(&widest));
+    const before = (try tc.get(&widest, l5)).?;
+    try std.testing.expectEqual(before.tag, (try tc.get(&widest, l5)).?.tag);
+
+    // Over the values of a type, its shape is the full layout.
+    const s0: LV = .{ .@"struct" = &@as([32]LV, @splat(.{ .u64 = 7 })) };
+    const inner: LV = .{ .variant = .{ .tag = 1, .fields = &.{ .{ .vector = &.{ s0, s0 } }, s0 } } };
+    const none: LV = .{ .variant = .{ .tag = 0, .fields = &.{} } };
+    const outer: LV = .{ .variant = .{ .tag = 1, .fields = &.{ .{ .vector = &.{ .{ .vector = &.{ none, inner } }, .{ .vector = &.{} } } }, s0 } } };
+    const full = (try layoutLimited(a, &e_e, .none)).?;
+    for ([_]LV{ outer, none }) |v| {
+        const shape = try shapeOf(a, &e_e, &.{&v});
+        try std.testing.expect(conforms(full, v) and conforms(shape, v));
+        for ([2]bool{ true, false }) |headers| {
+            const cfg: abi.SizeConfig = .{ .include_vector_size = headers };
+            try std.testing.expectEqual(abi.abstractSize(&v, full, cfg), abi.abstractSize(&v, shape, cfg));
+        }
+        // a value of another type conforms to neither
+        for ([_]LV{ s0, .{ .u64 = 1 }, .{ .vector = &.{} }, .{ .variant = .{ .tag = 3, .fields = &.{} } }, .{ .variant = .{ .tag = 2, .fields = &.{} } }, .{ .variant = .{ .tag = 1, .fields = &.{s0} } } }) |w| {
+            try std.testing.expect(!conforms(full, w) and !conforms(try shapeOf(a, &e_e, &.{&w}), w));
+        }
+    }
+    // an empty vector of the widest type
+    const v12: Type = .{ .vector = &s[12] };
+    const empty: LV = .{ .vector = &.{} };
+    try std.testing.expectEqual(@as(u64, 2), abi.abstractSize(&empty, try shapeOf(a, &v12, &.{&empty}), .{ .include_vector_size = true }));
 }

@@ -43,6 +43,7 @@ pub const Facts = struct {
     display_registry_exists: bool = false,
     address_alias_state_exists: bool = false,
     forwarding_address_registry_exists: bool = false,
+    freeze_list_exists: bool = false,
     /// `accumulator_metadata::get_accumulator_object_count`; null when unknown or the metadata is absent.
     accumulator_object_count: ?u64 = null,
     /// Chain identifier (genesis checkpoint digest) for BridgeStateCreate.
@@ -133,6 +134,7 @@ pub fn preludeKinds(arena: std.mem.Allocator, cfg: *const protocol.ProtocolConfi
     if (ff.enable_display_registry and !f.display_registry_exists) try out.append(arena, .{ .DisplayRegistryCreate = {} });
     if (ff.address_aliases and !f.address_alias_state_exists) try out.append(arena, .{ .AddressAliasStateCreate = {} });
     if (ff.create_forwarding_address_registry and !f.forwarding_address_registry_exists) try out.append(arena, .{ .ForwardingAddressRegistryCreate = {} });
+    if (ff.create_freeze_list and !f.freeze_list_exists) try out.append(arena, .{ .FreezeListCreate = {} });
     if (f.accumulator_root_exists and ff.enable_accumulators) {
         if (f.accumulator_object_count) |count| {
             const unit = cfg.accumulator_object_storage_cost orelse 0;
@@ -262,6 +264,26 @@ test "mainnet 141 builds the expected kinds and a decodable system transaction" 
     const ssd = try bcs.decode(types.SenderSignedData, arena, built.sender_signed_bcs);
     try std.testing.expectEqual(@as(usize, 1), ssd.@"0".items.len);
     try std.testing.expectEqual(@as(usize, 97), ssd.@"0".items[0].tx_signatures[0].@"0".len);
+}
+
+test "protocol 146 creates the FreezeList once" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { pv: u64, exists: bool, want: usize }{
+        .{ .pv = 145, .exists = false, .want = 0 },
+        .{ .pv = 146, .exists = false, .want = 1 },
+        .{ .pv = 146, .exists = true, .want = 0 },
+    }) |c| {
+        const kinds = try preludeKinds(arena, try protocol.get(c.pv, .unknown), 5, .{ .freeze_list_exists = c.exists, .accumulator_root_exists = true, .accumulator_object_count = 1, .execution_time_observations = .{ .V1 = &.{} } });
+        var n: usize = 0;
+        for (kinds, 0..) |k, i| if (k == .FreezeListCreate) {
+            n += 1;
+            // create_freeze_list_tx runs right before create_write_accumulator_storage_cost_tx
+            try std.testing.expect(kinds[i - 1] == .ForwardingAddressRegistryCreate and kinds[i + 1] == .WriteAccumulatorStorageCost);
+        };
+        try std.testing.expectEqual(c.want, n);
+    }
 }
 
 test "a missing system package source is reported, not guessed" {

@@ -27,6 +27,7 @@ const gas_mod = @import("../gas.zig");
 const inputs_mod = @import("../inputs.zig");
 const packages = @import("../packages.zig");
 const coin_ptb = @import("../coin_ptb.zig");
+const pre_execution = @import("../pre_execution.zig");
 pub const pkgs = @import("pkgs.zig");
 pub const typing = @import("typing.zig");
 pub const run = @import("run.zig");
@@ -34,8 +35,13 @@ pub const archive = @import("archive.zig");
 pub const deny = @import("deny.zig");
 /// Test support: Rust-made deny list vectors with the store reads in order (also rpc-exec's tests).
 pub const deny_order_vectors = @import("deny_order_vectors.zig");
+/// Tests: Rust-made transactions whose packages do or do not link together.
+pub const linking_vectors = @import("linking_vectors.zig");
+/// Test support: Rust-made pre-execution charge vectors (also rpc-exec's tests).
+pub const pre_exec_vectors = @import("pre_exec_vectors.zig");
 /// Test support and tests for `Inputs.skip_all_checks` and `Inputs.track_results` (also rpc-exec's tests).
 pub const devinspect_test = @import("devinspect_test.zig");
+pub const exec_limits_test = @import("exec_limits_test.zig");
 /// Fuzz harness: every native of the system packages through `skip_all_checks`.
 pub const devinspect_fuzz = @import("devinspect_fuzz.zig");
 pub const borrow = @import("borrow.zig");
@@ -43,6 +49,9 @@ pub const compat = @import("compat.zig");
 pub const limits = @import("limits.zig");
 /// Per-transaction SUI conservation (`check_conservation_invariants`, docs/PARITY.md G33).
 pub const conservation = @import("conservation.zig");
+/// The coin regulation checks of protocol 146 (`execution/coin_regulation.rs`).
+pub const regulation = @import("regulation.zig");
+const freeze_list = @import("../freeze_list.zig");
 const versions = @import("../versions/root.zig");
 const dynamic = @import("../versions/dynamic.zig");
 
@@ -308,6 +317,9 @@ const Exec = struct {
     /// Gasless: the funds-withdrawal reservations checked against the unused remainder (null
     /// on the legacy path without `gasless_verify_remaining_balance`).
     gasless_reservations: ?[]const GaslessKey = null,
+    /// The coin-reservation inputs' budgets, for the address-balance conservation check (set once
+    /// the commands succeeded: without PTB events the gas budgets cover every change).
+    coin_reservations: []const conservation.Budget = &.{},
     per_epoch_deny_list: bool = false,
     /// exec-history: gas model below 4 (`handle_storage_and_rebate_v1`).
     storage_v1: bool = false,
@@ -323,6 +335,8 @@ const Exec = struct {
     root_read: ?struct { version: u64, digest: Id } = null,
     /// `loaded_system_objects`: the Clock as read by v142 `clock::borrow`.
     clock_read: ?struct { version: u64, digest: Id } = null,
+    /// `loaded_system_objects`: the FreezeList as read by the coin regulation checks.
+    freeze_read: ?struct { version: u64, digest: Id } = null,
     events: []const types.Event = &.{},
 
     /// A shared input's digest: the input object's (hashed once, shared with `modifiedAt`).
@@ -543,6 +557,7 @@ const Exec = struct {
             if (e.per_epoch_deny_list) c.unchanged_consensus += 1;
             if (e.clock_read != null) c.unchanged_consensus += 1;
             if (e.root_read != null) c.unchanged_consensus += 1;
+            if (e.freeze_read != null) c.unchanged_consensus += 1;
             c.accumulator = try limits.accumulatorSize(e.arena, r.acc.items);
         }
         return limits.estimateV2(c, complete);
@@ -643,7 +658,7 @@ const Exec = struct {
             if (!conservation.simpleHolds(total_in, total_out, summary)) return false;
         }
         if (e.results.acc.items.len == 0) return true;
-        const budgets = try conservation.reservations(e.arena, data, e.cfg.feature_flags.enable_gasless);
+        const budgets = try conservation.addCoinReservations(e.arena, try conservation.reservations(e.arena, data, e.cfg.feature_flags.enable_gasless), e.coin_reservations);
         return conservation.addressBalanceHolds(e.arena, e.results.acc.items, e.results.ptb_acc[0], e.results.ptb_acc[1], budgets);
     }
 
@@ -905,8 +920,9 @@ const Resolve = struct {
     cache: *pkgs.Cache,
     e: *Exec,
     gap: ?[]const u8 = null,
-    /// `Inputs.skip_all_checks` over a simulation pre-state: no signing check tied a receiving
-    /// ref to a stored object, so a version the store does not hold is a plain miss.
+    /// `Inputs.skip_all_checks` over a simulation pre-state (no signing check tied a receiving
+    /// ref to a stored object), or a certified transaction over a store with Received markers
+    /// (the version may be received and pruned): a version the store does not hold is a plain miss.
     unchecked_receiving: bool = false,
 
     fn stored(r: *Resolve, id: *const Id, version: u64) ?*const objrt.StoredObject {
@@ -1212,6 +1228,41 @@ const Resolve = struct {
         const mv = so.move orelse return null;
         r.e.clock_read = .{ .version = v, .digest = so.digest };
         return mv.contents;
+    }
+
+    /// `ExecutionState::freeze_list_version`: the FreezeList as of the version this transaction
+    /// was sequenced against, recorded for the effects. Null when none was assigned: no FreezeList
+    /// yet, or the original execution replayed here never loaded it.
+    fn freezeList(r: *Resolve) !?freeze_list.Store {
+        const id = freeze_list.object_id;
+        if (r.e.freeze_read == null) {
+            const v: u64 = if (r.e.inputs.get(id)) |i| i.view.version else if (r.fx) |fx| for (fx.unchanged_consensus_objects) |*u| {
+                if (std.mem.eql(u8, &u[0].@"0".@"0", &id)) switch (u[1]) {
+                    .ReadOnlyRoot => |vd| break vd[0].@"0",
+                    else => {},
+                };
+            } else return null else blk: {
+                const st = r.state orelse {
+                    r.gap = "FreezeList read without effects or pre-state";
+                    return null;
+                };
+                break :blk st.vtable.shared_latest(st.ctx, &id) orelse return null;
+            };
+            const raw = r.objs.get(r.objs.ctx, &id, v) orelse {
+                r.gap = "FreezeList not in corpus";
+                return null;
+            };
+            r.e.freeze_read = .{ .version = v, .digest = (try ObjectView.parse(raw)).digest() };
+        }
+        return .{ .bounded = .{ .ctx = r, .version = r.e.freeze_read.?.version, .read_child = freezeField } };
+    }
+
+    /// `read_child_object(0xcf, field, version)`: full object BCS, tracked like any child read.
+    fn freezeField(ctx: *anyopaque, parent: *const Id, child: *const Id, upper: u64) freeze_list.ReadError!?[]const u8 {
+        const r: *Resolve = @ptrCast(@alignCast(ctx));
+        const so = (readChild(ctx, parent, child, upper) catch return error.FreezeListRead) orelse return null;
+        if (so.owner != .object or !std.mem.eql(u8, &so.owner.object, parent)) return error.FreezeListRead;
+        return (r.e.loaded.get(child.*) orelse return error.FreezeListRead).raw orelse error.FreezeListRead;
     }
 
     const vtable: objrt.Resolver.VTable = .{ .read_child = readChild, .received_at = receivedAt, .package_at = packageAt, .available_balance = availableBalance, .clock = clock };
@@ -1533,25 +1584,10 @@ pub fn execute(arena: Allocator, env: Env, tx_data_raw: []const u8, data: *const
     var exec_err: ?pkgs.Fail = null;
     var aborted = false;
     var pre_exec_ok = true;
-    if (bump_only and cfg.feature_flags.package_publish_charge) {
-        const pre_charge: u64 = if (early != null) 0 else blk: {
-            const fixed = cfg.getOpt("package_publish_charge_fixed") orelse 0;
-            const per_mod = cfg.getOpt("package_publish_charge_per_module") orelse 0;
-            const per_dep = cfg.getOpt("package_publish_charge_per_dependency") orelse 0;
-            var total: u64 = 0;
-            for (pt.commands) |*cmd| switch (cmd.*) {
-                .Publish => |*x| {
-                    const c = fixed +| (@as(u64, x[0].len) *| per_mod) +| (@as(u64, x[1].len) *| per_dep);
-                    total +|= c;
-                },
-                .Upgrade => |*x| {
-                    const c = fixed +| (@as(u64, x[0].len) *| per_mod) +| (@as(u64, x[1].len) *| per_dep);
-                    total +|= c;
-                },
-                else => {},
-            };
-            break :blk total;
-        };
+    if (bump_only) {
+        // charge_pre_execution: an early error owes the charge from protocol 147 on
+        const owed = early == null or cfg.feature_flags.charge_pre_execution_on_early_error;
+        const pre_charge = if (owed) pre_execution.charge(&data.kind, cfg) else 0;
         if (e.gas.settlePreExecution(pre_charge)) |ge| {
             pre_exec_ok = false;
             exec_err = .{ .kind = gasErrKind(ge) };
@@ -1586,6 +1622,8 @@ pub fn execute(arena: Allocator, env: Env, tx_data_raw: []const u8, data: *const
     const inputs_charged = exec_err == null;
     var res: ?run.Results = null;
     var gap: ?[]const u8 = null;
+    // set when the PTB runs: the checks after it read the store too
+    var resolve: Resolve = undefined;
     // execute_ptb ran (round_computation happens only then on the bump-only path)
     var ran = false;
     if (exec_err == null) if (early) |k| {
@@ -1610,7 +1648,7 @@ pub fn execute(arena: Allocator, env: Env, tx_data_raw: []const u8, data: *const
             .accumulator_types = if (reservations.len == 0) &.{} else if (in.reservation_types) |t| t else if (in.effects) |fx| try accumulatorCoinTypes(arena, fx) else return unsupported(arena, "coin reservation types unknown", .{}),
             .skip_checks = in.skip_all_checks,
         };
-        var resolve: Resolve = .{ .arena = arena, .objs = in.objs, .fx = in.effects, .state = in.state, .unchanged = in.unchanged_loaded, .unsettled = in.unsettled, .cache = cache, .e = &e, .unchecked_receiving = in.skip_all_checks and in.effects == null and in.state != null };
+        resolve = .{ .arena = arena, .objs = in.objs, .fx = in.effects, .state = in.state, .unchanged = in.unchanged_loaded, .unsettled = in.unsettled, .cache = cache, .e = &e, .unchecked_receiving = (in.skip_all_checks or in.objs.received != null) and in.effects == null and in.state != null };
         var host: move_vm.Host = .{
             .cfg = cfg,
             .tx = .{
@@ -1651,6 +1689,16 @@ pub fn execute(arena: Allocator, env: Env, tx_data_raw: []const u8, data: *const
         gap = resolve.gap;
         if (outcome) |o| {
             res = o;
+            if (reservations.len > 0) {
+                var rs: std.ArrayList(conservation.Budget) = .empty;
+                for (p.withdrawals.items) |*w| if (w.compat) {
+                    const coin_ty = reservedCoinType(w.ty) orelse return unsupported(arena, "coin reservation of an unresolved type", .{});
+                    const bal = try conservation.balanceOf(arena, (try move_vm.host.typeTag(arena, coin_ty, .defining)).*);
+                    const amount = std.math.cast(u64, w.amount) orelse std.math.maxInt(u64);
+                    try rs.append(arena, .{ .key = .{ .addr = w.owner, .ty = try bcs.encodeAlloc(types.TypeTag, arena, &bal) }, .amount = amount });
+                };
+                e.coin_reservations = rs.items;
+            }
             // gasless: the coin reservation inputs' share of the input reservations, keyed like
             // the FundsWithdrawal inputs above (owner the sender, coin type `T`, amounts added).
             // Only a successful run needs them: after a failure the requirements are checked on
@@ -1682,28 +1730,55 @@ pub fn execute(arena: Allocator, env: Env, tx_data_raw: []const u8, data: *const
     if (gap) |g| return .{ .unsupported = g };
 
     // context::finish (after the VM): the deny-list check, its charge, then record the results.
+    var deny_pairs: []deny.Pair = &.{};
     if (res) |r| {
+        const regulated = cfg.feature_flags.enable_coin_regulation;
+        var reads: regulation.Reads = .init(cfg);
+        deny_pairs = r.deny_pairs;
         if (r.non_gas_coin_owners > 0) {
+            // a coin type migrated to sui::coin_regulation leaves the deny list check, its owners
+            // are still charged for; a failed FreezeList read comes before the charge
+            if (regulated) if (try resolve.freezeList()) |fl| switch (try regulation.removeMigrated(arena, fl, deny_pairs, &reads)) {
+                .ok => |left| deny_pairs = left,
+                .err => |k| {
+                    exec_err = .{ .kind = k };
+                    deny_pairs = &.{}; // the deny list is not read
+                },
+            };
+            if (resolve.gap) |g| return .{ .unsupported = g };
+        }
+        if (r.non_gas_coin_owners > 0 and exec_err == null) {
             // `state_view.check_coin_deny_list(..)` runs first and reads the whole deny-list
             // state it needs (deny.check), then `charge_coin_transfers(..)?`, then `result?`:
             // a charge that runs out of gas hides a denial, and the store reads were made
             // either way.
-            if (!e.inputs.contains(deny_list_id)) e.per_epoch_deny_list = true;
+            if (deny_pairs.len > 0 and !e.inputs.contains(deny_list_id)) e.per_epoch_deny_list = true;
             var denied: ?deny.Denied = null;
             if (in.objs.latest) |latest|
-                denied = try deny.check(arena, .{ .ctx = in.objs.ctx, .get = latest }, env.epoch, r.deny_pairs);
+                denied = try deny.check(arena, .{ .ctx = in.objs.ctx, .get = latest }, env.epoch, deny_pairs);
             const cost_per_byte = cfg.getOpt("dynamic_field_borrow_child_object_type_cost_per_byte") orelse 0;
             if (e.gas.chargeStorageRead(1000 * cost_per_byte * r.non_gas_coin_owners)) |_| {
                 exec_err = .{ .kind = .InsufficientGas };
             } else if (denied) |d| {
                 exec_err = .{ .kind = d.kind() };
-            } else if (in.objs.latest == null and in.effects != null) {
+            } else if (in.objs.latest == null and in.effects != null and deny_pairs.len > 0) {
                 // Replay without the store's latest objects cannot tell a denial. (Simulation,
                 // rpc-exec, has no `effects` and goes on: its caller replays the reads from
                 // `Output.deny_pairs`.)
                 return unsupported(arena, "coin deny list state not available", .{});
             }
         }
+        // the coin regulation checks, the last step of Context::finish
+        if (exec_err == null) if (r.regulation) |*t| {
+            if (try regulation.checkSeizes(arena, &t.seize_auths, t.seizes, r.acc)) |k| {
+                exec_err = .{ .kind = k };
+            } else if (t.touched.len > 0) {
+                if (try resolve.freezeList()) |fl| if (try regulation.checkTouched(arena, fl, t, &reads)) |k| {
+                    exec_err = .{ .kind = k };
+                };
+                if (resolve.gap) |g| return .{ .unsupported = g };
+            }
+        };
         if (exec_err == null) try record(&e, &r);
     }
 
@@ -1807,11 +1882,11 @@ pub fn execute(arena: Allocator, env: Env, tx_data_raw: []const u8, data: *const
     // ---- into_effects
     try finishDeps(arena, &deps, receiving.items, &e);
     var out = try intoEffects(&e, summary, exec_err, deps.items);
-    if (res) |r| if (r.deny_pairs.len > 0) {
-        const dp = try arena.alloc(run.DenyPair, r.deny_pairs.len);
-        for (r.deny_pairs, dp) |p, *d| d.* = .{ .t = try bcs.encodeAlloc(types.TypeTag, arena, &p.tag.?), .o = p.owner };
+    if (deny_pairs.len > 0) {
+        const dp = try arena.alloc(run.DenyPair, deny_pairs.len);
+        for (deny_pairs, dp) |p, *d| d.* = .{ .t = try bcs.encodeAlloc(types.TypeTag, arena, &p.tag.?), .o = p.owner };
         out.deny_pairs = dp;
-    };
+    }
     // DevInspect results exist only for a successful execution (`execution_result` is Err when
     // the status is a failure, and sui-rpc-api renders no command outputs then)
     if (in.track_results and exec_err == null) out.command_results = if (res) |r| r.command_results orelse &.{} else &.{};
@@ -1881,6 +1956,7 @@ fn runPtb(e: *Exec, p: *typing.Ptb, srcs: []const ?typing.ObjSource, host: *move
         .link = link,
         .budget = e.budget,
         .sender = e.sender,
+        .lamport = e.lamport,
         .gas = if (e.gasless) .{ .owner = .{ .AddressOwner = .{ .@"0" = e.sender } }, .absent = true } else if (e.payer) |payer| .{ .owner = .{ .AddressOwner = .{ .@"0" = payer } }, .ephemeral = true, .amount = e.total_smashed } else .{
             .id = gas_ids[0],
             .version = e.inputs.getPtr(gas_ids[0]).?.view.version,
@@ -1892,6 +1968,7 @@ fn runPtb(e: *Exec, p: *typing.Ptb, srcs: []const ?typing.ObjSource, host: *move
         .recv = try arena.alloc(move_vm.Value, p.receiving.items.len),
         .track = e.track,
         .timings = e.timings,
+        .regulated = e.cfg.feature_flags.enable_coin_regulation and !p.skip_checks,
     };
     @memset(r.objs, move_vm.Value.invalid);
     @memset(r.pure, move_vm.Value.invalid);
@@ -2123,7 +2200,7 @@ fn intoEffects(e: *Exec, summary: gas_mod.GasCostSummary, err: ?pkgs.Fail, deps:
         try unchanged.append(arena, .{ .{ .@"0" = .{ .@"0" = s.id } }, .{ .ReadOnlyRoot = .{ .{ .@"0" = s.version }, .{ .@"0" = .{ .@"0" = e.sharedDigest(&s) } } } } });
     }
     if (e.per_epoch_deny_list) try unchanged.append(arena, .{ .{ .@"0" = .{ .@"0" = deny_list_id } }, .PerEpochConfig });
-    // `loaded_system_objects` in id order (0x6 before 0xacc), each skipped when the effects
+    // `loaded_system_objects` in id order (0x6, 0xcf, 0xacc), each skipped when the effects
     // already record it as changed or unchanged.
     if (e.clock_read) |cr| {
         var recorded = false;
@@ -2134,6 +2211,17 @@ fn intoEffects(e: *Exec, summary: gas_mod.GasCostSummary, err: ?pkgs.Fail, deps:
             recorded = true;
         };
         if (!recorded) try unchanged.append(arena, .{ .{ .@"0" = .{ .@"0" = clock_id } }, .{ .ReadOnlyRoot = .{ .{ .@"0" = cr.version }, .{ .@"0" = .{ .@"0" = cr.digest } } } } });
+    }
+    if (e.freeze_read) |fr| {
+        const id = freeze_list.object_id;
+        var recorded = false;
+        for (ids.items) |x| if (std.mem.eql(u8, &x, &id)) {
+            recorded = true;
+        };
+        for (unchanged.items) |u| if (std.mem.eql(u8, &u[0].@"0".@"0", &id)) {
+            recorded = true;
+        };
+        if (!recorded) try unchanged.append(arena, .{ .{ .@"0" = .{ .@"0" = id } }, .{ .ReadOnlyRoot = .{ .{ .@"0" = fr.version }, .{ .@"0" = .{ .@"0" = fr.digest } } } } });
     }
     if (e.root_read) |rr| {
         var root: Id = @splat(0);

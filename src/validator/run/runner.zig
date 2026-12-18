@@ -210,7 +210,12 @@ pub const Runner = struct {
             },
             else => if (item.digest) |d| if (r.store.executed(&d) != null) return true,
         }
-        for (item.owned) |o| if (r.store.objectAt(&o.id, o.version) == null) return false;
+        // a receiving object received or pruned meanwhile is available (multi_input_objects_available):
+        // the transaction runs and `receive` finds no object
+        for (item.owned) |o| if (r.store.objectAt(&o.id, o.version) == null) {
+            const newer = if (r.store.latestVersion(&o.id)) |v| v.version >= o.version else false;
+            if (!newer and !r.store.receivedAt(r.ctx.epoch, &o.id, o.version)) return false;
+        };
         for (item.shared) |s| {
             if (versions.isCancelled(s.version)) continue;
             // a deleted (tombstoned) consensus input: ready once the ending transaction's marker is
@@ -364,6 +369,7 @@ pub const Runner = struct {
             .certificate_denied = r.certDenied(&digest),
             .unsettled = if (version != null) view.unsettled() else null,
             .timings = if (timed) &timings else null,
+            .received = .{ .ctx = r.store, .f = objects.receivedFn },
         }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -866,6 +872,85 @@ fn testObject(arena: Allocator, id: Id, version: u64, amount: u128) ![]const u8 
         .storage_rebate = 0,
     };
     return bcs.encodeAlloc(types.Object, arena, &obj);
+}
+
+test "runner: clock::borrow reads the Clock of the transaction's commit after a later prologue ran" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var s = ExecStore.openMem(gpa, testing.io);
+    defer s.close();
+    const two: types.AccountAddress = .{ .@"0" = objectId(2) };
+    const obj = struct {
+        fn of(arena: Allocator, ty: types.MoveObjectType, owner: types.Owner, id: Id, version: u64, x: u64) ![]const u8 {
+            var c: [40]u8 = undefined;
+            c[0..32].* = id;
+            std.mem.writeInt(u64, c[32..40], x, .little);
+            const o: types.Object = .{
+                .data = .{ .Move = .{ .type_ = ty, .has_public_transfer = true, .version = .{ .@"0" = version }, .contents = try arena.dupe(u8, &c) } },
+                .owner = owner,
+                .previous_transaction = .{ .@"0" = .{ .@"0" = @splat(0) } },
+                .storage_rebate = 0,
+            };
+            return bcs.encodeAlloc(types.Object, arena, &o);
+        }
+        const shared: types.Owner = .{ .Shared = .{ .initial_shared_version = .{ .@"0" = 1 } } };
+    };
+    const clock_ty: types.MoveObjectType = .{ .@"0" = .{ .Other = .{ .address = two, .module = .{ .@"0" = "clock" }, .name = .{ .@"0" = "Clock" }, .type_args = &.{} } } };
+    const sender: types.SuiAddress = .{ .@"0" = @splat(0x51) };
+    const gas_id: Id = @splat(0x77);
+    const gas = try obj.of(a, .{ .@"0" = .GasCoin }, .{ .AddressOwner = sender }, gas_id, 3, 1_000_000_000);
+    try s.commitTx(&.{ .digest = @splat(1), .td_bcs = "", .effects_bcs = "", .written = &.{ gas, try obj.of(a, clock_ty, obj.shared, clock_id, 5, 1000) } });
+
+    var r: Runner = undefined;
+    r.init(gpa, &s, .{ .cfg = try protocol.get(142, .mainnet), .epoch = 0, .epoch_start_ms = 0, .rgp = 1000, .chain_id = @splat(0) });
+    defer r.deinit();
+    const pkgs = try exec.ptb.pre_exec_vectors.systemPackages(a);
+    var it = pkgs.system.iterator();
+    while (it.next()) |p|
+        try s.commitTx(&.{ .digest = p.key_ptr.*, .td_bcs = "", .effects_bcs = "", .written = &.{p.value_ptr.items[0].raw} });
+
+    const call = struct {
+        fn of(pkg: types.AccountAddress, name: []const u8, args: []const types.Argument) types.Command {
+            return .{ .MoveCall = .{ .package = .{ .@"0" = pkg }, .module = .{ .@"0" = "clock" }, .function = .{ .@"0" = name }, .type_arguments = &.{}, .arguments = args } };
+        }
+    }.of;
+    const view = try exec.objects.ObjectView.parse(gas);
+    const td: types.TransactionData = .{ .V1 = .{
+        .kind = .{ .ProgrammableTransaction = .{ .inputs = &.{}, .commands = &.{ call(two, "borrow", &.{}), call(two, "timestamp_ms", &.{.{ .Result = 0 }}) } } },
+        .sender = sender,
+        .gas_data = .{ .payment = &.{.{ .{ .@"0" = .{ .@"0" = gas_id } }, .{ .@"0" = 3 }, .{ .@"0" = .{ .@"0" = view.digest() } } }}, .owner = sender, .price = 1000, .budget = 100_000_000 },
+        .expiration = .None,
+    } };
+    const td_bcs = try bcs.encodeAlloc(types.TransactionData, a, &td);
+    const digest = types.digest.transactionDataDigest(td_bcs);
+
+    // consensus assigns the Clock as the commit's prologue leaves it
+    const none = struct {
+        fn get(_: *const anyopaque, _: versions.ObjKey) ?u64 {
+            return null;
+        }
+    };
+    const env: versions.Env = .{ .implicit = .{ .clock = 1 }, .epoch_versions = .{ .ctx = &s, .get = none.get }, .reader = objects.objectReader(&s) };
+    const c: versions.Cancelled = .empty;
+    const asg = try versions.assignFromConsensus(a, &env, &.{.{ .key = .{ .digest = digest }, .shared = &.{} }}, &c);
+    // the next commit's prologue overtakes the transaction (it waited for randomness, or for the
+    // settlement its accumulator version comes from)
+    try s.commitTx(&.{ .digest = @splat(2), .td_bcs = "", .effects_bcs = "", .written = &.{try obj.of(a, clock_ty, obj.shared, clock_id, 6, 2000)} });
+
+    const item: exec_bridge.Item = .{ .key = .{ .digest = digest }, .kind = .user, .td_bcs = td_bcs, .digest = digest, .shared = asg.assigned[0].shared, .system = asg.assigned[0].system };
+    try testing.expect(r.ready(&item));
+    const e = r.run(a, &item) catch |err| {
+        std.debug.print("runner: {s}\n", .{r.lastError()});
+        return err;
+    };
+    const fx = (try bcs.decode(types.TransactionEffects, a, e.effects_bcs)).V2;
+    try testing.expect(fx.status == .Success);
+    try testing.expectEqual(@as(usize, 1), fx.unchanged_consensus_objects.len);
+    const u = fx.unchanged_consensus_objects[0];
+    try testing.expectEqual(clock_id, u[0].@"0".@"0");
+    try testing.expectEqual(@as(u64, 5), u[1].ReadOnlyRoot[0].@"0");
 }
 
 test "runner: funds withdraw scheduling in consensus order (NaiveFundsWithdrawScheduler)" {

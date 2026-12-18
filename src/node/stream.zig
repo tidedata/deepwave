@@ -177,7 +177,8 @@ pub fn replaceField(a: std.mem.Allocator, dst: []const u8, src: []const u8, fiel
 
 /// A gRPC status the server sent in the response head (a trailers-only response: HTTP 200,
 /// `grpc-status` among the headers, no body). sui-rpc-api answers that way when it refuses a
-/// subscription: UNAVAILABLE "subscription service is unavailable" at `max_subscribers`,
+/// subscription: RESOURCE_EXHAUSTED "subscription service is at capacity" at its subscriber limit
+/// (UNAVAILABLE "subscription service is unavailable" before 1.86),
 /// UNIMPLEMENTED on a node without the subscription service, a front end's RESOURCE_EXHAUSTED.
 pub const HeadStatus = struct {
     code: u32,
@@ -606,10 +607,10 @@ test "stream: request body and response parsing" {
 }
 
 test "stream: a trailers-only refusal in the head is an error, with its status" {
-    const head = try std.http.Client.Response.Head.parse("HTTP/1.1 200 OK\r\ncontent-type: application/grpc-web+proto\r\ngrpc-status: 14\r\ngrpc-message: subscription service is unavailable\r\ncontent-length: 0\r\n\r\n");
+    const head = try std.http.Client.Response.Head.parse("HTTP/1.1 200 OK\r\ncontent-type: application/grpc-web+proto\r\ngrpc-status: 8\r\ngrpc-message: subscription service is at capacity\r\ncontent-length: 0\r\n\r\n");
     const st = headStatus(head).?;
-    try std.testing.expectEqual(@as(u32, 14), st.code);
-    try std.testing.expectEqualStrings("subscription service is unavailable", st.message);
+    try std.testing.expectEqual(@as(u32, 8), st.code);
+    try std.testing.expectEqualStrings("subscription service is at capacity", st.message);
     const ok = try std.http.Client.Response.Head.parse("HTTP/1.1 200 OK\r\ncontent-type: application/grpc-web+proto\r\ntransfer-encoding: chunked\r\n\r\n");
     try std.testing.expect(headStatus(ok) == null);
     const zero = try std.http.Client.Response.Head.parse("HTTP/1.1 200 OK\r\ngrpc-status: 0\r\n\r\n");
@@ -659,7 +660,7 @@ fn freeStream(st: *Stream) void {
 
 test "stream: a server that refuses in the head gets paced attempts, not a reconnect loop" {
     var srv: netguard.TestServer = undefined;
-    try srv.start(std.testing.io, "HTTP/1.1 200 OK\r\ncontent-type: application/grpc-web+proto\r\ngrpc-status: 14\r\ngrpc-message: subscription service is unavailable\r\ncontent-length: 0\r\n\r\n");
+    try srv.start(std.testing.io, "HTTP/1.1 200 OK\r\ncontent-type: application/grpc-web+proto\r\ngrpc-status: 8\r\ngrpc-message: subscription service is at capacity\r\ncontent-length: 0\r\n\r\n");
     defer srv.stop();
     const st = try runAgainst(&srv, 1600, 2000, 2000);
     defer freeStream(st);

@@ -475,6 +475,11 @@ const UpstreamStore = struct {
         return self.object(arena, id, null);
     }
 
+    fn objectAt(ctx: *anyopaque, arena: Allocator, id: *const [32]u8, version: u64) ?[]const u8 {
+        const self: *UpstreamStore = @ptrCast(@alignCast(ctx));
+        return self.object(arena, id, version);
+    }
+
     fn makeRender(ctx: *anyopaque, arena: Allocator, objects: []const []const u8) ?*const serve.render_object.Ctx {
         return live.validators.RenderSource.make(arena, objects, ctx, getPackage);
     }
@@ -592,7 +597,7 @@ fn attachUpstream(gpa: Allocator, io: Io, ex: *live.LiveExecutor, up: *Upstream)
     ex.local = us.localEffects();
     ex.sig_env = .{ .aliases = us.aliasLookup() };
     ex.live_objects = us.liveObjects();
-    ex.render = .{ .ctx = us, .make = UpstreamStore.makeRender };
+    ex.render = .{ .ctx = us, .make = UpstreamStore.makeRender, .object = UpstreamStore.objectAt };
     return us;
 }
 

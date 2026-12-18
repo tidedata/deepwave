@@ -46,6 +46,7 @@ const status_mod = @import("status.zig");
 const locks_mod = @import("locks.zig");
 const tx_validator = @import("tx_validator.zig");
 const commit_log = @import("commit_log.zig");
+const queue_mod = @import("../checkpoints/queue.zig");
 
 const Allocator = std.mem.Allocator;
 pub const Id = tx_mod.Id;
@@ -250,6 +251,8 @@ pub const Stats = struct {
     rejected_by_vote: u64 = 0,
     skipped_duplicates: u64 = 0,
     pending_checkpoints: u64 = 0,
+    /// `consensus_handler_checkpoint_queue_forced_flushes`.
+    queue_forced_flushes: u64 = 0,
 };
 
 pub const Handler = struct {
@@ -1374,12 +1377,19 @@ pub const Handler = struct {
         const assigned_map = result.assigned;
         var pending_out: std.ArrayList(state_mod.PendingCheckpoint) = .empty;
         const qctx = QueueCtx{ .h = h, .arena = arena, .batch = batch, .roots = &qroots, .pending_tx = &queue_pending, .seq = &seq_no, .last_built = &last_built, .max_tx = max_tx, .min_interval = p.min_checkpoint_interval_ms, .out = &pending_out };
+        // push_commit: the regular chunks, a flush, then the randomness chunks, so that a checkpoint
+        // does not wait for this commit's randomness state update; a final round or a queue
+        // that stayed non-empty too long flushes both parts
+        var run: queue_mod.UndrainedRun = .{ .limit_ms = p.checkpoint_queue_force_drain_ms, .since = st.queue_undrained_since };
         for (chunks.items) |*c| try qctx.pushChunk(c, info);
-        try qctx.flush(info, info.timestamp, final_round);
-        if (should_write_random_checkpoint) {
-            for (rchunks.items) |*c| try qctx.pushChunk(c, info);
-            if (final_round) try qctx.flush(info, info.timestamp, true);
-        }
+        const forced_drain = run.expired(info.timestamp);
+        const force = final_round or forced_drain;
+        if (forced_drain) h.stats.queue_forced_flushes += 1;
+        try qctx.flush(info, info.timestamp, force);
+        for (rchunks.items) |*c| try qctx.pushChunk(c, info);
+        if (force) try qctx.flush(info, info.timestamp, true);
+        run.endCommit(info.timestamp, qroots.items.len == 0);
+        batch.queue_undrained_since = run.since;
         if (final_round and pending_out.items.len != 0) {
             // mark the last flush as last_of_epoch: it is already in the batch ops, patch it
             var i = batch.queue_ops.items.len;

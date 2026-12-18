@@ -1,10 +1,11 @@
-//! sui-node 1.83.1's RPC metrics (sui-rpc-api `metrics.rs` `RpcMetrics`), same names, labels,
+//! sui-node 1.86.1's RPC metrics (sui-rpc-api `metrics.rs` `RpcMetrics`), same names, labels,
 //! help texts and buckets, fed by the transport's request observer (serve/h2/obs.zig):
 //!
 //!   rpc_inflight_requests{path}            gauge
-//!   rpc_requests{path,status}              counter; status = gRPC code name from the response
-//!                                          head (`ok` when the head has none), else the HTTP
-//!                                          status; `canceled` when no response head was sent
+//!   rpc_requests{path,status}              counter; status = the grpc-status that ended the
+//!                                          response (trailers-only head or trailers; `ok` for a
+//!                                          gRPC-web stream), else the HTTP status; `canceled`
+//!                                          when the client left first, also mid-stream
 //!   rpc_request_latency{path}              histogram, until the response finished (Drop)
 //!   rpc_request_handler_latency{path}      histogram, until the response head
 //!   rpc_first_chunk_latency{path}          histogram, until the first body chunk
@@ -85,7 +86,7 @@ pub const RpcMetrics = struct {
 
     /// Makes this the process-wide request observer (serve/h2/obs.zig).
     pub fn install(m: *RpcMetrics) void {
-        m.observer = .{ .ctx = m, .begin = beginFn, .status = statusFn, .first_chunk = firstFn, .end = endFn };
+        m.observer = .{ .ctx = m, .begin = beginFn, .head = headFn, .status = statusFn, .first_chunk = firstFn, .end = endFn };
         obs.global.store(&m.observer, .release);
     }
 
@@ -156,11 +157,14 @@ pub const RpcMetrics = struct {
         return null;
     }
 
-    fn statusFn(ctx: *anyopaque, label: u16, status: u16, elapsed_ns: u64) void {
+    fn headFn(ctx: *anyopaque, label: u16, elapsed_ns: u64) void {
         const m: *RpcMetrics = @ptrCast(@alignCast(ctx));
-        const l = m.get(label);
-        l.handler.observe(elapsed_ns);
-        if (statusIndex(status)) |i| _ = l.status[i].fetchAdd(1, .monotonic);
+        m.get(label).handler.observe(elapsed_ns);
+    }
+
+    fn statusFn(ctx: *anyopaque, label: u16, status: u16) void {
+        const m: *RpcMetrics = @ptrCast(@alignCast(ctx));
+        if (statusIndex(status)) |i| _ = m.get(label).status[i].fetchAdd(1, .monotonic);
     }
 
     fn firstFn(ctx: *anyopaque, label: u16, elapsed_ns: u64) void {
@@ -307,10 +311,27 @@ test "rpc metrics: labels, statuses, buckets as sui-node" {
     try std.testing.expect(has(text, "rpc_request_latency_bucket{path=\"/sui.rpc.v2.LedgerService/GetObject\",le=\"+Inf\"} 2"));
     try std.testing.expect(has(text, "rpc_request_latency_count{path=\"/sui.rpc.v2.LedgerService/GetObject\"} 2"));
     try std.testing.expect(has(text, "rpc_first_chunk_latency_count{path=\"/sui.rpc.v2.LedgerService/GetObject\"} 1"));
+    // no response head yet: no handler latency sample either (`handler_latency_not_observed_...`)
+    try std.testing.expect(has(text, "rpc_request_handler_latency_count{path=\"/sui.rpc.v2.LedgerService/GetObject\"} 2"));
     t3.end(1_000);
+    // a stream counts when its trailers end it; one the client leaves before that is canceled
+    var t5: obs.Track = .{};
+    t5.begin("/sui.rpc.v2.LedgerService/GetObject", true, 0);
+    t5.head(1_000);
+    t5.firstChunk(2_000);
+    t5.status(obs.grpcLabel(.deadline_exceeded), 3_000);
+    t5.end(3_000);
+    var t6: obs.Track = .{};
+    t6.begin("/sui.rpc.v2.LedgerService/GetObject", true, 0);
+    t6.head(1_000);
+    t6.firstChunk(2_000);
+    t6.end(3_000);
     var out2: std.Io.Writer.Allocating = .init(gpa);
     defer out2.deinit();
     try m.render(&out2.writer);
-    try std.testing.expect(has(out2.writer.buffered(), "rpc_requests{path=\"/sui.rpc.v2.LedgerService/GetObject\",status=\"canceled\"} 1"));
+    try std.testing.expect(has(out2.writer.buffered(), "rpc_requests{path=\"/sui.rpc.v2.LedgerService/GetObject\",status=\"canceled\"} 2"));
+    try std.testing.expect(has(out2.writer.buffered(), "rpc_requests{path=\"/sui.rpc.v2.LedgerService/GetObject\",status=\"deadline-exceeded\"} 1"));
+    try std.testing.expect(has(out2.writer.buffered(), "rpc_requests{path=\"/sui.rpc.v2.LedgerService/GetObject\",status=\"ok\"} 1"));
+    try std.testing.expect(has(out2.writer.buffered(), "rpc_request_handler_latency_count{path=\"/sui.rpc.v2.LedgerService/GetObject\"} 4"));
     try std.testing.expect(has(out2.writer.buffered(), "rpc_inflight_requests{path=\"/sui.rpc.v2.LedgerService/GetObject\"} 0"));
 }

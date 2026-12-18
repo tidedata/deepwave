@@ -24,6 +24,7 @@ const rpc_exec = @import("rpc_exec");
 const tx_mod = @import("tx.zig");
 
 const checks = rpc_exec.checks;
+const regulation = rpc_exec.regulation;
 const usersig = rpc_exec.live.usersig;
 const txdeny = rpc_exec.txdeny;
 const Allocator = std.mem.Allocator;
@@ -160,12 +161,14 @@ pub fn checkInputs(arena: Allocator, env: *const Env, u: *const tx_mod.UserTx, o
         o.* = state.latest(&r.id) orelse return try checks.userInput(arena, "Could not find the referenced object {s} at version Some(SequenceNumber({d}))", .{ checks.hex(&r.id).s(), r.version });
     }
 
-    if (try checks.transactionInput(arena, cfg, env.rgp, td, loaded, recv.items, recv_objs)) |f| return f;
+    if (try checks.transactionInput(arena, cfg, env.rgp, env.epoch, td, loaded, recv.items, recv_objs)) |f| return f;
     // check_non_system_packages_to_be_published (G19)
     if (try rpc_exec.pkgverify.check(arena, cfg, td)) |f| return f;
 
-    // handle_coin_deny_list_checks
-    if (try checks.coinDenyForSigning(arena, cfg, td, state, loaded, recv_objs, withdrawals)) |f| return f;
+    // handle_coin_deny_list_checks, then handle_coin_regulation_checks (one count of type reads)
+    var type_reads: u64 = 0;
+    if (try checks.coinDenyForSigning(arena, cfg, td, state, loaded, recv_objs, withdrawals, &type_reads)) |f| return f;
+    if (try regulation.coinRegulationForSigning(arena, cfg, td, env.epoch, state, loaded, recv.items, recv_objs, withdrawals, &type_reads)) |f| return f;
 
     // validate_owned_object_versions: owned (non-immutable) inputs are live at the claimed ref
     for (loaded) |l| switch (l.kind) {
@@ -181,7 +184,7 @@ pub fn checkInputs(arena: Allocator, env: *const Env, u: *const tx_mod.UserTx, o
         },
         else => {},
     };
-    return null;
+    return regulation.seizeAuthsForFrozen(arena, cfg, state, loaded);
 }
 
 fn loadedOf(arena: Allocator, kind: checks.InputKind, raw: []const u8) Error!checks.Loaded {

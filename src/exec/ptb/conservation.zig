@@ -102,8 +102,19 @@ pub fn reservations(arena: Allocator, data: *const types.TransactionDataV1, enab
     return list.items;
 }
 
+/// The coin-reservation inputs' part of `compute_input_reservations`: sui-core hands the executor
+/// a kind in which each is a sender FundsWithdrawal of its `Balance<t>`
+/// (`rewrite_transaction_for_coin_reservations`).
+pub fn addCoinReservations(arena: Allocator, budgets: []const Budget, coin: []const Budget) ![]const Budget {
+    if (coin.len == 0) return budgets;
+    var list: std.ArrayList(Budget) = .empty;
+    try list.appendSlice(arena, budgets);
+    for (coin) |b| try addBudget(arena, &list, b.key, b.amount);
+    return list.items;
+}
+
 /// `Balance::type_tag(t)`: `0x2::balance::Balance<t>`.
-fn balanceOf(arena: Allocator, t: types.TypeTag) !types.TypeTag {
+pub fn balanceOf(arena: Allocator, t: types.TypeTag) !types.TypeTag {
     var two: Id = @splat(0);
     two[31] = 2;
     return .{ .@"struct" = .{ .address = .{ .@"0" = two }, .module = .{ .@"0" = "balance" }, .name = .{ .@"0" = "Balance" }, .type_args = try arena.dupe(types.TypeTag, &.{t}) } };
@@ -273,6 +284,27 @@ test "input reservations: withdrawals by owner and type, address-balance gas, co
     data.gas_data.payment = &refs;
     data.gas_data.price = 1000;
     try testing.expectEqual(@as(u64, 7 + 300), (try reservations(a, &data, true))[1].amount);
+}
+
+test "coin-reservation inputs add to the budget of their key, saturating" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const sui_ty = try suiBalanceBytes(a);
+    const key: Key = .{ .addr = addr(1), .ty = sui_ty };
+    const gas = [_]Budget{.{ .key = key, .amount = 1000 }};
+    const events = [_]run.AccWrite{ try suiEvent(a, addr(1), -900), try suiEvent(a, addr(1), -500) };
+    // gas from the sender's balance and a spent reservation of 500
+    try testing.expect(!try addressBalanceHolds(a, &events, 0, 1, &gas));
+    const both = try addCoinReservations(a, &gas, &.{.{ .key = key, .amount = 500 }});
+    try testing.expectEqual(@as(usize, 1), both.len);
+    try testing.expectEqual(@as(u64, 1500), both[0].amount);
+    try testing.expect(try addressBalanceHolds(a, &events, 0, 1, both));
+    // `saturating_add` in temporary_store.rs; another owner has its own entry
+    const max = try addCoinReservations(a, &gas, &.{ .{ .key = key, .amount = std.math.maxInt(u64) }, .{ .key = .{ .addr = addr(2), .ty = sui_ty }, .amount = 3 } });
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), max[0].amount);
+    try testing.expectEqual(@as(u64, 3), max[1].amount);
+    try testing.expectEqual(@as(u64, 1000), gas[0].amount);
 }
 
 /// temporary_store.rs `declared_packages` / invariants.rs `check_published_packages`

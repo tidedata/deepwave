@@ -1,0 +1,28 @@
+[package]
+name = "zui-truth-linking"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Ground truth for linking: Mysten's executor over transactions whose packages do not link together (missing or older dependencies, module cycles)"
+
+# Standalone workspace; ../../sui is the Mysten tree (tools/setup-sui.sh), 1.85 or newer.
+[workspace]
+
+[dependencies]
+sui-types = { path = "../../sui/crates/sui-types" }
+sui-protocol-config = { path = "../../sui/crates/sui-protocol-config" }
+sui-execution = { path = "../../sui/sui-execution" }
+sui-framework-snapshot = { path = "../../sui/crates/sui-framework-snapshot" }
+move-core-types = { path = "../../sui/external-crates/move/crates/move-core-types" }
+move-binary-format = { path = "../../sui/external-crates/move/crates/move-binary-format" }
+bcs = "0.1.4"
+serde_json = { version = "1", features = ["preserve_order"] }
+anyhow = "1"
+hex = "0.4"
+prometheus = "0.14"
+
+[patch.crates-io]
+h2 = { git = "https://github.com/nickvikeras/h2", rev = "44260b15da7d6cf15c241295a2d27917c157f4c8" }
+
+[profile.release]
+debug = 1

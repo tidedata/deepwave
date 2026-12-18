@@ -17,6 +17,11 @@ pub const Rules = struct {
     /// Type layouts count nodes the old way (v0..v2, v3 before `variant_nodes`, protocol 72):
     /// `host.Limits.legacy`.
     legacy_layout_count: bool = false,
+    /// Type limits are solved from size formulae (`type_size_formulae.rs`): `Session.checkTerm`,
+    /// `checkDatatypeTerms`, `valueDepth`. All of execution version 5.
+    size_formulae: bool = false,
+    /// `VMConfig::type_instantiation_charge_threshold` (protocol 147; None in v0..v4).
+    type_instantiation_charge_threshold: ?u64 = null,
 
     pub const latest: Rules = .{};
 
@@ -25,6 +30,8 @@ pub const Rules = struct {
         return .{
             .execution_version = ev,
             .legacy_layout_count = ev < 4 and (ev < 3 or !cfg.feature_flags.variant_nodes),
+            .size_formulae = ev >= 5,
+            .type_instantiation_charge_threshold = if (ev >= 5) cfg.type_instantiation_charge_threshold else null,
         };
     }
 
@@ -38,4 +45,10 @@ test "rules by protocol version" {
     try std.testing.expect((Rules.of(try protocol.get(118, .mainnet))).legacyVm());
     try std.testing.expect(!(Rules.of(try protocol.get(119, .mainnet))).legacyVm());
     try std.testing.expect(!(Rules.of(try protocol.get(143, .mainnet))).legacyVm());
+    try std.testing.expect(!(Rules.of(try protocol.get(142, .mainnet))).size_formulae);
+    try std.testing.expect((Rules.of(try protocol.get(143, .mainnet))).size_formulae);
+    const r146 = Rules.of(try protocol.get(146, .mainnet));
+    try std.testing.expect(r146.size_formulae and r146.type_instantiation_charge_threshold == null);
+    const r147 = Rules.of(try protocol.get(147, .mainnet));
+    try std.testing.expect(r147.size_formulae and r147.type_instantiation_charge_threshold.? == 2);
 }

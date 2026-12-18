@@ -604,6 +604,8 @@ pub const Flags = struct {
     accept_passkey_in_multisig: bool,
     accept_mldsa65_in_multisig: bool,
     additional_multisig_checks: bool,
+    /// Absent in truth written before sui-types 1.86.
+    secp256r1_strict_public_keys: bool = false,
     validate_zklogin_public_identifier: bool,
     verify_legacy_zklogin_address: bool,
     zklogin_max_epoch_upper_bound_delta: ?u64 = null,
@@ -720,6 +722,7 @@ fn envOfFlags(epoch: u64, f: *const Flags) user.UserSigEnv {
         .accept_passkey_in_multisig = f.accept_passkey_in_multisig,
         .accept_mldsa65_in_multisig = f.accept_mldsa65_in_multisig,
         .additional_multisig_checks = f.additional_multisig_checks,
+        .secp256r1_strict_public_keys = f.secp256r1_strict_public_keys,
         .validate_zklogin_public_identifier = f.validate_zklogin_public_identifier,
         .verify_legacy_zklogin_address = f.verify_legacy_zklogin_address,
         .zklogin_max_epoch_upper_bound_delta = f.zklogin_max_epoch_upper_bound_delta,
@@ -1679,4 +1682,35 @@ fn benchFast(ctx: *harness.Ctx) !void {
         }
     }
     ctx.stderr.flush() catch {};
+}
+
+/// `zui-truth-sig r1strict` (sui-types mainnet-v1.86.1): secp256r1 keys in the SEC1 compact
+/// encoding, with `secp256r1_strict_public_keys` off and on.
+pub const r1_strict_vectors = @embedFile("testdata/r1_strict.jsonl");
+
+pub const R1StrictVec = struct { id: []const u8, flags: Flags, msg: []const u8, sig: []const u8, author: []const u8, v: []const u8, err: ?[]const u8 };
+
+test "secp256r1_strict_public_keys: verdicts equal sui-types 1.86.1 (r1_strict.jsonl)" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const no_jwks: JwkList = .{ .items = &.{} };
+    var n: usize = 0;
+    var it = harness.lines(r1_strict_vectors);
+    while (it.next()) |line| : (n += 1) {
+        const v = try std.json.parseFromSliceLeaky(R1StrictVec, a, line, .{ .ignore_unknown_fields = true });
+        const env = envWithJwks(0, &v.flags, &no_jwks);
+        var author: user.Address = undefined;
+        _ = try std.fmt.hexToBytes(&author, v.author);
+        const bytes = try unhex(a, v.sig);
+        const scratch = try a.alloc(u8, user.scratchLen(bytes.len));
+        var p: user.Parsed = undefined;
+        try std.testing.expect(user.parse(bytes, &p, scratch) == null);
+        const got = try user.verifyParsed(&env, &p, &user.intentDigest(try unhex(a, v.msg)), &author, scratch);
+        std.testing.expectEqualStrings(v.v, got.truthName()) catch |e| {
+            std.debug.print("{s}\n", .{v.id});
+            return e;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 70), n);
 }

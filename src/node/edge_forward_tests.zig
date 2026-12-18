@@ -639,6 +639,7 @@ test "edge forward conformance: the grpc-v2 requests answered by a core and by a
             "/sui.rpc.v2.StateService/GetBalance",                         "/sui.rpc.v2.StateService/ListOwnedObjects",
             "/sui.rpc.v2.StateService/ListDynamicFields",                  "/sui.rpc.v2.StateService/GetCoinInfo",
             "/sui.rpc.v2.StateService/ListBalances",                       "/sui.rpc.v2.MovePackageService/GetPackage",
+            "/sui.rpc.v2.StateService/BatchGetBalances",                   "/sui.rpc.v2.StateService/ListObjects",
             "/sui.rpc.v2.MovePackageService/GetDatatype",                  "/sui.rpc.v2.MovePackageService/GetFunction",
             "/sui.rpc.v2.MovePackageService/ListPackageVersions",          "/sui.rpc.v2.NameService/LookupName",
             "/sui.rpc.v2.NameService/ReverseLookupName",                   "/sui.rpc.v2.TransactionExecutionService/ExecuteTransaction",

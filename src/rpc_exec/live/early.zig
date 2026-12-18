@@ -12,8 +12,8 @@
 //! With the epoch environment and latest-object reads (`LiveObjects.env`/`latest`), the rest of
 //! `check_transaction_validity` in sui-node's order: `validity_check` (transaction limits, gas
 //! price, expiration), then the input loader and `check_transaction_input` (gas budget and
-//! balance, ownership, receiving objects) through the simulate lane's `checks.zig`, with sui-node's
-//! texts. A retriable outcome (an object or package this node does not have) rejects nothing, as
+//! balance, ownership, receiving objects), the coin deny list and `sui::coin_regulation`, through the
+//! simulate lane's `checks.zig` and `regulation.zig`, with sui-node's texts. A retriable outcome (an object or package this node does not have) rejects nothing, as
 //! in sui-node; transactions paying gas from an address balance skip the input checks (their
 //! withdrawal checks are not ported here), so deepwave never refuses a transaction sui-node accepts.
 const std = @import("std");
@@ -28,6 +28,8 @@ const drv = @import("../driver/driver.zig");
 const LocalEffects = @import("local.zig").LocalEffects;
 const exec = @import("exec");
 const EpochEnv = @import("../root.zig").EpochEnv;
+const regulation = @import("../regulation.zig");
+const State = @import("../state.zig").State;
 
 /// sui-node `TransactionDriverConfig::enable_early_validation` (fullnode.yaml
 /// `transaction-driver-config.enable-early-validation`, deepwave `--early-validation`). Off skips
@@ -96,7 +98,8 @@ fn failOf(f: checks.Fail) ?errors.SubmissionError {
 
 const Outcome = union(enum) { pass, reject: errors.SubmissionError, stop };
 
-/// `validity_check`, the input loader and `check_transaction_input`.
+/// `validity_check`, the input loader, `check_transaction_input` and the coin deny list and coin
+/// regulation checks.
 fn denyChecks(arena: Allocator, live: LiveObjects, env: *const EpochEnv, td: *const types.TransactionDataV1, sigs: []const []const u8) Allocator.Error!Outcome {
     if (checks.isSystemKind(&td.kind)) return .pass;
     const vctx: checks.ValidityCtx = .{ .cfg = env.cfg, .epoch = env.epoch, .chain_id = env.chain_id, .rgp = env.rgp, .committee_size = env.committee_size };
@@ -145,12 +148,49 @@ fn denyChecks(arena: Allocator, live: LiveObjects, env: *const EpochEnv, td: *co
     }
     const recv_objs = try arena.alloc(?[]const u8, recv.items.len);
     for (recv.items, recv_objs) |r, *o| o.* = latest(live.ctx, arena, &r.id) orelse return .stop;
-    if (checks.transactionInput(arena, env.cfg, env.rgp, td, loaded, recv.items, recv_objs) catch |e| switch (e) {
+    if (checks.transactionInput(arena, env.cfg, env.rgp, env.epoch, td, loaded, recv.items, recv_objs) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .stop,
+    }) |f| return if (failOf(f)) |x| .{ .reject = x } else .stop;
+    // handle_coin_deny_list_checks, then handle_coin_regulation_checks (no withdrawals: a
+    // transaction with any passed above)
+    const ls: LiveState = .{ .live = live, .arena = arena };
+    const st = ls.state();
+    var type_reads: u64 = 0;
+    if (checks.coinDenyForSigning(arena, env.cfg, td, st, loaded, recv_objs, &.{}, &type_reads) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .stop,
+    }) |f| return if (failOf(f)) |x| .{ .reject = x } else .stop;
+    if (regulation.coinRegulationForSigning(arena, env.cfg, td, env.epoch, st, loaded, recv.items, recv_objs, &.{}, &type_reads) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .stop,
     }) |f| return if (failOf(f)) |x| .{ .reject = x } else .stop;
     return .pass;
 }
+
+/// `LiveObjects` as the signing checks' state reads.
+const LiveState = struct {
+    live: LiveObjects,
+    arena: Allocator,
+
+    fn state(s: *const LiveState) State {
+        return .{ .ctx = s, .vtable = &vtable };
+    }
+    fn latestFn(ctx: *const anyopaque, id: *const [32]u8) ?[]const u8 {
+        const s: *const LiveState = @ptrCast(@alignCast(ctx));
+        const f = s.live.latest orelse return null;
+        return f(s.live.ctx, s.arena, id);
+    }
+    fn atFn(ctx: *const anyopaque, id: *const [32]u8, version: u64) ?[]const u8 {
+        const s: *const LiveState = @ptrCast(@alignCast(ctx));
+        return s.live.at(s.live.ctx, s.arena, id, version);
+    }
+    /// Not read by the signing checks.
+    fn childFn(_: *const anyopaque, _: *const [32]u8, _: u64) ?[]const u8 {
+        return null;
+    }
+    const vtable: State.VTable = .{ .latest = latestFn, .at = atFn, .child_at_most = childFn };
+};
 
 /// `pre_object_load_checks`' deny checks (transaction-deny-config), right after `validity_check`.
 fn txDeny(arena: Allocator, live: LiveObjects, td: *const types.TransactionDataV1, sigs: []const []const u8) Allocator.Error!Outcome {

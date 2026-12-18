@@ -51,6 +51,9 @@ pub const ExecuteRequest = struct {
 pub const RenderHook = struct {
     ctx: *anyopaque,
     make: *const fn (ctx: *anyopaque, arena: Allocator, objects: []const []const u8) ?*const serve.render_object.Ctx,
+    /// BCS(Object) at (id, version) from the node's store (`multi_get_objects_by_key`): the
+    /// read-only consensus inputs, which the executor does not return. Null: they stay untyped.
+    object: ?*const fn (ctx: *anyopaque, arena: Allocator, id: *const [32]u8, version: u64) ?[]const u8 = null,
 };
 
 /// `TransactionExecutor::execute_transaction`: the orchestrator in a node. Its `ok` response is
@@ -92,7 +95,7 @@ pub fn executeTransaction(arena: Allocator, executor: Executor, body: []const u8
         .ok => |q| q,
     };
     const rctx: ?*const serve.render_object.Ctx = if (executor.render) |h| h.make(h.ctx, arena, q.output_objects orelse &.{}) else null;
-    return .{ .ok = try renderWith(arena, m, &exec_req, q, rctx) };
+    return .{ .ok = try renderWith(arena, m, &exec_req, q, rctx, try readOnlyObjects(arena, m, q.effects, executor.render)) };
 }
 
 /// The answer of a node that cannot execute (no `--execute-epoch-from`). sui-node's tonic
@@ -190,19 +193,45 @@ fn validate(arena: Allocator, body: []const u8) Allocator.Error!union(enum) { ok
     return .{ .ok = .{ .data_bcs = data_bcs, .data = data, .sigs = sigs, .tree = tree } };
 }
 
-/// The `ExecuteTransactionResponse` for a finalized transaction.
-pub fn render(arena: Allocator, m: mask.Mask, req: *const ExecuteRequest, q: drv.QuorumResponse) Allocator.Error![]const u8 {
-    return renderWith(arena, m, req, q, null);
+/// The objects `execute_transaction` adds to its set once the response's `objects` are rendered:
+/// the read-only consensus inputs, for their unchanged entries' `object_type`. A version the
+/// store no longer holds is left out (its entry stays untyped).
+fn readOnlyObjects(arena: Allocator, m: mask.Mask, effects: []const u8, hook: ?RenderHook) Allocator.Error![]const []const u8 {
+    const h = hook orelse return &.{};
+    const object = h.object orelse return &.{};
+    const em = m.subtree("effects") orelse return &.{};
+    if (!em.contains("unchanged_consensus_objects")) return &.{};
+    const eff = bcs.decode(types.TransactionEffects, arena, effects) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{}, // renderWith reports it
+    };
+    var out: std.ArrayList([]const u8) = .empty;
+    switch (eff) {
+        .V1 => |v| for (v.shared_objects) |r| {
+            if (object(h.ctx, arena, &r.@"0".@"0".@"0", r.@"1".@"0")) |raw| try out.append(arena, raw);
+        },
+        .V2 => |v| for (v.unchanged_consensus_objects) |e| switch (e.@"1") {
+            .ReadOnlyRoot => |r| if (object(h.ctx, arena, &e.@"0".@"0".@"0", r.@"0".@"0")) |raw| try out.append(arena, raw),
+            else => {},
+        },
+    }
+    return out.items;
 }
 
-pub fn renderWith(arena: Allocator, m: mask.Mask, req: *const ExecuteRequest, q: drv.QuorumResponse, rctx: ?*const serve.render_object.Ctx) Allocator.Error![]const u8 {
+/// The `ExecuteTransactionResponse` for a finalized transaction.
+pub fn render(arena: Allocator, m: mask.Mask, req: *const ExecuteRequest, q: drv.QuorumResponse) Allocator.Error![]const u8 {
+    return renderWith(arena, m, req, q, null, &.{});
+}
+
+/// `read_only`: objects that only type the effects' entries, never part of `objects`.
+pub fn renderWith(arena: Allocator, m: mask.Mask, req: *const ExecuteRequest, q: drv.QuorumResponse, rctx: ?*const serve.render_object.Ctx, read_only: []const []const u8) Allocator.Error![]const u8 {
     const ins = if (req.include_input_objects) q.input_objects orelse &.{} else &.{};
     const outs = if (req.include_output_objects) q.output_objects orelse &.{} else &.{};
     const raws = try arena.alloc([]const u8, ins.len + outs.len);
     @memcpy(raws[0..ins.len], ins);
     @memcpy(raws[ins.len..], outs);
-    const Ctx = struct { arena: Allocator, m: mask.Mask, req: *const ExecuteRequest, q: drv.QuorumResponse, raws: []const []const u8, rctx: ?*const serve.render_object.Ctx };
-    const ctx: Ctx = .{ .arena = arena, .m = m, .req = req, .q = q, .raws = raws, .rctx = rctx };
+    const Ctx = struct { arena: Allocator, m: mask.Mask, req: *const ExecuteRequest, q: drv.QuorumResponse, raws: []const []const u8, rctx: ?*const serve.render_object.Ctx, read_only: []const []const u8 };
+    const ctx: Ctx = .{ .arena = arena, .m = m, .req = req, .q = q, .raws = raws, .rctx = rctx, .read_only = read_only };
     var cap: usize = 1024 + q.effects.len * 4 + req.data_bcs.len * 2;
     for (raws) |r| cap += r.len * 2;
     if (q.events) |e| cap += e.len * 2;
@@ -223,7 +252,7 @@ fn writeResponse(w: *proto.Writer, ctx: anytype) !void {
     const arena = ctx.arena;
     const m = ctx.m;
     const t = try w.begin(1, ctx.q.effects.len + 256);
-    var set = try serve.objset.ObjSet.build(arena, ctx.raws);
+    var set = try serve.objset.ObjSet.build(arena, try std.mem.concat(arena, []const u8, &.{ ctx.raws, ctx.read_only }));
     const eff = try bcs.decode(types.TransactionEffects, arena, ctx.q.effects);
     try writeExecuted(arena, w, m, .{
         .transaction = ctx.req.data_bcs,

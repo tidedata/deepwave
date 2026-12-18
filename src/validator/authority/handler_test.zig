@@ -394,3 +394,37 @@ test "the commit-interval ring takes the raw commit timestamp, the prologue the 
     // commit_interval_estimate = (1600 - 400) div_ceil 3 = 400 ms
     try std.testing.expectEqual(@as(?u64, 400), state_mod.EpochState.intervalOf(rig.st.commit_times.items));
 }
+
+test "a checkpoint queue that stays non-empty is flushed after checkpoint_queue_max_undrained_ms" {
+    const gpa = std.testing.allocator;
+    for ([_]?u64{ null, 1000 }) |limit| {
+        var rig: Rig = undefined;
+        var p = testParams();
+        // every commit overflows one transaction and restarts the 250 ms interval
+        p.max_tx_per_checkpoint = 1;
+        p.checkpoint_queue_force_drain_ms = limit;
+        try Rig.init(gpa, &rig, p);
+        defer rig.deinit();
+        var ar: std.heap.ArenaAllocator = .init(gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        for (1..24) |i| {
+            const ts = 1900 + i * 100;
+            try rig.h.handleCommit(a, &(try subDag(a, @intCast(i), ts, &.{try block(a, @intCast(9 + i), 0, @intCast(i), &.{})})));
+            // commit 1 flushes by time; commit 2 starts a run, flushed 1000 ms later by commit 12;
+            // commit 13 starts the next one
+            const drained = i == 1 or (limit != null and (i == 12 or i == 23));
+            try std.testing.expectEqual(drained, rig.st.queue.items.len == 0);
+            const since: ?u64 = if (limit == null or drained) null else if (i < 12) 2100 else 3200;
+            try std.testing.expectEqual(since, rig.st.queue_undrained_since);
+            // a restart in the middle of a run keeps it
+            var st2 = state_mod.EpochState.init(gpa);
+            defer st2.deinit();
+            try rig.log.replay(state_mod.Replay{ .state = &st2 }, state_mod.Replay.visit);
+            try std.testing.expectEqual(since, st2.queue_undrained_since);
+        }
+        try std.testing.expectEqual(@as(u64, if (limit == null) 0 else 2), rig.h.stats.queue_forced_flushes);
+    }
+    try std.testing.expectEqual(@as(?u64, null), env_mod.Params.fromProtocol(try protocol.get(145, .mainnet), 1, 0, 1000).checkpoint_queue_force_drain_ms);
+    try std.testing.expectEqual(@as(?u64, 1000), env_mod.Params.fromProtocol(try protocol.get(146, .mainnet), 1, 0, 1000).checkpoint_queue_force_drain_ms);
+}

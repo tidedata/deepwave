@@ -593,6 +593,11 @@ const Change = struct {
     }
 };
 
+/// Tests and conformance suites only, for captures taken from a sui-node before 1.86: effects as it
+/// rendered them (no `value_kind`, only integer accumulator values, an object_type on every
+/// unchanged consensus object the object set holds).
+pub var before_186: bool = false;
+
 fn writeAccumulator(w: *Writer, field: u32, a: types.AccumulatorWriteV1) Error!void {
     const m = try w.begin(field, 150);
     try ro.addrStr(w, 1, &a.address.address.@"0");
@@ -603,9 +608,31 @@ fn writeAccumulator(w: *Writer, field: u32, a: types.AccumulatorWriteV1) Error!v
         .Merge => 1,
         .Split => 2,
     });
-    switch (a.value) {
-        .Integer => |v| try w.uint(5, v),
-        else => {}, // Rust leaves tuple and event-digest values unset (TODO upstream)
+    if (before_186) {
+        if (a.value == .Integer) try w.uint(5, a.value.Integer);
+        return w.end(m);
+    }
+    switch (a.value) { // value_kind (4), then the value of that kind
+        .Integer => |v| {
+            try w.uint(4, 1);
+            try w.uint(5, v);
+        },
+        .IntegerTuple => |v| {
+            try w.uint(4, 2);
+            const t = try w.begin(6, 20); // repeated uint64, packed
+            try w.varint(v.@"0");
+            try w.varint(v.@"1");
+            try w.end(t);
+        },
+        .EventDigest => |list| {
+            try w.uint(4, 3);
+            for (list) |e| {
+                const em = try w.begin(7, 64);
+                try w.uint(1, e.@"0");
+                try ro.str32(w, 2, &e.@"1".@"0");
+                try w.end(em);
+            }
+        },
     }
     try w.end(m);
 }
@@ -680,7 +707,10 @@ fn annotateChange(arena: Allocator, in: *const Input, c: *Change) Error!void {
     c.object_type = try set.typeString(arena, &c.id, v);
 }
 
+/// `annotate_effects_object_types`: only a read-only root names a live object at its version; the
+/// other kinds carry no type, even when the object set holds an object at that key.
 fn annotateUnchanged(arena: Allocator, in: *const Input, u: *Unchanged) Error!void {
+    if (u.kind != 1 and !before_186) return;
     const set = in.objects orelse return;
     u.object_type = try set.typeString(arena, &u.id, u.version orelse 0);
 }
@@ -874,4 +904,78 @@ pub fn writeExecuted(arena: Allocator, w: *Writer, m: Mask, in: Input) Error!voi
         const ev = try bcs.decode(types.TransactionEvents, arena, eb);
         try writeEventsCtx(arena, w, 5, sm, eb, ev, if (ev_digest) |*d| d else null, in.render);
     };
+}
+
+/// One row of vectors/effects-1.86.1.txt (tools/truth/rpc-misc `effects`).
+fn testEffects(a: Allocator, name: []const u8, objects: ?*objset.ObjSet) !struct { got: []const u8, want: []const u8 } {
+    var lines = std.mem.tokenizeScalar(u8, @embedFile("vectors/effects-1.86.1.txt"), '\n');
+    while (lines.next()) |line| {
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        if (!std.mem.eql(u8, cols.next().?, name)) continue;
+        var tree = try mask.Tree.parse(a, cols.next().?);
+        const raw_hex = cols.next().?;
+        const raw = try a.alloc(u8, raw_hex.len / 2);
+        _ = try std.fmt.hexToBytes(raw, raw_hex);
+        const want_hex = cols.next().?;
+        const want = try a.alloc(u8, want_hex.len / 2);
+        _ = try std.fmt.hexToBytes(want, want_hex);
+        const eff = try bcs.decode(types.TransactionEffects, a, raw);
+        const in: Input = .{ .transaction = "", .signatures = &.{}, .effects = raw, .events = null, .objects = objects };
+        var w = Writer.init(try a.alloc(u8, 16 * 1024));
+        try writeEffects(a, &w, 1, tree.mask(), raw, eff, &in);
+        var r = proto.Reader.init(w.bytesWritten());
+        return .{ .got = try proto.Reader.bytesOf((try r.next()).?), .want = want };
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "effects equal sui-types' proto conversion: accumulator writes of every kind, TRANSACTION_EXPIRED" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for ([_][]const u8{ "accumulator-writes", "transaction-expired", "unchanged-consensus" }) |name| {
+        const x = try testEffects(arena_state.allocator(), name, null);
+        try std.testing.expectEqualSlices(u8, x.want, x.got);
+    }
+}
+
+test "only a read-only root gets an object_type among unchanged consensus objects" {
+    // render.rs `only_read_only_root_unchanged_consensus_objects_get_object_type`: a
+    // checkpoint-wide set that holds an object at every entry's version
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var raws: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, @embedFile("vectors/effects-1.86.1.txt"), '\n');
+    while (lines.next()) |line| if (std.mem.startsWith(u8, line, "object\t")) {
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        _ = cols.next();
+        _ = cols.next();
+        const hex = cols.next().?;
+        const raw = try a.alloc(u8, hex.len / 2);
+        _ = try std.fmt.hexToBytes(raw, hex);
+        try raws.append(a, raw);
+    };
+    try std.testing.expectEqual(@as(usize, 4), raws.items.len);
+    var set = try objset.ObjSet.build(a, raws.items);
+    const x = try testEffects(a, "unchanged-consensus", &set);
+    var r = proto.Reader.init(x.got);
+    var kinds: usize = 0;
+    while (try r.next()) |f| {
+        try std.testing.expectEqual(@as(u32, 13), f.number);
+        var kind: u64 = 0;
+        var ty: ?[]const u8 = null;
+        var u = proto.Reader.init(try proto.Reader.bytesOf(f));
+        while (try u.next()) |g| switch (g.number) {
+            1 => kind = try proto.Reader.varintOf(g),
+            5 => ty = try proto.Reader.stringOf(g),
+            else => {},
+        };
+        kinds += 1;
+        try std.testing.expectEqual(kinds, kind);
+        if (kind == 1)
+            try std.testing.expectEqualStrings("0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>", ty.?)
+        else
+            try std.testing.expect(ty == null);
+    }
+    try std.testing.expectEqual(@as(usize, 5), kinds);
 }

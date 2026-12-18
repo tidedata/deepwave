@@ -1,0 +1,30 @@
+[package]
+name = "zui-statesvc-truth"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "StateService truth for zui: Mysten's own cursor, filter and key-range code (included by path) over a list of inputs"
+
+# Standalone workspace. ../../sui is the symlink made by tools/setup-sui.sh. Needs 1.86.1 or newer:
+# the included files do not exist before it. Cargo.lock starts as a copy of sui's.
+[workspace]
+
+[features]
+sui_186 = []
+
+[dependencies]
+sui-types = { path = "../../sui/crates/sui-types" }
+sui-rpc-api = { path = "../../sui/crates/sui-rpc-api" }
+sui-rpc-store = { path = "../../sui/crates/sui-rpc-store" }
+sui-inverted-index = { path = "../../sui/crates/sui-inverted-index" }
+sui-consistent-store = { path = "../../sui/crates/sui-consistent-store" }
+move-core-types = { path = "../../sui/external-crates/move/crates/move-core-types" }
+sui-rpc = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "e0130f12015041c2ae15cd57443fbee141d789e9", features = ["unstable"] }
+bcs = "0.1.4"
+bytes = "1"
+prost = "0.14.1"
+serde = { version = "1", features = ["derive"] }
+anyhow = "1"
+hex = "0.4"
+tonic = "0.14"
+

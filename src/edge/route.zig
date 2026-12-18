@@ -31,8 +31,10 @@ pub const Method = enum(u8) {
     list_events,
     list_dynamic_fields,
     list_owned_objects,
+    list_objects,
     get_coin_info,
     get_balance,
+    batch_get_balances,
     list_balances,
     get_package,
     get_datatype,
@@ -54,7 +56,7 @@ pub const Method = enum(u8) {
     /// Server-streaming methods: their forwarded form runs on a stream pump.
     pub fn streams(m: Method) bool {
         return switch (m) {
-            .list_checkpoints, .list_transactions, .list_events, .subscribe_checkpoints, .subscribe_transactions, .subscribe_events => true,
+            .list_checkpoints, .list_transactions, .list_events, .list_objects, .subscribe_checkpoints, .subscribe_transactions, .subscribe_events => true,
             else => false,
         };
     }
@@ -75,8 +77,10 @@ pub const paths = [_]Entry{
     .{ .path = "/sui.rpc.v2.LedgerService/ListEvents", .method = .list_events },
     .{ .path = "/sui.rpc.v2.StateService/ListDynamicFields", .method = .list_dynamic_fields },
     .{ .path = "/sui.rpc.v2.StateService/ListOwnedObjects", .method = .list_owned_objects },
+    .{ .path = "/sui.rpc.v2.StateService/ListObjects", .method = .list_objects },
     .{ .path = "/sui.rpc.v2.StateService/GetCoinInfo", .method = .get_coin_info },
     .{ .path = "/sui.rpc.v2.StateService/GetBalance", .method = .get_balance },
+    .{ .path = "/sui.rpc.v2.StateService/BatchGetBalances", .method = .batch_get_balances },
     .{ .path = "/sui.rpc.v2.StateService/ListBalances", .method = .list_balances },
     .{ .path = "/sui.rpc.v2.MovePackageService/GetPackage", .method = .get_package },
     .{ .path = "/sui.rpc.v2.MovePackageService/GetDatatype", .method = .get_datatype },
@@ -176,6 +180,8 @@ pub const simulate: Simulate = .forward;
 /// ListCheckpoints, ListTransactions, ListEvents: pages render transactions with their effects
 /// and cross the edge's floor; an edge has no exact way to page them yet.
 pub const ledger_lists: Where = .forward;
+/// ListObjects is a stream: an answer that meets a gap half way cannot be handed over.
+pub const object_lists: Where = .forward;
 /// ListPackageVersions and GetPackage's `version` / `at_checkpoint` selectors read the
 /// package-version index, whose rows before a restored snapshot are floors, not history.
 pub const package_versions: Where = .forward;
@@ -183,8 +189,8 @@ pub const package_versions: Where = .forward;
 pub const tx_event_streams: Where = .forward;
 /// sui.rpc.v2alpha ProofService.
 pub const proofs: Where = .forward;
-/// ListBalances: which coin types emptied to zero are still listed depends on each node's own
-/// index history (docs/EDGE.md 11.2); GetBalance answers them alike and stays here.
+/// ListBalances: a core older than 1.86.1 lists coin types emptied to zero until its own index
+/// drops them (docs/EDGE.md 11.2); GetBalance answers them alike and stays here.
 /// The default of `State.balance_lists` (`--edge-balance-lists`).
 pub const balance_lists: Where = .forward;
 
@@ -290,7 +296,8 @@ pub const State = struct {
     /// before anything is read, as on an edge built from a feed without read sets.
     read_sets: bool = false,
     /// `--edge-balance-lists`: where ListBalances is answered. `local`: from the edge's own
-    /// index, which can differ from the core's only in rows of coin types emptied to zero.
+    /// index, which can differ from a core's older than 1.86.1 in rows of coin types emptied to
+    /// zero (the edge lists none).
     balance_lists: Where = balance_lists,
     /// `--edge-simulate`, as it stands for this request (forward.zig `simulateNow`).
     simulate: Simulate = simulate,
@@ -347,6 +354,7 @@ pub fn decide(f: *const Facts, s: *const State) Decision {
         // (ListCheckpoints with `signature` in its mask over a marked checkpoint is covered by
         // this constant; a local ListCheckpoints must ask the marks for its page first.)
         .list_checkpoints, .list_transactions, .list_events => return if (s.history_gap) .{ .forward = .unindexed } else whereOf(ledger_lists, .list_paging),
+        .list_objects => return whereOf(object_lists, .list_paging),
         .list_package_versions => return whereOf(package_versions, .list_paging),
         .subscribe_transactions, .subscribe_events => return whereOf(tx_event_streams, .needs_read_sets),
         .get_checkpoint_object_proof => return whereOf(proofs, .policy),
@@ -357,7 +365,7 @@ pub fn decide(f: *const Facts, s: *const State) Decision {
     if (f.malformed) return .local;
     switch (f.method) {
         .get_service_info => return if (f.info_ready) .local else .{ .forward = .other },
-        .list_dynamic_fields, .list_owned_objects, .get_coin_info, .get_balance, .list_balances, .get_datatype, .get_function, .verify_signature, .batch_get_objects => return .local,
+        .list_dynamic_fields, .list_owned_objects, .get_coin_info, .get_balance, .batch_get_balances, .list_balances, .get_datatype, .get_function, .verify_signature, .batch_get_objects => return .local,
         .get_object => {
             const v = f.version orelse return .local;
             // No live object of that id here: deleted, wrapped, never seen, or created in a
@@ -610,7 +618,7 @@ test "methodOf: every path, and everything else is the edge's own" {
     try testing.expectEqual(Method.own, methodOf("/health"));
     try testing.expectEqual(Method.own, methodOf(""));
     try testing.expectEqualStrings("/sui.rpc.v2.LedgerService/GetObject", label(.get_object));
-    try testing.expect(Method.subscribe_checkpoints.streams() and Method.list_events.streams() and !Method.get_object.streams());
+    try testing.expect(Method.subscribe_checkpoints.streams() and Method.list_events.streams() and Method.list_objects.streams() and !Method.get_object.streams());
 }
 
 test "decide: the routing table" {
@@ -648,6 +656,7 @@ test "decide: the routing table" {
         .{ .f = .{ .method = .list_checkpoints }, .want = .{ .forward = .list_paging } },
         .{ .f = .{ .method = .list_transactions }, .want = .{ .forward = .list_paging } },
         .{ .f = .{ .method = .list_events }, .want = .{ .forward = .list_paging } },
+        .{ .f = .{ .method = .list_objects }, .want = .{ .forward = .list_paging } },
         .{ .f = .{ .method = .list_package_versions }, .want = .{ .forward = .list_paging } },
         // a ledger-history index with a gap never answers a list, whatever `ledger_lists` says
         .{ .f = .{ .method = .list_checkpoints }, .s = .{ .tip = 1000, .floor = 900, .history_gap = true }, .want = .{ .forward = .unindexed } },
@@ -666,6 +675,7 @@ test "decide: the routing table" {
         .{ .f = .{ .method = .list_owned_objects }, .want = .local },
         .{ .f = .{ .method = .list_dynamic_fields }, .want = .local },
         .{ .f = .{ .method = .get_balance }, .want = .local },
+        .{ .f = .{ .method = .batch_get_balances }, .want = .local },
         .{ .f = .{ .method = .list_balances }, .want = .{ .forward = .policy } },
         // `--edge-balance-lists`: forward (the default, spelled out) and local
         .{ .f = .{ .method = .list_balances }, .s = .{ .tip = 1000, .floor = 900, .balance_lists = .forward }, .want = .{ .forward = .policy } },

@@ -59,6 +59,7 @@ pub const OidcProvider = enum {
     arden,
     eve_frontier,
     test_eve_frontier,
+    ptu_eve_frontier,
 
     /// `OIDCProvider::from_iss` for the data-free variants (null: AwsTenant or unknown).
     pub fn fromIss(iss: []const u8) ?OidcProvider {
@@ -80,6 +81,7 @@ pub const OidcProvider = enum {
             .{ "https://oidc.arden.cc", .arden },
             .{ "auth.evefrontier.com", .eve_frontier },
             .{ "test.auth.evefrontier.com", .test_eve_frontier },
+            .{ "ptu.auth.evefrontier.com", .ptu_eve_frontier },
         };
         for (map) |m| if (std.mem.eql(u8, iss, m[0])) return m[1];
         if (std.mem.startsWith(u8, iss, "https://login.microsoftonline.com/") and std.mem.endsWith(u8, iss, "/v2.0")) return .microsoft;
@@ -95,7 +97,7 @@ pub const OidcProvider = enum {
             .{ "Microsoft", .microsoft },           .{ "KarrierOne", .karrier_one },  .{ "Credenza3", .credenza3 },
             .{ "Playtron", .playtron },             .{ "Threedos", .threedos },       .{ "Onefc", .onefc },
             .{ "FanTV", .fan_tv },                  .{ "Arden", .arden },             .{ "EveFrontier", .eve_frontier },
-            .{ "TestEveFrontier", .test_eve_frontier },
+            .{ "TestEveFrontier", .test_eve_frontier }, .{ "PtuEveFrontier", .ptu_eve_frontier },
         };
         for (names) |n| if (std.mem.eql(u8, name, n[0])) return n[1];
         return null;
@@ -110,6 +112,8 @@ pub const Flags = struct {
     accept_passkey_in_multisig: bool = false,
     accept_mldsa65_in_multisig: bool = false,
     additional_multisig_checks: bool = false,
+    /// A secp256r1 key that verifies may not be in the SEC1 compact encoding (tag 05).
+    secp256r1_strict_public_keys: bool = false,
     validate_zklogin_public_identifier: bool = false,
     verify_legacy_zklogin_address: bool = false,
     zklogin_max_epoch_upper_bound_delta: ?u64 = null,
@@ -117,6 +121,12 @@ pub const Flags = struct {
     /// Twitch). Empty: no provider check, the JWK map alone decides.
     zklogin_supported_providers: ProviderSet = .empty,
 };
+
+/// `VerifyParams::reject_compact_secp256r1_key`: the flag is on and `pk` (a secp256r1 key) starts
+/// with the SEC1 compact tag. Reads the tag only, so a key that does not decode is rejected too.
+pub fn rejectsCompactR1(flags: *const Flags, pk: []const u8) bool {
+    return flags.secp256r1_strict_public_keys and pk.len != 0 and pk[0] == 0x05;
+}
 
 /// Values the caller takes from the protocol config and epoch state.
 pub const UserSigEnv = struct {
@@ -641,8 +651,9 @@ fn parsePasskey(payload: []const u8) ?Passkey {
 }
 
 /// PasskeyAuthenticator::verify_claims. All failures are InvalidSignature.
-fn verifyPasskey(p: *const Passkey, digest: *const [32]u8, author: *const Address) Verdict {
+fn verifyPasskey(env: *const UserSigEnv, p: *const Passkey, digest: *const [32]u8, author: *const Address) Verdict {
     const bad: Verdict = .{ .invalid = .InvalidSignature };
+    if (rejectsCompactR1(&env.flags, p.pk)) return bad;
     if (!std.mem.eql(u8, author, &p.address())) return bad;
     if (!std.mem.eql(u8, &p.challenge, digest)) return bad;
     var h = hash.Sha256.init();
@@ -801,7 +812,7 @@ pub fn verifyParsed(env: *const UserSigEnv, p: *const Parsed, digest: *const [32
     switch (p.*) {
         .single => |s| return verifySingle(env, s.scheme, s.sig, s.pk, digest, author, true),
         .multisig => |*m| return verifyMultiSig(env, m, digest, author, scratch),
-        .passkey => |*pk| return verifyPasskey(pk, digest, author),
+        .passkey => |*pk| return verifyPasskey(env, pk, digest, author),
         .zklogin => |*z| {
             if (!zkl.checkEpoch(z.auth.max_epoch, env.epoch, env.flags.zklogin_max_epoch_upper_bound_delta))
                 return .{ .invalid = .InvalidSignature };
@@ -856,6 +867,8 @@ fn verifySingle(env: *const UserSigEnv, scheme: Scheme, sig: []const u8, pk: []c
     if (scheme == .mldsa65 and !env.flags.accept_mldsa65_in_multisig) return .{ .invalid = .InvalidSignature };
     const bad_key: Verdict = .{ .invalid = .KeyConversionError };
     const bad_sig: Verdict = .{ .invalid = .InvalidSignature };
+    // reject_compact_signature_key (also the zkLogin ephemeral key), before the key is parsed
+    if (scheme == .secp256r1 and rejectsCompactR1(&env.flags, pk)) return bad_sig;
     const wrong_signer: Verdict = .{ .invalid = .IncorrectSigner };
     // get_verification_inputs: key first, then signature, then the author check
     switch (scheme) {
@@ -1008,6 +1021,7 @@ fn verifyMultiSig(env: *const UserSigEnv, m: *const MultiSig, digest: *const [32
             },
             .secp256r1 => blk: {
                 if (strict and pk.kind != .secp256r1) return bad;
+                if (rejectsCompactR1(&env.flags, pk.bytes)) return bad; // parse_secp256r1_public_key
                 const q = fast.ecdsaDecodeKey(.r1, pk.bytes) orelse return bad;
                 const r = std.mem.readInt(u256, s.bytes[0..32], .big);
                 const sv = std.mem.readInt(u256, s.bytes[32..64], .big);
@@ -1042,7 +1056,7 @@ fn verifyMultiSig(env: *const UserSigEnv, m: *const MultiSig, digest: *const [32
                 if (s.bytes.len == 0 or s.bytes[0] != @backingInt(Scheme.passkey)) return bad;
                 const pa = parsePasskey(s.bytes[1..]) orelse return bad;
                 const member = addressOf(pk.flag(), pk.bytes);
-                break :blk verifyPasskey(&pa, digest, &member) == .valid;
+                break :blk verifyPasskey(env, &pa, digest, &member) == .valid;
             },
         };
         if (!ok) return bad;

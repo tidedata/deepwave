@@ -49,30 +49,30 @@ const USDC: &str = "0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2
 const REG: &str = "0x77::reg::REG";
 const REG2: &str = "0x55::reg::REG";
 
-fn chain_id() -> ChainIdentifier {
+pub(crate) fn chain_id() -> ChainIdentifier {
     ChainIdentifier::from(CheckpointDigest::new([0x4a; 32]))
 }
 
-fn tag(s: &str) -> TypeTag {
+pub(crate) fn tag(s: &str) -> TypeTag {
     s.parse().unwrap()
 }
 
-fn canonical(s: &str) -> String {
+pub(crate) fn canonical(s: &str) -> String {
     tag(s).to_canonical_string(false)
 }
 
-fn oid(b: u8) -> ObjectID {
+pub(crate) fn oid(b: u8) -> ObjectID {
     let mut a = [0u8; 32];
     a[0] = 0x22;
     a[31] = b;
     ObjectID::new(a)
 }
 
-fn addr(b: u8) -> SuiAddress {
+pub(crate) fn addr(b: u8) -> SuiAddress {
     SuiAddress::from(oid(b))
 }
 
-fn fw_struct(module: &str, name: &str, params: Vec<TypeTag>) -> StructTag {
+pub(crate) fn fw_struct(module: &str, name: &str, params: Vec<TypeTag>) -> StructTag {
     StructTag {
         address: SUI_FRAMEWORK_ADDRESS,
         module: Identifier::new(module).unwrap(),
@@ -81,34 +81,34 @@ fn fw_struct(module: &str, name: &str, params: Vec<TypeTag>) -> StructTag {
     }
 }
 
-fn fw_tag(module: &str, name: &str, params: Vec<TypeTag>) -> TypeTag {
+pub(crate) fn fw_tag(module: &str, name: &str, params: Vec<TypeTag>) -> TypeTag {
     TypeTag::Struct(Box::new(fw_struct(module, name, params)))
 }
 
-fn balance_of(coin: &str) -> TypeTag {
+pub(crate) fn balance_of(coin: &str) -> TypeTag {
     fw_tag("balance", "Balance", vec![tag(coin)])
 }
 
-fn v(n: u64) -> SequenceNumber {
+pub(crate) fn v(n: u64) -> SequenceNumber {
     SequenceNumber::from_u64(n)
 }
 
-fn move_obj(t: StructTag, version: u64, contents: Vec<u8>, owner: Owner) -> Object {
+pub(crate) fn move_obj(t: StructTag, version: u64, contents: Vec<u8>, owner: Owner) -> Object {
     let mo = unsafe { MoveObject::new_from_execution_with_limit(MoveObjectType::from(t), false, v(version), contents, 1 << 20).unwrap() };
     Object::new_move(mo, owner, TransactionDigest::genesis_marker())
 }
 
-fn coin(coin_type: &str, id: ObjectID, value: u64, owner: Owner) -> Object {
+pub(crate) fn coin(coin_type: &str, id: ObjectID, value: u64, owner: Owner) -> Object {
     let mo = MoveObject::new_coin(tag(coin_type), v(5), id, value);
     Object::new_move(mo, owner, TransactionDigest::genesis_marker())
 }
 
-fn gas_coin(id: ObjectID, value: u64, owner: SuiAddress) -> Object {
+pub(crate) fn gas_coin(id: ObjectID, value: u64, owner: SuiAddress) -> Object {
     Object::new_move(MoveObject::new_gas_coin(v(5), id, value), Owner::AddressOwner(owner), TransactionDigest::genesis_marker())
 }
 
 /// `dynamic_field::Field<K, V>` of `parent` under `key`.
-fn field(parent: ObjectID, key_tag: TypeTag, key: Vec<u8>, value_tag: TypeTag, value: Vec<u8>) -> Object {
+pub(crate) fn field(parent: ObjectID, key_tag: TypeTag, key: Vec<u8>, value_tag: TypeTag, value: Vec<u8>) -> Object {
     let id = derive_dynamic_field_id(parent, &key_tag, &key).unwrap();
     let mut contents = id.to_vec();
     contents.extend(key);
@@ -116,7 +116,7 @@ fn field(parent: ObjectID, key_tag: TypeTag, key: Vec<u8>, value_tag: TypeTag, v
     move_obj(fw_struct("dynamic_field", "Field", vec![key_tag, value_tag]), 3, contents, Owner::ObjectOwner(parent.into()))
 }
 
-fn setting(newer_epoch: u64, newer: Option<bool>, older: Option<bool>) -> Vec<u8> {
+pub(crate) fn setting(newer_epoch: u64, newer: Option<bool>, older: Option<bool>) -> Vec<u8> {
     bcs::to_bytes(&Setting {
         data: Some(SettingData { newer_value_epoch: newer_epoch, newer_value: newer, older_value_opt: older }),
     })
@@ -125,7 +125,7 @@ fn setting(newer_epoch: u64, newer: Option<bool>, older: Option<bool>) -> Vec<u8
 
 /// Deny list v2 state for `coin`: the per-type config field of 0x403, the global pause setting
 /// and the address settings (each a `Setting<bool>` BCS).
-fn deny_v2(objs: &mut Vec<Object>, coin: &str, cfg_id: ObjectID, pause: Option<Vec<u8>>, addrs: Vec<(SuiAddress, Vec<u8>)>) {
+pub(crate) fn deny_v2(objs: &mut Vec<Object>, coin: &str, cfg_id: ObjectID, pause: Option<Vec<u8>>, addrs: Vec<(SuiAddress, Vec<u8>)>) {
     let ty = canonical(coin);
     let key = bcs::to_bytes(&(0u64, ty.as_bytes().to_vec())).unwrap();
     let key_tag = fw_tag("dynamic_object_field", "Wrapper", vec![fw_tag("deny_list", "ConfigKey", vec![])]);
@@ -141,7 +141,7 @@ fn deny_v2(objs: &mut Vec<Object>, coin: &str, cfg_id: ObjectID, pause: Option<V
 
 /// Deny list v1 state: the 0x403 `DenyList` with its `lists` bag, entry 0 (`PerTypeList`), the
 /// `denied_count` entries and the `denied_addresses` set per coin type.
-fn deny_v1(objs: &mut Vec<Object>, counts: Vec<(SuiAddress, u64)>, sets: Vec<(&str, Vec<SuiAddress>)>) {
+pub(crate) fn deny_v1(objs: &mut Vec<Object>, counts: Vec<(SuiAddress, u64)>, sets: Vec<(&str, Vec<SuiAddress>)>) {
     let bag = oid(0xb0);
     let per_type = oid(0xb1);
     let count_t = oid(0xb2);
@@ -171,11 +171,11 @@ fn deny_v1(objs: &mut Vec<Object>, counts: Vec<(SuiAddress, u64)>, sets: Vec<(&s
     }
 }
 
-fn account(owner: SuiAddress, coin: &str, amount: u64) -> Object {
+pub(crate) fn account(owner: SuiAddress, coin: &str, amount: u64) -> Object {
     AccumulatorValue::create_for_testing(owner, balance_of(coin), amount)
 }
 
-struct Funds<'a>(&'a InMemoryStorage);
+pub(crate) struct Funds<'a>(pub(crate) &'a InMemoryStorage);
 
 impl AccountFundsRead for Funds<'_> {
     fn get_latest_account_amount(&self, account_id: &AccumulatorObjId) -> u128 {
@@ -226,7 +226,13 @@ fn signing_checks(cfg: &ProtocolConfig, ssd: &SenderSignedData, store: &InMemory
         .collect::<Vec<_>>()
         .into();
     let metrics = Arc::new(BytecodeVerifierMetrics::new(&prometheus::Registry::new()));
+    #[cfg(not(feature = "sui_185"))]
     let (_, checked) = sui_transaction_checks::check_transaction_input(cfg, RGP, tx, InputObjects::new(reads), &recv, &metrics, &VerifierSigningConfig::default())?;
+    #[cfg(all(feature = "sui_185", not(feature = "sui_186")))]
+    let checked = sui_transaction_checks::check_transaction_input(cfg, RGP, tx, InputObjects::new(reads), &recv, &metrics, &VerifierSigningConfig::default())?;
+    #[cfg(feature = "sui_186")]
+    let checked =
+        sui_transaction_checks::check_transaction_input(cfg, RGP, EPOCH, tx, InputObjects::new(reads), &recv, &metrics, &VerifierSigningConfig::default())?;
 
     // handle_coin_deny_list_checks
     let funds_withdrawals = declared
@@ -238,7 +244,11 @@ fn signing_checks(cfg: &ProtocolConfig, ssd: &SenderSignedData, store: &InMemory
         sui_types::deny_list_v1::check_coin_deny_list_v1(tx.sender(), &checked, &recv, funds_withdrawals.clone(), store)?;
     }
     if cfg.enable_coin_deny_list_v2() {
+        #[cfg(not(feature = "sui_186"))]
         sui_types::deny_list_v2::check_coin_deny_list_v2_during_signing(tx.sender(), &checked, &recv, funds_withdrawals, store)?;
+        // no coin type is regulated by the FreezeList in these cases (suite `coinreg`)
+        #[cfg(feature = "sui_186")]
+        sui_types::deny_list_v2::check_coin_deny_list_v2_during_signing(tx.sender(), &checked, &recv, funds_withdrawals, store, |_: &str| Ok(false))?;
     }
     Ok(())
 }
@@ -317,7 +327,7 @@ impl Gen {
     }
 }
 
-fn call(module: &str, function: &str, coin: &str, args: Vec<Argument>) -> Command {
+pub(crate) fn call(module: &str, function: &str, coin: &str, args: Vec<Argument>) -> Command {
     Command::MoveCall(Box::new(ProgrammableMoveCall {
         package: ObjectID::from(SUI_FRAMEWORK_ADDRESS),
         module: module.to_string(),
@@ -327,15 +337,15 @@ fn call(module: &str, function: &str, coin: &str, args: Vec<Argument>) -> Comman
     }))
 }
 
-fn owned(o: &Object) -> CallArg {
+pub(crate) fn owned(o: &Object) -> CallArg {
     CallArg::Object(ObjectArg::ImmOrOwnedObject(o.compute_object_reference()))
 }
 
-fn shared(o: &Object, isv: u64) -> CallArg {
+pub(crate) fn shared(o: &Object, isv: u64) -> CallArg {
     CallArg::Object(ObjectArg::SharedObject { id: o.id(), initial_shared_version: v(isv), mutability: sui_types::transaction::SharedObjectMutability::Mutable })
 }
 
-fn wd(coin: &str, amount: u64) -> CallArg {
+pub(crate) fn wd(coin: &str, amount: u64) -> CallArg {
     CallArg::FundsWithdrawal(FundsWithdrawalArg::balance_from_sender(amount, tag(coin)))
 }
 

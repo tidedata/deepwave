@@ -89,6 +89,7 @@ const Svc = struct {
             rs.setMessage(&FreeSpy.needle);
             return .not_found;
         }
+        if (std.mem.eql(u8, req.path, "/t.S/Stream")) return .deferred;
         rs.message(req.body) catch return .internal;
         return .ok;
     }
@@ -876,7 +877,11 @@ test "observer: path label, status label and end for each request kind" {
             r.log.print(testing.allocator, "begin {s} {};", .{ path, grpc }) catch {};
             return 1;
         }
-        fn s(ctx: *anyopaque, _: u16, st: u16, _: u64) void {
+        fn h(ctx: *anyopaque, _: u16, _: u64) void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            r.log.print(testing.allocator, "head;", .{}) catch {};
+        }
+        fn s(ctx: *anyopaque, _: u16, st: u16) void {
             const r: *@This() = @ptrCast(@alignCast(ctx));
             r.log.print(testing.allocator, "status {d};", .{st}) catch {};
         }
@@ -888,7 +893,7 @@ test "observer: path label, status label and end for each request kind" {
     };
     var rec: Rec = .{};
     defer rec.log.deinit(testing.allocator);
-    const o: obs.Observer = .{ .ctx = &rec, .begin = Rec.b, .status = Rec.s, .first_chunk = Rec.f, .end = Rec.e };
+    const o: obs.Observer = .{ .ctx = &rec, .begin = Rec.b, .head = Rec.h, .status = Rec.s, .first_chunk = Rec.f, .end = Rec.e };
     obs.global.store(&o, .release);
     defer obs.global.store(null, .release);
     var svc: Svc = .{};
@@ -916,8 +921,32 @@ test "observer: path label, status label and end for each request kind" {
     try frame(&in, 1, 4, 7, hb.items);
     try frame(&in, 3, 0, 7, &.{ 0, 0, 0, 8 });
     try c.feed(in.items);
-    try testing.expectEqualStrings("begin /t.S/Echo true;status 0;end true;" ++
-        "begin /t.S/Missing true;status 5;end true;" ++
-        "begin /elsewhere true;status 1404;end true;" ++
+    try testing.expectEqualStrings("begin /t.S/Echo true;head;status 0;end true;" ++
+        "begin /t.S/Missing true;head;status 5;end true;" ++
+        "begin /elsewhere true;head;status 1404;end true;" ++
         "begin /t.S/Echo true;end false;", rec.log.items);
+
+    // metrics.rs end to end tests (1.86.1): a stream is counted by its trailers
+    // (`stream_ending_with_error_trailers_is_counted_with_trailer_status`, `..._ok_trailers_...`),
+    // one the client abandons mid-stream as canceled (`stream_abandoned_by_client_mid_stream_...`)
+    rec.log.clearRetainingCapacity();
+    in.clearRetainingCapacity();
+    for ([_]u32{ 9, 11, 13 }) |sid| {
+        hb.clearRetainingCapacity();
+        try requestHeaders(&hb, "/t.S/Stream", null);
+        try frame(&in, 1, 4, sid, hb.items);
+        try frame(&in, 0, 1, sid, &.{ 0, 0, 0, 0, 0 });
+    }
+    try c.feed(in.items);
+    try c.push(9, "x");
+    try c.finish(9, .deadline_exceeded, "late");
+    try c.push(11, "x");
+    try c.finish(11, .ok, "");
+    try c.push(13, "x");
+    in.clearRetainingCapacity();
+    try frame(&in, 3, 0, 13, &.{ 0, 0, 0, 8 });
+    try c.feed(in.items);
+    const begun = "begin /t.S/Stream true;";
+    try testing.expectEqualStrings(begun ++ begun ++ begun ++ // (the head goes out with the first message here)
+        "head;status 4;end true;" ++ "head;status 0;end true;" ++ "head;end false;", rec.log.items);
 }

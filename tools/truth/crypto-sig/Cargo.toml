@@ -35,5 +35,9 @@ roaring = "0.11.4"
 p256 = { version = "0.13.2", features = ["ecdsa"] }
 base64ct = { version = "1.8.0", features = ["alloc"] }
 
+[features]
+# sui-types mainnet-v1.86.1 or later: `secp256r1_strict_public_keys`, the r1strict command.
+sui_186 = []
+
 [profile.release]
 debug = 1

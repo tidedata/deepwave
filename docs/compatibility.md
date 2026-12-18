@@ -1,15 +1,15 @@
 # Compatibility with sui-node
 
-Deepwave is built to replace Mysten's `sui-node` 1.85.3 as a full node without changes on the
+Deepwave is built to replace Mysten's `sui-node` 1.86.1 as a full node without changes on the
 client side or in operations. This page lists what is the same, what differs and what is not
 done yet.
 
 ## The reference
 
-Every behaviour is checked against Mysten's Rust code at the tag `mainnet-v1.85.3` (sui commit
-`f396059c`), run on real mainnet and testnet data. Protocol versions 1 to 145 are supported:
-143 to 145 are the versions Sui 1.85 introduces (execution version 5 and ML-DSA-65 mainnet auth),
-so Deepwave follows the network across those upgrades. `deepwave --protocol-range` prints the
+Every behaviour is checked against Mysten's Rust code at the tag `mainnet-v1.86.1` (sui commit
+`a303423c`), run on real mainnet and testnet data. Protocol versions 1 to 147 are supported:
+146 and 147 are the versions Sui 1.86 introduces (coin regulation, strict secp256r1 public keys and
+new gas charges), so Deepwave follows the network across those upgrades. `deepwave --protocol-range` prints the
 range in sui-node's format, so update scripts that check a binary against the network's protocol
 version work unchanged.
 
@@ -77,6 +77,11 @@ Other `deepwave` subcommands:
 - **p2p listener.** sui-node binds 0.0.0.0:8084 even without a configured key; Deepwave listens
   only when `listen-address` or `--p2p-listen` is set. It keeps 32 rotating discovered peer slots
   where sui-node targets 4 connections.
+- **Second peer for checkpoint contents.** While a p2p peer has not answered, sui-node asks another
+  after 300 ms (`checkpoint-content-hedge-delay-ms`); Deepwave does after 120 ms unless the key is
+  set.
+- **Thread counts.** `rpc.worker-threads` and `rpc.subscription-shards` size
+  sui-node's async runtime. Deepwave sizes its own workers and notes the keys.
 - **Startup** with `--config-path` and no `json-rpc-address` serves on 0.0.0.0:9000, as sui-node.
 
 

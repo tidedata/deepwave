@@ -414,6 +414,8 @@ fn mockGasObject(arena: Allocator, owner: *const Id) Allocator.Error![]const u8 
 const Lookup = struct {
     state: State,
     mock: ?[]const u8,
+    epoch: u64,
+    received_at: ?Received,
 
     fn get(ctx: *const anyopaque, id: *const Id, version: u64) ?[]const u8 {
         const l: *const Lookup = @ptrCast(@alignCast(ctx));
@@ -427,6 +429,18 @@ const Lookup = struct {
         const l: *const Lookup = @ptrCast(@alignCast(ctx));
         return l.state.latest(id);
     }
+
+    fn received(ctx: *const anyopaque, id: *const Id, version: u64) bool {
+        const l: *const Lookup = @ptrCast(@alignCast(ctx));
+        const r = l.received_at orelse return false;
+        return r.f(r.ctx, l.epoch, id, version);
+    }
+};
+
+const clock_id: Id = blk: {
+    var a: Id = @splat(0);
+    a[31] = 6;
+    break :blk a;
 };
 
 /// exec-move's PreState over the request's `State`; address-balance reads are recorded as
@@ -532,6 +546,14 @@ pub const RunOpts = struct {
     unsettled: ?ptb.Unsettled = null,
     /// Per-command execution timings (the validator's ExecutionTimeObserver); null: none.
     timings: ?*ptb.Timings = null,
+    /// `have_received_object_at_version` for a certified transaction: `receive` of such a ref
+    /// finds no object. Null for simulation, where signing's checks refuse a stale ref.
+    received: ?Received = null,
+};
+
+pub const Received = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, epoch: u64, id: *const Id, version: u64) bool,
 };
 
 pub fn run(e: *const Engine, arena: Allocator, env: *const EpochEnv, state: State, tx_raw: []const u8, td_in: types.TransactionDataV1, allow_mock: bool, dev_inspect: bool) !RunResult {
@@ -659,23 +681,24 @@ pub fn runOpts(e: *const Engine, arena: Allocator, env: *const EpochEnv, state: 
         else => {},
     };
     const recv_objs = try arena.alloc(?[]const u8, recv.items.len);
-    for (recv.items, recv_objs) |r, *o| {
+    // a certificate's receiving objects are not checked again (check_certificate_input)
+    if (!e.certificate) for (recv.items, recv_objs) |r, *o| {
         o.* = state.latest(&r.id) orelse return .{ .fail = try checks.userInput(arena, "Could not find the referenced object {s} at version Some(SequenceNumber({d}))", .{ checks.hex(&r.id).s(), r.version }) };
-    }
+    };
     if (mock) |mk| loaded[kinds.items.len] = try loadedOf(arena, .{ .owned = .{ .id = mock_gas_id, .version = 1, .digest = td.gas_data.payment[0][2].@"0".@"0" } }, mk);
 
     // ---- check_transaction_input
     if (dev_inspect) {
-        if (try checks.devInspectInput(arena, cfg, env.rgp, &td, loaded)) |f| return .{ .fail = f };
+        if (try checks.devInspectInput(arena, cfg, env.rgp, env.epoch, &td, loaded)) |f| return .{ .fail = f };
         // guarded: the ownership, replay and receiving checks are skipped there, and execution
         // with checks assumes them
-        if (!relaxed) if (try checks.objectsInput(arena, cfg, &td, loaded, recv.items, recv_objs)) |_|
+        if (!relaxed) if (try checks.objectsInput(arena, cfg, env.epoch, &td, loaded, recv.items, recv_objs)) |_|
             return .{ .unimplemented = "checks disabled: inputs that fail the signing checks are not supported" };
-    } else if (try checks.transactionInputOpts(arena, cfg, env.rgp, &td, loaded, recv.items, recv_objs, if (e.certificate) .certificate else .signing)) |f| return .{ .fail = f };
+    } else if (try checks.transactionInputOpts(arena, cfg, env.rgp, env.epoch, &td, loaded, recv.items, recv_objs, if (e.certificate) .certificate else .signing)) |f| return .{ .fail = f };
 
     // ---- execution (`dev_inspect_transaction(.., skip_all_checks = dev_inspect)`: DevInspect<false>
     // has the effects of normal execution, DevInspect<true> its relaxed rules)
-    var lookup: Lookup = .{ .state = state, .mock = mock };
+    var lookup: Lookup = .{ .state = state, .mock = mock, .epoch = env.epoch, .received_at = opts.received };
     var pre: Pre = .{ .state = state, .arena = arena };
     const res = ptb.execute(arena, .{
         .gpa = e.gpa,
@@ -688,7 +711,7 @@ pub fn runOpts(e: *const Engine, arena: Allocator, env: *const EpochEnv, state: 
         .authoritative_packages = true,
         .chain_id = env.chain_id,
     }, sim_raw, &td, .{
-        .objs = .{ .ctx = &lookup, .get = Lookup.get, .latest = if (e.certificate) Lookup.latest else null },
+        .objs = .{ .ctx = &lookup, .get = Lookup.get, .latest = if (e.certificate) Lookup.latest else null, .received = if (opts.received != null) Lookup.received else null },
         .effects = null,
         .unchanged_loaded = null,
         .state = .{ .ctx = &pre, .vtable = &Pre.vtable },
@@ -725,10 +748,35 @@ pub fn runOpts(e: *const Engine, arena: Allocator, env: *const EpochEnv, state: 
         } else false;
         if (!is_input) try all_loaded.append(arena, .{ .id = checks.acc_root, .version = rv });
     }
+    // the implicit FreezeList read (temporary_store.rs load_implicitly_read_system_object): the
+    // effects name its version; a declared input is not read again
+    switch (eff) {
+        .V2 => |v| for (v.unchanged_consensus_objects) |*u| switch (u[1]) {
+            .ReadOnlyRoot => |vd| if (std.mem.eql(u8, &u[0].@"0".@"0", &exec.freeze_list.object_id)) {
+                const is_input = for (kinds.items) |k| switch (k) {
+                    .shared => |sh| if (std.mem.eql(u8, &sh.id, &exec.freeze_list.object_id)) break true,
+                    .owned, .package => {},
+                } else false;
+                if (!is_input) try all_loaded.append(arena, .{ .id = exec.freeze_list.object_id, .version = vd[0].@"0" });
+            },
+            else => {},
+        },
+        .V1 => {},
+    }
     const changed = switch (eff) {
         .V2 => |v| v.changed_objects,
         .V1 => return .{ .unimplemented = "effects v1" },
     };
+    // the Clock of `clock::borrow` and the FreezeList of the coin regulation checks
+    // (`load_implicitly_read_system_object`, in the effects as read-only consensus objects)
+    for (eff.V2.unchanged_consensus_objects) |u| {
+        const id = &u[0].@"0".@"0";
+        if (!std.mem.eql(u8, id, &clock_id) and !std.mem.eql(u8, id, &exec.freeze_list.object_id)) continue;
+        const declared = for (kinds.items) |k| {
+            if (k == .shared and std.mem.eql(u8, &k.shared.id, id)) break true;
+        } else false;
+        if (!declared and u[1] == .ReadOnlyRoot) try all_loaded.append(arena, .{ .id = id.*, .version = u[1].ReadOnlyRoot[0].@"0" });
+    }
     // coin deny list v2 (context::finish), read through the tracking store, also when the
     // transaction reverts afterwards
     {
@@ -1199,10 +1247,7 @@ const RenderSource = struct {
 
     fn get(ctx: *const anyopaque, id: *const Id) ?[]const u8 {
         const s: *const RenderSource = @ptrCast(@alignCast(ctx));
-        for (s.overlay) |raw| {
-            // BCS Object: data enum tag 1 = Package, whose first field is its id
-            if (raw.len > 33 and raw[0] == 1 and std.mem.eql(u8, raw[1..33], id)) return raw;
-        }
+        if (serve.movelayout.latestPackage(s.overlay, id)) |raw| return raw;
         if (s.state.latest(id)) |raw| return raw;
         return s.pkgs.get(id, s.epoch);
     }
@@ -1521,6 +1566,8 @@ test "checks disabled: the gas price and budget rules still hold" {
 //   vector is checked element by element), a vector<ID> as Option<u64> and Option<address>
 // The record has the rpc-simulate format (tools/truth/rpc-exec/README.md).
 test "checks disabled: a native result that is not of its declared type answers as sui-node (Rust-made vectors)" {
+    serve.render_tx.before_186 = true; // sui-node 1.83.1's answers
+    defer serve.render_tx.before_186 = false;
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -1625,6 +1672,8 @@ test "gasless candidate: a coin reservation input is not an input object to load
 // gasless and keeps (all gas costs 0). The pre-state is the record's without the system state
 // object, plus the USDC package.
 test "gasless simulation of a coin reservation transfer answers as sui-node (mainnet 342452733/11)" {
+    serve.render_tx.before_186 = true; // sui-node 1.83.1's answers
+    defer serve.render_tx.before_186 = false;
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();

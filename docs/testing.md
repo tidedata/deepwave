@@ -16,8 +16,9 @@ directories under `src/`).
 
 ## Conformance suites
 
-The truth is whatever Mysten's Rust code at `mainnet-v1.83.1` produces on real mainnet data, never
-a specification or a reading of the code. A suite compares Deepwave's bytes, digests, verdicts,
+The truth is whatever Mysten's Rust code produces on real mainnet data, never a specification or a
+reading of the code. The base corpus comes from `mainnet-v1.83.1`; what later releases changed, up to
+`mainnet-v1.86.1`, comes from those releases' code. A suite compares Deepwave's bytes, digests, verdicts,
 error codes and gas with that truth, item by item. A suite counts as passing only at 100% of its
 corpus, with no skips, limits or filters.
 
@@ -45,7 +46,7 @@ not distributed with the source.
 To produce truth yourself:
 
 ```
-export ZUI_SUI_SRC=/path/to/sui            # a checkout of Mysten's sui at mainnet-v1.83.1
+export ZUI_SUI_SRC=/path/to/sui            # a checkout of Mysten's sui at mainnet-v1.86.1
 tools/setup-sui.sh                         # links it at tools/sui for the truth tools
 cargo build --release --manifest-path tools/dumper/Cargo.toml
 cargo build --release --manifest-path tools/truth/<area>/Cargo.toml

@@ -67,3 +67,5 @@ debug = 1
 sui_184 = []
 # built at a Sui release with protocol 144 (1.85): execution v5, new_native_extensions track_balances, strict nitro parse
 sui_185 = ["sui_184"]
+# 1.86 trees (protocol 146/147): type instantiation charge in the GasMeter trait.
+sui_186 = ["sui_185"]

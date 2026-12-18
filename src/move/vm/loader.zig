@@ -205,6 +205,8 @@ pub const Package = struct {
     linkage: []const [2]Address,
     type_origins: []const TypeOrigin,
     modules: []Module, // sorted by name
+    /// Structs and enums of all modules.
+    n_datatypes: usize = 0,
     /// The JIT arena's `allocated_bytes()` (Rust's telemetry `total_arena_size` for this
     /// package); 0 without `jit_limits`.
     arena_bytes: usize = 0,
@@ -470,13 +472,22 @@ pub const Runtime = struct {
     /// arena). The v0..v3 loaders have none (`cuts.Rules.legacyVm`): a runtime that serves only
     /// those cuts sets this false.
     jit_limits: bool = true,
-    /// The JIT's package arena limit (`package_arena_size_in_bytes`, arena.zig); null is none.
-    arena_limit: ?usize = jit_arena.LIMIT,
+    /// The JIT's package arena (arena.zig): whose translation fills it, and its limit
+    /// (`package_arena_size_in_bytes`; null is none). `setArena` picks both for a protocol.
+    arena_model: jit_arena.Model = .v5,
+    arena_limit: ?usize = jit_arena.LIMIT_V5,
     by_version: std.AutoHashMapUnmanaged(Address, *Package) = .empty,
     by_original: std.AutoHashMapUnmanaged(Address, std.ArrayList(*Package)) = .empty,
 
     pub fn init(gpa: Allocator, binary: move_format.BinaryConfig) Runtime {
         return .{ .gpa = gpa, .arena_state = std.heap.ArenaAllocator.init(gpa), .binary = binary };
+    }
+
+    /// The package arena of a protocol config's `execution_version` and
+    /// `package_arena_size_in_bytes`. Call before the first `addPackage`.
+    pub fn setArena(rt: *Runtime, execution_version: ?u64, size_in_bytes: ?u64) void {
+        rt.arena_model = .of(execution_version orelse 0);
+        rt.arena_limit = if (size_in_bytes) |n| std.math.cast(usize, n) orelse std.math.maxInt(usize) else rt.arena_model.limit();
     }
 
     pub fn deinit(rt: *Runtime) void {
@@ -533,7 +544,7 @@ pub const Runtime = struct {
         if (rt.jit_limits) {
             var scratch = std.heap.ArenaAllocator.init(rt.gpa);
             defer scratch.deinit();
-            switch (try jit_arena.translate(scratch.allocator(), cms, rt.arena_limit)) {
+            switch (try jit_arena.translate(scratch.allocator(), cms, rt.arena_model, rt.arena_limit)) {
                 .ok => |n| p.arena_bytes = n,
                 .err => |code| {
                     p.refused = .{ .stage = .jit, .fail = .{ .err = ff.PartialVmError.new(code), .loc = .{ .package = in.version_id } } };
@@ -553,6 +564,7 @@ pub const Runtime = struct {
             };
         }
         p.modules = mods;
+        for (mods) |*m| p.n_datatypes += m.structs.len + m.enums.len;
         // Same-package call targets need every module of the package.
         for (mods) |*m| try linkLocalCalls(m);
         if (aot_hook) |h| h(p);
@@ -1073,4 +1085,34 @@ test "predecoded modules are used only for the same slices under the same binary
         try std.testing.expect(got.refused != null);
         try std.testing.expect(rt.package(&in.version_id) == null);
     }
+}
+
+// `package_arena_size_in_bytes`: Some(10_000_000) from protocol 136, Some(20_000_000) in version
+// 143's arm with execution version 5 (sui-protocol-config); the bytes are the Mysten JIT's
+// (`zui-truth-move-vm arena corpus` and `arena v5`, the 0x1 package of the newest snapshot).
+test "the package arena of a runtime follows the protocol, when a package is loaded too" {
+    const protocol = @import("protocol");
+    const framework = @import("natives").framework;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const vers = try framework.load(a);
+    const in = try testInput(a, &vers[vers.len - 1].packages[0]);
+    for ([_]struct { u64, jit_arena.Model, usize, usize }{ .{ 142, .v4, 10_000_000, 0 }, .{ 143, .v5, 20_000_000, 1_047_360 }, .{ protocol.max_protocol_version, .v5, 20_000_000, 1_047_360 } }) |c| {
+        const cfg = try protocol.get(c[0], .mainnet);
+        var rt = Runtime.init(gpa, .{});
+        defer rt.deinit();
+        rt.setArena(cfg.execution_version, cfg.package_arena_size_in_bytes);
+        try std.testing.expectEqual(c[1], rt.arena_model);
+        try std.testing.expectEqual(@as(?usize, c[2]), rt.arena_limit);
+        const p = try rt.addPackage(in);
+        try std.testing.expect(p.refused == null);
+        if (c[3] != 0) try std.testing.expectEqual(c[3], p.arena_bytes);
+    }
+    var rt = Runtime.init(gpa, .{});
+    defer rt.deinit();
+    rt.setArena(5, 100_000);
+    const p = try rt.addPackage(in);
+    try std.testing.expectEqual(ff.StatusCode.PACKAGE_ARENA_LIMIT_REACHED, p.refused.?.fail.err.major);
 }

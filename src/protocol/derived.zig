@@ -160,6 +160,13 @@ pub fn gaslessMaxPureInputBytes(c: *const Cfg) u64 {
     return c.gasless_max_pure_input_bytes orelse std.math.maxInt(u64);
 }
 
+/// `checkpoint_queue_force_drain_ms`: commit time after which a checkpoint queue that has not
+/// emptied is flushed (protocol 146), at least the checkpoint interval.
+pub fn checkpointQueueForceDrainMs(c: *const Cfg) ?u64 {
+    const ms = c.checkpoint_queue_max_undrained_ms orelse return null;
+    return @max(ms, c.min_checkpoint_interval_ms orelse 0);
+}
+
 pub fn gaslessMaxTxSizeBytes(c: *const Cfg) u64 {
     return c.gasless_max_tx_size_bytes orelse std.math.maxInt(u64);
 }

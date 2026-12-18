@@ -280,11 +280,15 @@ pub fn loadVectors(ctx: *harness.Ctx) !Vectors {
     return loadVectorsAt(ctx, "vectors/move-vm-gas/packages.bin", "vectors/move-vm-gas/calls.jsonl", protocol.max_protocol_version);
 }
 
-/// The protocol 142 set (`zui-truth-move-vm build-v142`, Mysten 1.84): every call at 142 over the
-/// 142 framework snapshot, with its own packages.bin. Null when the corpus has none (truth older
-/// than 1.84).
-fn loadVectors142(ctx: *harness.Ctx) !?Vectors {
-    return loadVectorsAt(ctx, "vectors/move-vm-gas/v142/packages.bin", "vectors/move-vm-gas/v142/calls.jsonl", 142) catch |e| switch (e) {
+/// The later sets: every call at one protocol version over that release's framework snapshot,
+/// with its own packages.bin. v142 is `zui-truth-move-vm build-v142` (Mysten 1.84), v145
+/// `build-v145` (1.85.3: the type size formulae of execution version 5 without the type
+/// instantiation charge), v147 `build-v147` (1.86: with it).
+const later_sets = .{ .{ "v142", 142 }, .{ "v145", 145 }, .{ "v147", 147 } };
+
+/// Null when the corpus has no such set (truth older than the release).
+pub fn loadLater(ctx: *harness.Ctx, comptime dir: []const u8, pv: u64) !?Vectors {
+    return loadVectorsAt(ctx, "vectors/move-vm-gas/" ++ dir ++ "/packages.bin", "vectors/move-vm-gas/" ++ dir ++ "/calls.jsonl", pv) catch |e| switch (e) {
         error.FileNotFound => null,
         else => e,
     };
@@ -300,6 +304,8 @@ fn loadVectorsAt(ctx: *harness.Ctx, comptime pk_path: []const u8, comptime calls
     rt.* = loader.Runtime.init(ctx.gpa, try binaryConfig(pv));
     errdefer rt.deinit();
     rt.validation = try validation(rt.arena_state.allocator(), pv, .mainnet);
+    const cfg = try protocol.get(pv, .mainnet);
+    rt.setArena(cfg.execution_version, cfg.package_arena_size_in_bytes);
     try loadPackages(rt, pk);
     return .{ .rt = rt, .packages_bytes = pk, .calls_text = calls };
 }
@@ -396,7 +402,8 @@ fn runLoad(ctx: *harness.Ctx) !void {
 
 /// move-vm-arena (tools/truth/move-vm `arena`): bump.jsonl (sequences on the bare arena),
 /// arena.jsonl over packages.bin (corpus and framework packages, one line per limit) and
-/// synth.jsonl over synth.bin (adversarial packages at the protocol limit and none).
+/// synth.jsonl over synth.bin (adversarial packages at the protocol limit and none), then the
+/// same for execution version 5 (v5/, with v5/rand.jsonl over random modules) and `runLayouts`.
 fn runArena(ctx: *harness.Ctx) !void {
     var suite_arena = std.heap.ArenaAllocator.init(ctx.gpa);
     defer suite_arena.deinit();
@@ -429,9 +436,21 @@ fn runArena(ctx: *harness.Ctx) !void {
         }
     } else |e| if (e != error.FileNotFound) return e;
 
-    inline for (.{ .{ "packages.bin", "arena.jsonl" }, .{ "synth.bin", "synth.jsonl" } }) |files| {
-        const pk = try ctx.corpus.readFileAlloc(ctx.io, "vectors/move-vm-arena/" ++ files[0], sa, .limited(1 << 30));
-        const text = try ctx.corpus.readFileAlloc(ctx.io, "vectors/move-vm-arena/" ++ files[1], sa, .limited(1 << 30));
+    // v5: execution version 5's translation (README "arena v5"), absent from older corpora
+    for ([_]struct { []const u8, []const u8, loader.jit_arena.Model, []const u8 }{
+        .{ "packages.bin", "arena.jsonl", .v4, "" },
+        .{ "synth.bin", "synth.jsonl", .v4, "" },
+        .{ "packages.bin", "v5/arena.jsonl", .v5, "v5/" },
+        .{ "v5/synth.bin", "v5/synth.jsonl", .v5, "v5/" },
+        .{ "v5/rand.bin", "v5/rand.jsonl", .v5, "v5/" },
+    }) |files| {
+        const pk_name, const rows_name, const model, const prefix = files;
+        const dir = "vectors/move-vm-arena/";
+        const text = ctx.corpus.readFileAlloc(ctx.io, try std.mem.concat(sa, u8, &.{ dir, rows_name }), sa, .limited(1 << 30)) catch |e| {
+            if (model == .v5 and e == error.FileNotFound) continue;
+            return e;
+        };
+        const pk = try ctx.corpus.readFileAlloc(ctx.io, try std.mem.concat(sa, u8, &.{ dir, pk_name }), sa, .limited(1 << 30));
         const inputs = try readPackageInputs(sa, pk);
         // each package deserialized once; a fresh runtime per line (its own limit)
         const pre = try sa.alloc(?*const loader.Predecoded, inputs.len);
@@ -448,15 +467,16 @@ fn runArena(ctx: *harness.Ctx) !void {
             // arena.jsonl: one limit per line; synth.jsonl: the protocol limit and none
             const cases: []const [3][]const u8 = if (o.get("name") == null) &.{.{ "limit", "st", "ab" }} else &.{ .{ "", "st", "ab" }, .{ "-", "st_inf", "ab_inf" } };
             for (cases) |c| {
-                const limit: ?usize = if (c[0].len == 0) loader.jit_arena.LIMIT else if (c[0][0] == '-') null else arenaLimit(o.get(c[0]).?);
+                const limit: ?usize = if (c[0].len == 0) model.limit() else if (c[0][0] == '-') null else arenaLimit(o.get(c[0]).?);
                 const item = if (o.get("name")) |n|
-                    try std.fmt.bufPrint(&name_buf, "synth/{s}/{s}", .{ n.string, if (limit == null) "none" else "limit" })
+                    try std.fmt.bufPrint(&name_buf, "{s}synth/{s}/{s}", .{ prefix, n.string, if (limit == null) "none" else "limit" })
                 else
-                    try std.fmt.bufPrint(&name_buf, "{s}/{d}/{s}/{?d}", .{ o.get("src").?.string, i, o.get("id").?.string, limit });
+                    try std.fmt.bufPrint(&name_buf, "{s}{s}/{d}/{s}/{?d}", .{ prefix, o.get("src").?.string, i, o.get("id").?.string, limit });
                 if (!ctx.selected(item)) continue;
                 var rt = loader.Runtime.init(ctx.gpa, binary);
                 defer rt.deinit();
                 rt.validation = val;
+                rt.arena_model = model;
                 rt.arena_limit = limit;
                 var in = inputs[i];
                 in.pre = pre[i];
@@ -464,7 +484,10 @@ fn runArena(ctx: *harness.Ctx) !void {
                 const want = o.get(c[1]).?.string;
                 var chk = ctx.check(item);
                 if (std.mem.eql(u8, want, "ok")) {
-                    if (p.refused) |rf| chk.failf("rust loads ({d} arena bytes); zui refuses: {s}", .{ o.get(c[2]).?.integer, try loadFailJson(arena, rf.fail) }) else if (@as(i64, @intCast(p.arena_bytes)) != o.get(c[2]).?.integer)
+                    if (p.refused) |rf| chk.failf("rust loads ({d} arena bytes); zui refuses: {s}", .{ o.get(c[2]).?.integer, try loadFailJson(arena, rf.fail) }) else if (@as(i64, @intCast(p.arena_bytes)) != o.get(c[2]).?.integer and
+                        // an empty module: whether the empty constant table takes a first chunk
+                        // depends on the Rust build (Bump.empty_align)
+                        !(model == .v5 and p.arena_bytes == 0 and o.get(c[2]).?.integer == 448))
                         chk.failf("arena bytes: rust {d}, zui {d}", .{ o.get(c[2]).?.integer, p.arena_bytes });
                 } else {
                     const code: u64 = if (std.mem.eql(u8, want, "arena")) @intFromEnum(move_format.file_format.StatusCode.PACKAGE_ARENA_LIMIT_REACHED) else if (std.mem.startsWith(u8, want, "err:")) try std.fmt.parseInt(u64, want[4..], 10) else return error.BadVector;
@@ -475,6 +498,50 @@ fn runArena(ctx: *harness.Ctx) !void {
                 _ = chk.finish();
             }
         }
+    }
+    try runLayouts(ctx, sa);
+}
+
+/// v5/layout.jsonl over v5/layout.bin: whether a type has a runtime and an annotated layout under
+/// execution version 5 ("v5", "v5a", protocol 147) and 4 ("v4", "v4a", protocol 142).
+fn runLayouts(ctx: *harness.Ctx, sa: Allocator) !void {
+    const text = ctx.corpus.readFileAlloc(ctx.io, "vectors/move-vm-arena/v5/layout.jsonl", sa, .limited(1 << 30)) catch |e| return if (e == error.FileNotFound) {} else e;
+    const inputs = try readPackageInputs(sa, try ctx.corpus.readFileAlloc(ctx.io, "vectors/move-vm-arena/v5/layout.bin", sa, .limited(1 << 30)));
+    const lims = [2]host.Limits{
+        .of(try interp.ExecConfig.fromProtocol(try protocol.get(147, .mainnet))),
+        .of(try interp.ExecConfig.fromProtocol(try protocol.get(142, .mainnet))),
+    };
+    var rt = loader.Runtime.init(ctx.gpa, try binaryConfig(protocol.max_protocol_version));
+    defer rt.deinit();
+    var loaded: usize = std.math.maxInt(usize);
+    var name_buf: [128]u8 = undefined;
+    var it = harness.lines(text);
+    var n: usize = 0;
+    while (it.next()) |line| : (n += 1) {
+        if (ctx.done()) break;
+        ctx.nextItem();
+        const arena = ctx.scratch();
+        const item = try std.fmt.bufPrint(&name_buf, "v5/layout/{d}", .{n});
+        if (!ctx.selected(item)) continue;
+        const o = (try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{})).object;
+        const i: usize = @intCast(o.get("i").?.integer);
+        if (i != loaded) {
+            // the packages share their original id: one runtime each
+            rt.deinit();
+            rt = loader.Runtime.init(ctx.gpa, try binaryConfig(protocol.max_protocol_version));
+            if ((try rt.addPackage(inputs[i])).refused != null) return error.BadVector;
+            loaded = i;
+        }
+        const t = try types.fromTagBytes(arena, &rt, try hexBytes(arena, o.get("tag").?.string));
+        var chk = ctx.check(item);
+        for (lims, [2][2][]const u8{ .{ "v5", "v5a" }, .{ "v4", "v4a" } }) |lim, keys| {
+            const got = [2]bool{ (try host.layoutLimited(arena, t, lim)) != null, (try host.annotatedLimited(arena, t, lim)) != null };
+            for (got, keys) |g, k| {
+                const want = std.mem.eql(u8, o.get(k).?.string, "ok");
+                if (g != want) chk.failf("{s}: rust {s}, zui {s}", .{ k, o.get(k).?.string, if (g) "ok" else "no layout" });
+            }
+        }
+        _ = chk.finish();
     }
 }
 
@@ -614,6 +681,29 @@ fn twClock(_: *anyopaque) natives.objrt.ResolveError!?[]const u8 {
 }
 
 /// `runCallTraced` with link contexts (and linkage checks) kept in `cache` across calls.
+/// `find_function_with_type_limits` of execution version 5: an instantiated parameter or return
+/// type over MAX_TYPE_INSTANTIATION_NODES (the executor: ptb/typing.zig `checkSignatureNodes`).
+fn signatureOverLimit(func: *const loader.Function, ty_args: []const *const loader.Type) bool {
+    for ([2][]const loader.Token{ func.params, func.returns }) |toks| for (toks) |tok| {
+        var n: usize = 0;
+        for (tok) |nd| n += if (nd.tag == .TypeParameter) nodesOf(ty_args[nd.idx]) else 1;
+        if (n > 128) return true;
+    };
+    return false;
+}
+
+fn nodesOf(t: *const loader.Type) usize {
+    switch (t.*) {
+        .vector, .ref, .mut_ref => |e| return 1 + nodesOf(e),
+        .datatype => |d| {
+            var n: usize = 1;
+            for (d.args) |a| n += nodesOf(a);
+            return n;
+        },
+        else => return 1,
+    }
+}
+
 pub fn runCallWith(arena: Allocator, rt: *loader.Runtime, cache: *interp.LinkCache, c: *const Call, tracer: ?*trace.Tracer) !Result {
     const cfg = try protocol.get(c.pv, .mainnet);
     const gm = try cfg.get("gas_model_version");
@@ -663,7 +753,12 @@ pub fn runCallWith(arena: Allocator, rt: *loader.Runtime, cache: *interp.LinkCac
         t.* = trace.Tracer.init(arena, ecfg);
         sess.tracer = t;
     }
-    res.outcome = if (bad_arg) .{ .err = .{ .major = .FAILED_TO_DESERIALIZE_ARGUMENT } } else try sess.run(func, ty_args, args);
+    res.outcome = if (bad_arg)
+        .{ .err = .{ .major = .FAILED_TO_DESERIALIZE_ARGUMENT } }
+    else if (ecfg.rules.size_formulae and signatureOverLimit(func, ty_args))
+        .{ .err = .{ .major = .VM_MAX_TYPE_NODES_REACHED, .module = func.module } }
+    else
+        try sess.run(func, ty_args, args);
     if (res.outcome == .ok) {
         const vals = res.outcome.ok;
         const rtys = try types.instantiateAll(arena, func.module, func.returns, ty_args);
@@ -882,11 +977,11 @@ fn runGas(ctx: *harness.Ctx) !void {
     var vec = try loadVectors(ctx);
     defer vec.deinit(ctx.gpa);
     try runGasOn(ctx, &vec, vec.calls_text, "");
-    if (try loadVectors142(ctx)) |v| {
-        var v142 = v;
-        defer v142.deinit(ctx.gpa);
-        try runGasOn(ctx, &v142, v142.calls_text, "v142/");
-    }
+    inline for (later_sets) |set| if (try loadLater(ctx, set[0], set[1])) |v| {
+        var later = v;
+        defer later.deinit(ctx.gpa);
+        try runGasOn(ctx, &later, later.calls_text, set[0] ++ "/");
+    };
 }
 
 fn runGasAot(ctx: *harness.Ctx) !void {
@@ -947,16 +1042,15 @@ fn runTrace(ctx: *harness.Ctx) !void {
     const calls = try ctx.corpus.readFileAlloc(ctx.io, "vectors/move-vm-trace/calls.jsonl", ctx.gpa, .limited(1 << 30));
     defer ctx.gpa.free(calls);
     try runTraceOn(ctx, &vec, calls, "", "vectors/move-vm-trace/trace/");
-    if (try loadVectors142(ctx)) |v| {
-        var v142 = v;
-        defer v142.deinit(ctx.gpa);
-        const calls142 = ctx.corpus.readFileAlloc(ctx.io, "vectors/move-vm-trace/v142/calls.jsonl", ctx.gpa, .limited(1 << 30)) catch |e| switch (e) {
-            error.FileNotFound => return,
-            else => return e,
-        };
-        defer ctx.gpa.free(calls142);
-        try runTraceOn(ctx, &v142, calls142, "v142/", "vectors/move-vm-trace/v142/trace/");
-    }
+    inline for (later_sets) |set| if (try loadLater(ctx, set[0], set[1])) |v| {
+        var later = v;
+        defer later.deinit(ctx.gpa);
+        const dir = "vectors/move-vm-trace/" ++ set[0];
+        if (ctx.corpus.readFileAlloc(ctx.io, dir ++ "/calls.jsonl", ctx.gpa, .limited(1 << 30))) |later_calls| {
+            defer ctx.gpa.free(later_calls);
+            try runTraceOn(ctx, &later, later_calls, set[0] ++ "/", dir ++ "/trace/");
+        } else |e| if (e != error.FileNotFound) return e;
+    };
 }
 
 fn runTraceOn(ctx: *harness.Ctx, vec: *Vectors, calls: []const u8, comptime prefix: []const u8, comptime trace_dir: []const u8) !void {
@@ -1337,6 +1431,86 @@ test "object-runtime natives in a row keep their state (kiosk::default, kiosk::n
             // kiosk::new returns both objects: nothing transferred
             try std.testing.expectEqual(@as(usize, 0), r.writes.len);
             try std.testing.expectEqual(@as(usize, 2), res.returns.len);
+        }
+    }
+}
+
+// Natives over types without a layout. `E<T> { A, B(vector<T>, S0), C(P<T, T>) }` with both
+// parameters of P phantom: the field type P<T, T> has 1 + 2t nodes, and version 4 counts 1 + 2(t + 1)
+// (see FieldLimit), so T of 63 nodes is the last one in version 5 and the first refused in 4. E<S12>
+// has past u64 layout nodes: version 5 charges for them first (charge_type_layout). The failures are
+// the ones of move_stdlib/bcs.rs (NFE_BCS_SERIALIZATION_FAILURE) and dynamic_field.rs
+// (E_BCS_SERIALIZATION_FAILURE, 3); event.rs asks for no layout.
+test "natives whose type argument has no layout: bcs::to_bytes, hash_type_and_key, event::emit" {
+    const gpa = std.testing.allocator;
+    const rt = try frameworkRuntime(gpa);
+    defer {
+        rt.deinit();
+        gpa.destroy(rt);
+    }
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try host.addNested(a, rt, 12);
+    var one: loader.Address = @splat(0);
+    one[31] = 1;
+    var two: loader.Address = @splat(0);
+    two[31] = 2;
+    const me: loader.Address = @splat(0xa7);
+    for ([_]struct { pv: u64, nodes: usize, layout: enum { yes, no, oog } }{
+        .{ .pv = 147, .nodes = 62, .layout = .yes },
+        .{ .pv = 147, .nodes = 63, .layout = .yes },
+        .{ .pv = 147, .nodes = 64, .layout = .no },
+        .{ .pv = 147, .nodes = 0, .layout = .oog },
+        .{ .pv = 142, .nodes = 62, .layout = .yes },
+        .{ .pv = 142, .nodes = 63, .layout = .no },
+        .{ .pv = 142, .nodes = 0, .layout = .no },
+    }) |c| {
+        var tag: std.ArrayList(u8) = .empty;
+        try tag.append(a, 7);
+        try tag.appendSlice(a, &me);
+        try tag.appendSlice(a, "\x01m\x01E\x01");
+        if (c.nodes == 0) {
+            try tag.append(a, 7);
+            try tag.appendSlice(a, &me);
+            try tag.appendSlice(a, "\x01m\x03S12\x00");
+        } else {
+            try tag.appendNTimes(a, 6, c.nodes - 1);
+            try tag.append(a, 1);
+        }
+        const e_a = [_]u8{0}; // E::A
+        const Native = struct { module: []const u8, func: []const u8, addr: loader.Address, args: []const Call.Arg, code: ?u64 };
+        for ([_]Native{
+            .{ .module = "bcs", .func = "to_bytes", .addr = one, .args = &.{.{ .kind = .ref, .bytes = &e_a }}, .code = natives.abi.NFE_BCS_SERIALIZATION_FAILURE },
+            .{ .module = "dynamic_field", .func = "hash_type_and_key", .addr = two, .args = &.{ .{ .kind = .val, .bytes = &two }, .{ .kind = .val, .bytes = &e_a } }, .code = 3 },
+            .{ .module = "event", .func = "emit", .addr = two, .args = &.{.{ .kind = .val, .bytes = &e_a }}, .code = null },
+        }) |n| {
+            const res = try runCall(a, rt, &.{
+                .id = 0,
+                .pv = c.pv,
+                .gm = try (try protocol.get(c.pv, .mainnet)).get("gas_model_version"),
+                .root = two,
+                .module_addr = n.addr,
+                .module_name = n.module,
+                .func = n.func,
+                .tys = &.{tag.items},
+                .args = n.args,
+                .budget = 1_000_000,
+                .truth = .null,
+            });
+            if (n.code == null or c.layout == .yes) {
+                try std.testing.expect(res.outcome == .ok);
+                if (n.addr[31] == 1) try std.testing.expectEqualSlices(u8, &.{ 1, 0 }, res.returns[0]);
+                continue;
+            }
+            try std.testing.expect(res.outcome == .err);
+            const e = res.outcome.err;
+            if (c.layout == .oog) {
+                try std.testing.expectEqual(.OUT_OF_GAS, e.major);
+            } else {
+                try std.testing.expectEqual(.ABORTED, e.major);
+                try std.testing.expectEqual(n.code, e.sub);
+            }
         }
     }
 }

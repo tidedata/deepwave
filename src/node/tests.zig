@@ -240,6 +240,9 @@ test "node: the state index build's memory follows the memory the process can us
     try testing.expectEqual(@as(usize, 512 << 20), Node.indexBuildMemory(2 << 30));
     try testing.expectEqual(@as(usize, 4 << 30), Node.indexBuildMemory(256 << 30));
     try testing.expectEqual(@as(usize, 1 << 30), Node.indexBuildMemory(0)); // unknown
+    try testing.expectEqual(@as(usize, 64 << 20), Node.indexWindowMemory(8 << 30));
+    try testing.expectEqual(@as(usize, 32 << 20), Node.indexWindowMemory(0));
+    try testing.expectEqual(@as(usize, 512 << 20), Node.indexWindowMemory(1 << 40));
     // a restore's row buffers: 64 MiB asked for stays (the build caps it for up to 16 threads);
     // 32 and 64 fetch threads share a fifth of the 2 GiB budget
     try testing.expectEqual(@as(usize, 64 << 20), restore_index.laneBytes(64 << 20, 16, 2 << 30));

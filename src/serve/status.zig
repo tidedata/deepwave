@@ -80,6 +80,31 @@ pub fn badRequest(arena: Allocator, code: u32, field: []const u8, description: [
     return sbuf[0..sw.len];
 }
 
+/// `Status { code, message, details = [Any(ErrorInfo { reason, domain "sui.io", metadata })] }`
+/// (sui-rpc-api reader.rs `ledger_error_info`).
+pub fn errorInfo(arena: Allocator, code: u32, message: []const u8, reason: []const u8, metadata: []const [2][]const u8) ![]const u8 {
+    const type_url = "/google.rpc.ErrorInfo";
+    var n: usize = message.len + reason.len + type_url.len + 128;
+    for (metadata) |kv| n += kv[0].len + kv[1].len + 32;
+    var w = proto.Writer.init(try arena.alloc(u8, n));
+    try w.uint(1, code);
+    try str(&w, 2, message);
+    const any = try w.begin(3, n);
+    try w.string(1, type_url);
+    const info = try w.begin(2, n);
+    try w.string(1, reason);
+    try w.string(2, "sui.io");
+    for (metadata) |kv| {
+        const e = try w.begin(3, kv[0].len + kv[1].len + 16);
+        try w.string(1, kv[0]);
+        try w.string(2, kv[1]);
+        try w.end(e);
+    }
+    try w.end(info);
+    try w.end(any);
+    return w.bytesWritten();
+}
+
 /// `Status { code, message }` without details (an item error of a batch reply).
 pub fn plain(arena: Allocator, code: u32, message: []const u8) ![]const u8 {
     const buf = try arena.alloc(u8, message.len + 16);

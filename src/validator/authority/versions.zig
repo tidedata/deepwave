@@ -53,11 +53,15 @@ pub const ObjKey = struct {
 pub const NextVersions = std.AutoArrayHashMapUnmanaged(ObjKey, u64);
 
 /// What the epoch start configuration says about the implicitly read system objects
-/// (`implicitly_read_system_objects`): accumulator root when accumulators are enabled, and the
-/// forwarding address registry when forwarding addresses are enabled and the registry exists.
+/// (`implicitly_read_system_objects`): accumulator root when accumulators are enabled, the
+/// forwarding address registry when forwarding addresses are enabled and the registry exists, the
+/// Clock, and the FreezeList when coin regulation is enabled and it exists.
 pub const Implicit = struct {
     accumulator_root: ?u64 = null,
     forwarding_registry: ?u64 = null,
+    /// Always assigned by a running authority (`SUI_CLOCK_OBJECT_SHARED_VERSION`, 1).
+    clock: ?u64 = null,
+    freeze_list: ?u64 = null,
 
     pub const acc_id: Id = blk: {
         var a: Id = @splat(0);
@@ -71,8 +75,20 @@ pub const Implicit = struct {
         break :blk a;
     };
 
+    pub const clock_id: Id = blk: {
+        var a: Id = @splat(0);
+        a[31] = 6;
+        break :blk a;
+    };
+
+    pub const freeze_id: Id = blk: {
+        var a: Id = @splat(0);
+        a[31] = 0xcf;
+        break :blk a;
+    };
+
     /// In Rust's order (accumulator first).
-    pub fn list(i: Implicit, out: *[2]ObjKey) []const ObjKey {
+    pub fn list(i: Implicit, out: *[4]ObjKey) []const ObjKey {
         var n: usize = 0;
         if (i.accumulator_root) |isv| {
             out[n] = .{ .id = acc_id, .isv = isv };
@@ -80,6 +96,14 @@ pub const Implicit = struct {
         }
         if (i.forwarding_registry) |isv| {
             out[n] = .{ .id = fwd_id, .isv = isv };
+            n += 1;
+        }
+        if (i.clock) |isv| {
+            out[n] = .{ .id = clock_id, .isv = isv };
+            n += 1;
+        }
+        if (i.freeze_list) |isv| {
+            out[n] = .{ .id = freeze_id, .isv = isv };
             n += 1;
         }
         return out[0..n];
@@ -193,7 +217,7 @@ fn getOrInit(arena: Allocator, env: *const Env, keys: []const ObjKey, out: *Next
 pub fn assignFromConsensus(arena: Allocator, env: *const Env, assignables: []const Assignable, cancelled: *const Cancelled) Allocator.Error!Result {
     var keys: std.ArrayList(ObjKey) = .empty;
     for (assignables) |a| for (a.shared) |s| try keys.append(arena, .{ .id = s.id, .isv = s.isv });
-    var imp_buf: [2]ObjKey = undefined;
+    var imp_buf: [4]ObjKey = undefined;
     const imp = env.implicit.list(&imp_buf);
     try keys.appendSlice(arena, imp);
     std.mem.sort(ObjKey, keys.items, {}, ObjKey.lessThan);
@@ -214,7 +238,7 @@ pub fn assignFromConsensus(arena: Allocator, env: *const Env, assignables: []con
 
 /// `assign_versions_for_certificate`: asserts (as Rust) that every key is in `next`.
 pub fn assignForCertificate(arena: Allocator, env: *const Env, a: Assignable, next: *NextVersions, cancelled: *const Cancelled) Allocator.Error!Assigned {
-    var imp_buf: [2]ObjKey = undefined;
+    var imp_buf: [4]ObjKey = undefined;
     const imp = env.implicit.list(&imp_buf);
     const system = try arena.alloc(SystemVersion, imp.len);
     for (imp, system) |k, *s| {
@@ -306,6 +330,73 @@ test "assign versions: lamport and read-only" {
     // third reads 8, lamport = max(9, 8)+1 = 10
     try std.testing.expectEqual(@as(u64, 8), r.assigned[2].shared[0].version);
     try std.testing.expectEqual(@as(u64, 10), r.next_versions.get(.{ .id = obj, .isv = 3 }).?);
+}
+
+test "the FreezeList is read implicitly at its next version" {
+    // shared_object_version_manager.rs test_freeze_list_version_follows_consensus_order
+    var ts: TestStore = .{};
+    defer ts.map.deinit(std.testing.allocator);
+    defer ts.cur.deinit(std.testing.allocator);
+    try ts.cur.put(std.testing.allocator, Implicit.freeze_id, .{ .version = 1, .start_version = 1 });
+    const vt: ObjectReader.VTable = .{ .current = TestStore.curV };
+    const env: Env = .{
+        .implicit = .{ .freeze_list = 1 },
+        .epoch_versions = .{ .ctx = &ts, .get = TestStore.getV },
+        .reader = .{ .ctx = &ts, .vtable = &vt },
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const mut: SharedInput = .{ .id = Implicit.freeze_id, .isv = 1, .mutability = .mutable };
+    const a = [_]Assignable{
+        .{ .key = .{ .digest = id1(1) }, .shared = &.{}, .non_shared_versions = &.{3} },
+        .{ .key = .{ .digest = id1(2) }, .shared = &.{mut}, .non_shared_versions = &.{5} },
+        .{ .key = .{ .digest = id1(3) }, .shared = &.{}, .non_shared_versions = &.{1} },
+    };
+    const c: Cancelled = .empty;
+    const r = try assignFromConsensus(arena_state.allocator(), &env, &a, &c);
+    for (r.assigned, [_]u64{ 1, 1, 6 }) |x, want| {
+        try std.testing.expectEqual(@as(usize, 1), x.system.len);
+        try std.testing.expectEqual(Implicit.freeze_id, x.system[0].id);
+        try std.testing.expectEqual(want, x.system[0].version);
+    }
+}
+
+test "the Clock is read implicitly at the version its commit's prologue writes" {
+    // shared_object_version_manager.rs test_clock_version_follows_consensus_commit_prologue
+    var ts: TestStore = .{};
+    defer ts.map.deinit(std.testing.allocator);
+    defer ts.cur.deinit(std.testing.allocator);
+    const clock: ObjKey = .{ .id = Implicit.clock_id, .isv = 1 };
+    try ts.cur.put(std.testing.allocator, clock.id, .{ .version = 40, .start_version = 1 });
+    const vt: ObjectReader.VTable = .{ .current = TestStore.curV };
+    const env: Env = .{
+        .implicit = .{ .clock = 1 },
+        .epoch_versions = .{ .ctx = &ts, .get = TestStore.getV },
+        .reader = .{ .ctx = &ts, .vtable = &vt },
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const mut: SharedInput = .{ .id = clock.id, .isv = 1, .mutability = .mutable };
+    const ro: SharedInput = .{ .id = clock.id, .isv = 1, .mutability = .immutable };
+    const c: Cancelled = .empty;
+    // each commit: its prologue, a transaction that does not declare the Clock, one that does
+    for (0..2) |commit| {
+        const a = [_]Assignable{
+            .{ .key = .{ .digest = id1(1) }, .shared = &.{mut} },
+            .{ .key = .{ .digest = id1(2) }, .shared = &.{}, .non_shared_versions = &.{90} },
+            .{ .key = .{ .digest = id1(3) }, .shared = &.{ro}, .non_shared_versions = &.{5} },
+        };
+        const r = try assignFromConsensus(arena_state.allocator(), &env, &a, &c);
+        const before = 40 + commit;
+        try std.testing.expectEqual(before, r.assigned[0].system[0].version);
+        for (r.assigned[1..]) |x| {
+            try std.testing.expectEqual(@as(usize, 1), x.system.len);
+            try std.testing.expectEqual(Implicit.clock_id, x.system[0].id);
+            try std.testing.expectEqual(before + 1, x.system[0].version);
+        }
+        try std.testing.expectEqual(before + 1, r.next_versions.get(clock).?);
+        try ts.map.put(std.testing.allocator, clock, r.next_versions.get(clock).?);
+    }
 }
 
 test "cancelled gets sentinels and does not bump" {

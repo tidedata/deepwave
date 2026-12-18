@@ -1,0 +1,39 @@
+[package]
+name = "zui-rpc-misc-truth"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Truth for zui's RPC rendering from Mysten's own code at mainnet-v1.86.1: TransactionEffects to proto (rpc_proto_conversions), gRPC reflection replies (tonic-reflection over sui-rpc's descriptors) VerifySignature's zkLogin epoch rules and the limits of sui-package-resolver"
+
+# Standalone workspace. ../../sui is the symlink made by tools/setup-sui.sh (mainnet-v1.86.1 or later).
+[workspace]
+
+[dependencies]
+sui-types = { path = "../../sui/crates/sui-types" }
+sui-rpc-api = { path = "../../sui/crates/sui-rpc-api" }
+sui-package-resolver = { path = "../../sui/crates/sui-package-resolver" }
+sui-framework-snapshot = { path = "../../sui/crates/sui-framework-snapshot" }
+move-core-types = { path = "../../sui/external-crates/move/crates/move-core-types" }
+sui-protocol-config = { path = "../../sui/crates/sui-protocol-config" }
+sui-rpc = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "e0130f12015041c2ae15cd57443fbee141d789e9", features = ["unstable"] }
+sui-sdk-types = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "e0130f12015041c2ae15cd57443fbee141d789e9" }
+sui-crypto = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "e0130f12015041c2ae15cd57443fbee141d789e9", features = ["ed25519", "secp256k1", "secp256r1", "mldsa65", "passkey", "zklogin"] }
+nonempty = "0.9.0"
+bcs = "0.1.4"
+prost = "0.14.1"
+prost-types = "0.14.1"
+tonic-reflection = "0.14.2"
+tonic-health = "0.14.2"
+tonic = "0.14.2"
+tower = { version = "0.5", features = ["util"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+futures = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+serde_json = "1"
+anyhow = "1"
+hex = "0.4"
+
+[patch.crates-io]
+h2 = { git = "https://github.com/nickvikeras/h2", rev = "44260b15da7d6cf15c241295a2d27917c157f4c8" }

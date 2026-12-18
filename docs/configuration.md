@@ -102,8 +102,10 @@ Leave `--live-capacity` and `--memtable-versions` unset for a restore.
 | `--serve ADDR` | `sui.rpc.v2` gRPC over h2c, gRPC-web over HTTP/1.1, and `/health`, e.g. `0.0.0.0:9000` |
 | `--serve-tls ADDR`, `--serve-tls-cert FILE`, `--serve-tls-key FILE` | the same over TLS 1.3. Without a cert, a self-signed P-256 certificate for localhost |
 | `--rpc KEY=VALUE` | `grpc-timeout-ms`, `max-connection-age-secs`, `max-connection-age-grace-secs`, `subscription-watermark-interval`, `subscription-max-subscribers` |
-| `--rpc-release 1.83\|1.84\|1.85\|N` | which sui-node release's protocol config fields GetEpoch lists |
+| `--rpc-release 1.83\|1.84\|1.85\|1.86\|N` | which sui-node release's protocol config fields GetEpoch lists (default 1.86) |
+| `--simulate-allowed-proposers true\|false` | SimulateTransaction may restrict a transaction to the validators that answer best (default true, as sui-node) |
 | `--indexes`, `--no-indexes` | StateService indexes (owned objects, balances, dynamic fields, coin info) |
+| `--checkpoint-snapshots N` | sui-node's `rpc-store-num-checkpoint-snapshots-to-retain` (default 15000): the newest checkpoints StateService serves `at_checkpoint` and consistent paging at. They are held in memory (RAM/128, 32 to 512 MiB, or `ZUI_INDEX_WINDOW_MB`), so the window can be shorter, and it starts again at a restart; `0` disables |
 | `--rpc-index-dir PATH`, `--ledger-history-dir PATH` | index locations (default under DIR) |
 | `--ledger-history KEY=VALUE` | ListTransactions, ListEvents and ListCheckpoints limits |
 | `--tx-deny KEY=VALUE`, `--policy KEY=VALUE`, `--early-validation true\|false` | transaction-deny-config, policy-config and early validation |
@@ -119,7 +121,7 @@ Leave `--live-capacity` and `--memtable-versions` unset for a restore.
 | `--p2p-key FILE` | Ed25519 network key seed; random when absent |
 | `--p2p-listen ADDR:PORT\|off`, `--p2p-external ADDR`, `--p2p-access public\|private\|trusted` | serve state sync and discovery to inbound peers (off unless set) |
 | `--p2p-race N`, `--p2p-push-peers N`, `--p2p-discover N`, `--p2p-exec-threads N`, `--p2p-listen-threads N` | peer fan-out and threads |
-| `--p2p-opt KEY=VALUE` | any sui-node `p2p-config` key, e.g. `discovery.peer-failure-cooldown-ms=3600000` |
+| `--p2p-opt KEY=VALUE` | any sui-node `p2p-config` key, e.g. `discovery.peer-failure-cooldown-ms=3600000` or `state-sync.checkpoint-content-hedge-delay-ms=300` (0 = never ask a second peer) |
 
 ## Native protocol, metrics and admin
 
@@ -163,14 +165,16 @@ note, never a failure. Only YAML Deepwave cannot parse fails the load. Run
 | `rpc.ledger-history.*` | `--ledger-history KEY=VALUE` |
 | `p2p-config.seed-peers`, `listen-address`, `external-address`, `discovery.*`, `state-sync.*` | `--p2p`, `--p2p-listen`, `--p2p-external`, `--p2p-access`, `--p2p-pinned`, `--p2p-opt` |
 | `authority-store-pruning-config.num-epochs-to-retain(-for-checkpoints)` | `--object-retention-epochs`, `--retention-epochs` |
+| `authority-store-pruning-config.rpc-store-num-checkpoint-snapshots-to-retain` | `--checkpoint-snapshots` |
 | `state-archive-read-config` | `--source` |
 | `enable-db-sync-to-disk` | `--sync` |
 | `state-snapshot-write-config` (`object-store: File`) | `--snapshot-write` |
 | `transaction-deny-config`, `policy-config`, `transaction-driver-config.enable-early-validation` | `--tx-deny`, `--policy`, `--early-validation` |
+| `enable-simulate-allowed-proposers` | `--simulate-allowed-proposers` |
 | `metrics.push-url`, `metrics.push-interval-seconds` | `--metrics-push-url`, `--metrics-push-interval` |
 | `run-with-range: {checkpoint: N}` | `--to N` |
 | `zui.rpc-index-path`, `zui.ledger-history-path` | `--rpc-index-dir`, `--ledger-history-dir` |
 
-Validator-only keys, RocksDB tuning, JSON-RPC indexing keys and `grpc-load-shed` /
+Validator-only keys, `rpc.worker-threads`, `rpc.subscription-shards`, RocksDB tuning, JSON-RPC indexing keys and `grpc-load-shed` /
 `grpc-concurrency-limit` (validator server only) are noted and ignored. Other keys are `warn`
 notes. See [compatibility.md](compatibility.md).

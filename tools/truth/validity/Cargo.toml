@@ -12,6 +12,12 @@ description = "Golden vectors for the validator's signing-time accept/reject sur
 name = "zui-truth-validity"
 path = "src/main.rs"
 
+[features]
+# sui 1.85 on: check_transaction_input returns no gas status.
+sui_185 = []
+# sui 1.86.1 on: check_transaction_input takes the epoch; suite `coinreg`.
+sui_186 = ["sui_185"]
+
 [dependencies]
 sui-types = { path = "../../sui/crates/sui-types" }
 sui-protocol-config = { path = "../../sui/crates/sui-protocol-config" }

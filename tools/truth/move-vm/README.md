@@ -14,6 +14,8 @@ $CARGO_TARGET_DIR/release/zui-truth-move-vm bench call|instr --iters N --list <f
 $CARGO_TARGET_DIR/release/zui-truth-move-vm cut v0|v1|v2|v3 <pv> $ZUI_CORPUS/vectors  # older execution cut
 $CARGO_TARGET_DIR/release/zui-truth-move-vm arena corpus|synth $ZUI_CORPUS $ZUI_CORPUS/vectors  # JIT package arena
 $CARGO_TARGET_DIR/release/zui-truth-move-vm arena bump $ZUI_CORPUS/vectors/move-vm-arena/bump.jsonl 3000
+$CARGO_TARGET_DIR/release/zui-truth-move-vm build-v142|build-v145|build-v147 $ZUI_CORPUS $ZUI_CORPUS/vectors  # one later protocol version
+$CARGO_TARGET_DIR/release/zui-truth-move-vm arena v5 $ZUI_CORPUS/vectors  # execution version 5's arena, and type layouts (a 1.86 tree)
 ```
 
 `build` needs `ZUI_SUI_SRC` (the 1.83.1 tree), which is used for the framework snapshot 140.
@@ -32,6 +34,23 @@ $CARGO_TARGET_DIR/release/zui-truth-move-vm arena bump $ZUI_CORPUS/vectors/move-
 
   Every jump table of `zvm::mis` is rotated by one after compiling, so its variant unpacks meet
   the wrong tag.
+
+## Later protocol versions
+
+`build-v142` (a 1.84 tree, `--features sui_184`), `build-v145` (a 1.85 tree, `--features sui_185`,
+or a 1.86 one: the same vectors) and `build-v147` (a 1.86 tree, `--features sui_186`) make the
+same calls at that version only, over framework snapshot 142, 144 and 146. They
+write `packages.bin`, `calls.jsonl`, `natives.txt` and `trace/` under `move-vm-gas/v<pv>` and
+`move-vm-trace/v<pv>`, which the gas, trace, aot and diff suites also read. `build-v145` and
+`build-v147` add `zti` at 0x5a7e..0a, whose functions instantiate types up to the 128-node limit
+and past it: the checks of execution version 5, and from 147 the type instantiation charge
+(`type_instantiation_charge_threshold`). `build-v145` also calls it with random deep type
+arguments, and adds the packages of `src/nest.rs` at 0x5a7e..10 and up: datatypes that hold
+16,384 others and more, the capacity of a VM's size formula cache.
+
+From 1.85 the object runtime refuses a dynamic field operation whose parent it never saw. These
+calls have no input objects, so each parent it names is recorded as a synthetic one and the call
+runs again.
 
 ## vectors/move-vm-gas/packages.bin
 
@@ -132,6 +151,36 @@ Measured at protocol 141 on 2026-11-17 (corpus 8,539 packages, 68,369 runs, 18 s
 
 deepwave models this in `src/move/vm/arena.zig`, which reproduces the allocation order, Rust layouts
 and bumpalo chunk growth to the byte. The `move-vm-arena` suite checks every line above.
+
+### arena v5
+
+Protocol 143 (execution version 5) sets the limit to 20,000,000, and that JIT fills the arena
+differently: types and vtable keys are interned per package, and every parameter, local and field
+is a 184-byte `SizedArenaType` with a size formula. `arena v5` (a 1.86 tree and `--features
+sui_186`; `ZUI_SUI_SRC` for framework snapshot 146) measures it at protocol 147 and writes
+`move-vm-arena/v5`, in the formats above:
+
+- `arena.jsonl`: the packages of `../packages.bin` at the limit, with none, and at smaller limits.
+- `synth.bin`, `synth.jsonl`: the framework snapshot, cases from `arena synth`, and packages
+  around 20 MB through the protocol 147 publish path.
+- `rand.bin`, `rand.jsonl`: 3,000 packages of random modules (structs, enums, generics, every
+  instantiation table, constants, calls and types across modules and packages), each with no
+  limit and at four random ones.
+- `layout.bin`, `layout.jsonl` (also `arena layouts <out dir>`): for types over 1,500 random
+  packages, whether `runtime_type_layout` and `annotated_type_layout` succeed at protocol 147
+  ("v5", "v5a") and at 142 on the version 4 cut ("v4", "v4a"): "ok" or the major status. The type
+  arguments put many substituted field types around 128 nodes.
+
+Measured on 2026-12-16:
+- All 8,539 corpus packages load at 20 MB; the largest arena is 4,192,960 bytes.
+- `sig/k20/p128/n78`, refused in version 4, takes 762,944 bytes. The limit is reached with slots
+  instead: 418 functions of 128 `u8` parameters and 127 `u8` locals (12,056 bytes of modules)
+  publish at 19,996,224 bytes, and 419 are refused.
+- Of 17,136 types, 12,968 have a layout in both versions, 42 only in version 5 (version 4 also
+  counts the parameter each argument replaces), and 4,126 in neither.
+- A module with nothing to translate takes 0 or 448 bytes: the empty constant table asks for a
+  16-aligned address, and whether bumpalo's static empty chunk has one depends on the build. The
+  suite allows both.
 
 ## bench
 

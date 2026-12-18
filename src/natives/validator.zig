@@ -1,5 +1,5 @@
 //! `0x3::validator::validate_metadata_bcs(vector<u8>)` (sui-move-natives validator.rs over
-//! sui-types `ValidatorMetadataV1::verify(metadata_v2 = true)`).
+//! sui-types `ValidatorMetadataV1::verify_with_options(metadata_v2 = true, ..)`).
 //!
 //!   charge base, then per_byte * len
 //!   bcs decode of ValidatorMetadataV1 fails   MALFORMED (VM error)
@@ -124,12 +124,19 @@ fn addrOk(arena: Allocator, s: []const u8, anemo: bool) Error!bool {
     return !anemo or p.anemo();
 }
 
-/// `ValidatorMetadataV1::verify(true)`: null on success, else the abort code.
+/// The protocol key bytes of `verify_with_options`. `AuthorityPublicKey::from_bytes` also takes the
+/// 192-byte uncompressed form; `compressed` (v146) refuses it.
+fn protocolKey(b: []const u8, compressed: bool) ?bls.PublicKey {
+    if (compressed and b.len != 96) return null;
+    return bls.PublicKey.decode(b);
+}
+
+/// `ValidatorMetadataV1::verify_with_options`: null on success, else the abort code.
 /// `metadata_v2`: the next-epoch key checks of `verify(metadata_v2)`; false only in execution
 /// version 3 before `validator_metadata_verify_v2` (exec-history-vm), where only two equal next
-/// keys are refused.
-pub fn verify(arena: Allocator, m: *const Metadata, metadata_v2: bool) Error!?u64 {
-    const pk = bls.PublicKey.decode(m.protocol_pubkey) orelse return E_METADATA_INVALID_PUBKEY;
+/// keys are refused. `compressed_pk`: `validator_metadata_require_compressed_protocol_pubkey`.
+pub fn verify(arena: Allocator, m: *const Metadata, metadata_v2: bool, compressed_pk: bool) Error!?u64 {
+    const pk = protocolKey(m.protocol_pubkey, compressed_pk) orelse return E_METADATA_INVALID_PUBKEY;
     const pop = bls.Signature.decode(m.pop) orelse return E_METADATA_INVALID_POP;
     if (!popOk(&pk, &pop, m.sui_address)) return E_METADATA_INVALID_POP;
 
@@ -143,7 +150,7 @@ pub fn verify(arena: Allocator, m: *const Metadata, metadata_v2: bool) Error!?u6
     if (!try addrOk(arena, m.worker_address, true)) return E_METADATA_INVALID_WORKER_ADDR;
 
     const next_pk: ?bls.PublicKey = if (m.next_protocol_pubkey) |b|
-        bls.PublicKey.decode(b) orelse return E_METADATA_INVALID_PUBKEY
+        protocolKey(b, compressed_pk) orelse return E_METADATA_INVALID_PUBKEY
     else
         null;
     const next_pop: ?bls.Signature = if (m.next_pop) |b|
@@ -186,6 +193,37 @@ pub fn validate_metadata_bcs(c: *Ctx, _: []const TyArg, args: []Value) Error!Out
     if (!c.charge(c.p("validator_validate_metadata_data_cost_per_byte") *| bytes.len)) return c.oog();
     const m = decode(bytes) catch return Ctx.err(.MALFORMED, null);
     const v2 = (c.cfg.execution_version orelse 0) != 3 or c.cfg.feature_flags.validator_metadata_verify_v2;
-    if (try verify(c.arena, &m, v2)) |code| return c.abort(code);
+    if (try verify(c.arena, &m, v2, c.cfg.feature_flags.validator_metadata_require_compressed_protocol_pubkey)) |code| return c.abort(code);
     return c.ok0();
+}
+
+test "validate_metadata_bcs: uncompressed protocol keys stop at v146" {
+    // zui-truth-sui-natives natives-v146: sui-types validator_metadata_tests.rs through the native.
+    const protocol = @import("protocol");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tx: abi.TxContext = .{ .sender = @splat(1), .digest = @splat(2), .epoch = 1, .epoch_timestamp_ms = 0, .rgp = 1, .gas_price = 1, .gas_budget = 1, .sponsor = null };
+    var rt: abi.ObjectRuntime = .{};
+    var n: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, @embedFile("testdata/v146.jsonl"), '\n');
+    while (lines.next()) |line| {
+        const item = (try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{})).object;
+        const call = item.get("calls").?.array.items[0].object;
+        if (!std.mem.eql(u8, call.get("module").?.string, "validator")) continue;
+        n += 1;
+        const hex = call.get("args").?.array.items[0].string;
+        const arg = try std.fmt.hexToBytes(try a.alloc(u8, hex.len / 2), hex);
+        var r: bcs.Reader = .{ .buf = arg };
+        var args = [_]Value{.{ .bytes = try vecU8(&r) }};
+        var c = abi.Ctx.init(a, try protocol.get(@intCast(item.get("pv").?.integer), .mainnet), 1_000_000_000, &tx, &rt);
+        const out = try validate_metadata_bcs(&c, &.{}, &args);
+        const want = call.get("out").?.object;
+        const cost: u64 = @intCast(call.get("cost").?.array.items[0].integer);
+        if (want.get("abort")) |code| {
+            try std.testing.expectEqual(@as(u64, @intCast(code.integer)), out.abort.code);
+            try std.testing.expectEqual(cost, out.abort.cost);
+        } else try std.testing.expectEqual(cost, out.ok.cost);
+    }
+    try std.testing.expectEqual(@as(usize, 56), n);
 }

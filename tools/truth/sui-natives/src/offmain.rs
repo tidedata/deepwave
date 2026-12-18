@@ -245,7 +245,7 @@ fn commit(g: &mut Gen, v: u64) -> (Vec<u8>, fastcrypto::pedersen::Blinding) {
 }
 
 /// A batch proof of `values` in `bits` over `dst`, with its commitments.
-fn prove(g: &mut Gen, bits: u8, values: &[u64], dst: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+pub(crate) fn prove(g: &mut Gen, bits: u8, values: &[u64], dst: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
     let mut cs = Vec::new();
     let mut bl = Vec::new();
     for &v in values {
@@ -257,7 +257,7 @@ fn prove(g: &mut Gen, bits: u8, values: &[u64], dst: &[u8]) -> (Vec<u8>, Vec<Vec
     (p.to_bytes(), cs)
 }
 
-fn rand_values(g: &mut Gen, bits: u8, n: usize) -> Vec<u64> {
+pub(crate) fn rand_values(g: &mut Gen, bits: u8, n: usize) -> Vec<u64> {
     (0..n).map(|_| if bits == 64 { g.rng.r#gen::<u64>() } else { g.rng.gen_range(0..(1u64 << bits)) }).collect()
 }
 

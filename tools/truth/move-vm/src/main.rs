@@ -41,7 +41,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+#[cfg(not(feature = "sui_185"))]
 use sui_adapter_latest::gas_meter::SuiGasMeter;
+#[cfg(feature = "sui_185")]
+use sui_adapter_latest::metering::gas_meter::SuiGasMeter;
 use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
 use sui_types::full_checkpoint_content::CheckpointData;
 use sui_types::gas_model::gas_predicates::cost_table_for_version;
@@ -51,17 +54,23 @@ use sui_types::move_package::MovePackage;
 /// Protocol versions run by the `latest` execution version (4) with distinct VM gas behaviour:
 /// gas model 11 (119), 13 (123), 14 (124), 14 with abstract-size LdConst (137), 15 (141).
 const PVS_1831: [u64; 5] = [119, 123, 124, 137, 141];
-/// `v142` mode (cargo feature sui_184): the same calls at protocol 142 only, over the 142
-/// framework snapshot, written under `move-vm-gas/v142` and `move-vm-trace/v142`.
-static V142: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-fn v142() -> bool {
-    V142.load(std::sync::atomic::Ordering::Relaxed)
+/// `build-v142` / `build-v147` (cargo features sui_184 / sui_186): the same calls at that protocol
+/// version only, over its framework snapshot, written under `move-vm-gas/v<pv>` and
+/// `move-vm-trace/v<pv>`. 0: the 1.83.1 build.
+static PINNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn pinned() -> Option<u64> {
+    Some(PINNED.load(std::sync::atomic::Ordering::Relaxed)).filter(|v| *v != 0)
 }
 fn pvs() -> &'static [u64] {
-    if v142() { &[142] } else { &PVS_1831 }
+    match pinned() {
+        None => &PVS_1831,
+        Some(142) => &[142],
+        Some(145) => &[145],
+        Some(_) => &[147],
+    }
 }
 fn top_pv() -> u64 {
-    if v142() { 142 } else { 141 }
+    pinned().unwrap_or(141)
 }
 /// Framework snapshot used for system packages (0x1, 0x2, 0x3, 0xb, 0xdee9).
 const FRAMEWORK_SNAPSHOT: u64 = 140;
@@ -75,6 +84,8 @@ const TRACE_MAX_INS: u64 = 20_000;
 
 mod arena;
 mod cut;
+#[cfg(feature = "sui_185")]
+mod nest;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -83,7 +94,20 @@ fn main() -> Result<()> {
         // 1.84: the build at protocol 142 only, 142 framework snapshot, into move-vm-gas/v142 and move-vm-trace/v142
         #[cfg(feature = "sui_184")]
         Some("build-v142") => {
-            V142.store(true, std::sync::atomic::Ordering::Relaxed);
+            PINNED.store(142, std::sync::atomic::Ordering::Relaxed);
+            cmd_build(&args[2..])
+        }
+        // 1.85.3 or 1.86: protocol 145 (execution version 5: type size formulae, no charge), 144
+        // framework snapshot, plus zti and the nested datatypes of nest.rs
+        #[cfg(feature = "sui_185")]
+        Some("build-v145") => {
+            PINNED.store(145, std::sync::atomic::Ordering::Relaxed);
+            cmd_build(&args[2..])
+        }
+        // 1.86: protocol 147 (type_instantiation_charge_threshold), 146 framework snapshot, plus zti
+        #[cfg(feature = "sui_186")]
+        Some("build-v147") => {
+            PINNED.store(147, std::sync::atomic::Ordering::Relaxed);
             cmd_build(&args[2..])
         }
         Some("run") => cmd_run(&args[2..]),
@@ -126,7 +150,12 @@ fn framework_packages(sui: &Path) -> Result<Vec<Pkg>> {
 }
 
 fn framework_move_packages(sui: &Path) -> Result<Vec<MovePackage>> {
-    framework_move_packages_at(sui, if v142() { 142 } else { FRAMEWORK_SNAPSHOT })
+    framework_move_packages_at(sui, match pinned() {
+        None => FRAMEWORK_SNAPSHOT,
+        Some(142) => 142,
+        Some(145) => 144,
+        Some(_) => 146,
+    })
 }
 
 fn framework_move_packages_at(sui: &Path, snapshot: u64) -> Result<Vec<MovePackage>> {
@@ -269,8 +298,16 @@ fn synth_packages(sui: &Path) -> Result<Vec<Pkg>> {
     bdeps.push(&p5);
     let p8 = MovePackage::new_initial(&bd, &cfg, bdeps.iter().copied()).map_err(|e| anyhow!("{e:?}"))?;
 
-    [v1.clone(), v2.clone(), dep, p4, p5, p6, p7, p8, p9]
-        .into_iter()
+    let mut all = vec![v1.clone(), v2.clone(), dep, p4, p5, p6, p7, p8, p9];
+    // zti at 0x5a7e..0a: the type instantiation charge and the limits around it
+    if pinned().is_some_and(|pv| pv >= 145) {
+        all.push(mk(&read("zti")?)?);
+    }
+    #[cfg(feature = "sui_185")]
+    if pinned() == Some(145) {
+        all.extend(nest::packages(&cfg)?);
+    }
+    all.into_iter()
         .map(|mp| Ok(Pkg { sp: mp.into_serialized_move_package().map_err(|e| anyhow!("{e:?}"))?, src: "synth" }))
         .collect()
 }
@@ -711,6 +748,34 @@ fn ty_candidates(c: AbilitySet) -> Vec<TypeTag> {
     vec![TypeTag::U64, TypeTag::U8, TypeTag::Bool, TypeTag::Address, TypeTag::Vector(Box::new(TypeTag::U8)), TypeTag::U128, string, opt]
 }
 
+/// A type of `nodes` nodes over the datatypes of zti.
+fn ti_type(r: &mut Rng, ti: AccountAddress, nodes: u64) -> TypeTag {
+    if nodes <= 1 {
+        return [TypeTag::U64, TypeTag::U8, TypeTag::Bool, TypeTag::Address, TypeTag::U256][r.below(5) as usize].clone();
+    }
+    let of = |name: &str, type_params: Vec<TypeTag>| {
+        TypeTag::Struct(Box::new(StructTag { address: ti, module: Identifier::new("ti").unwrap(), name: Identifier::new(name).unwrap(), type_params }))
+    };
+    let left = nodes - 1;
+    let many = [("F", 2), ("E", 2), ("D", 4)][r.below(3) as usize];
+    match r.below(8) {
+        0..=3 => TypeTag::Vector(Box::new(ti_type(r, ti, left))),
+        4 => of("W", vec![ti_type(r, ti, left)]),
+        5 => of(if r.below(3) == 0 { "P" } else { "N" }, vec![ti_type(r, ti, left)]),
+        _ if left < many.1 => TypeTag::Vector(Box::new(ti_type(r, ti, left))),
+        _ => {
+            let mut left = left;
+            let mut args = vec![];
+            for k in (0..many.1).rev() {
+                let n = if k == 0 { left } else { 1 + r.below(left - k) };
+                args.push(ti_type(r, ti, n));
+                left -= n;
+            }
+            of(many.0, args)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Running one call
 
@@ -774,6 +839,9 @@ fn native_extensions(cfg: &ProtocolConfig) -> Result<move_vm_runtime::natives::e
         cfg,
         metrics.clone(),
         std::rc::Rc::new(std::cell::RefCell::new(tx)),
+        #[cfg(feature = "sui_185")]
+        /* track_balances */
+        false,
     )
     .map_err(|e| anyhow!("extensions: {e:?}"))
 }
@@ -810,6 +878,8 @@ struct Outcome {
     trace: Option<Vec<u8>>,
     used: u64,
     ok: bool,
+    /// The parent the object runtime refused (`run_call`).
+    untracked_parent: Option<sui_types::base_types::ObjectID>,
 }
 
 fn vm_error_json(e: &VMError) -> serde_json::Value {
@@ -829,6 +899,9 @@ fn vm_error_json(e: &VMError) -> serde_json::Value {
 /// Re-runs a call with tracing when it is picked for the trace suite and short enough
 /// (traces cost about 1 KB per instruction).
 fn traced(store: &Store, env: &Env, c: &Call, o: Outcome, pick: bool) -> Result<Outcome> {
+    // the tracer panics on a vector literal whose element type is over the layout limits (nest.rs)
+    let a = c.root.to_vec();
+    let pick = pick && !(a[..2] == [0x5a, 0x7e] && a[31] >= 0x10);
     if pick && o.truth["ins"].as_u64().unwrap_or(u64::MAX) <= TRACE_MAX_INS {
         run_call(store, env, c, true)
     } else {
@@ -836,10 +909,29 @@ fn traced(store: &Store, env: &Env, c: &Call, o: Outcome, pick: bool) -> Result<
     }
 }
 
+/// From 1.85 the object runtime refuses (major 2000) a dynamic field operation whose parent is
+/// neither an input object nor new. A call here has no input objects: each parent the check names
+/// is recorded as an argument built from bytes is (dev inspect), and the call runs again.
 fn run_call(store: &Store, env: &Env, c: &Call, trace: bool) -> Result<Outcome> {
+    let mut parents = vec![];
+    loop {
+        let o = run_call_with(store, env, c, trace, &parents)?;
+        match o.untracked_parent {
+            Some(p) if !parents.contains(&p) => parents.push(p),
+            _ => return Ok(o),
+        }
+    }
+}
+
+fn run_call_with(store: &Store, env: &Env, c: &Call, trace: bool, _parents: &[sui_types::base_types::ObjectID]) -> Result<Outcome> {
     let root = store.by_version.get(&c.root).ok_or_else(|| anyhow!("root package"))?;
     let link = LinkageContext::new(root.sp.linkage_table.clone().into_iter().collect()).map_err(|e| anyhow!("{e:?}"))?;
     let exts = native_extensions(&env.cfg)?;
+    #[cfg(feature = "sui_185")]
+    exts.borrow_mut()
+        .get_mut::<sui_move_natives_latest::object_runtime::ObjectRuntime>()
+        .map_err(|e| anyhow!("{e:?}"))?
+        .record_synthetic_uids_for_arbitrary_values(_parents.iter().copied(), sui_types::base_types::SequenceNumber::from_u64(1));
     let mut vm = env.runtime.make_vm_with_native_extensions(store, link, exts.clone()).map_err(|e| anyhow!("make_vm: {e:?}"))?;
     let ty_args = c.tys.iter().map(|t| vm.load_type(t)).collect::<Result<Vec<_>, _>>().map_err(|e| anyhow!("load_type: {e:?}"))?;
     // Arguments: values by layout; references point into a heap the caller owns.
@@ -875,6 +967,7 @@ fn run_call(store: &Store, env: &Env, c: &Call, trace: bool) -> Result<Outcome> 
         "natives": gs.num_native_calls,
     });
     let ok = res.is_ok();
+    let mut untracked_parent = None;
     match res {
         Ok(vals) => {
             let mut rets = vec![];
@@ -906,11 +999,16 @@ fn run_call(store: &Store, env: &Env, c: &Call, trace: bool) -> Result<Outcome> 
         Err(e) => {
             j["st"] = "err".into();
             j["err"] = vm_error_json(&e);
+            untracked_parent = e.message().and_then(|m| {
+                let (_, rest) = m.split_once("Parent ")?;
+                let (id, _) = rest.split_once(" has no root version")?;
+                id.parse().ok()
+            });
         }
     }
     j["rt"] = finish_json(&vm, &exts)?;
     let trace = tb.map(|t| t.into_trace().into_compressed_json_bytes());
-    Ok(Outcome { truth: j, trace, used: gs.gas_used_pre_gas_price(), ok })
+    Ok(Outcome { truth: j, trace, used: gs.gas_used_pre_gas_price(), ok, untracked_parent })
 }
 
 /// `ObjectRuntime::finish` after the call (whatever its status), in the sui-natives truth
@@ -1029,7 +1127,15 @@ fn cmd_build(args: &[String]) -> Result<()> {
     let mut loadable = BTreeSet::new();
     for (vid, p) in &store.by_version {
         let link = LinkageContext::new(p.sp.linkage_table.clone().into_iter().collect());
-        let ok = link.map(|l| env141.runtime.make_vm(&store, l).is_ok()).unwrap_or(false);
+        let ok = match link.map(|l| env141.runtime.make_vm(&store, l)) {
+            Ok(Ok(_)) => true,
+            e => {
+                if std::env::var("ZUI_TRUTH_DEBUG").is_ok() {
+                    eprintln!("load {}: {:?}", vid.to_hex(), e.map(|r| r.err()));
+                }
+                false
+            }
+        };
         if ok {
             loadable.insert(*vid);
         }
@@ -1037,7 +1143,7 @@ fn cmd_build(args: &[String]) -> Result<()> {
     eprintln!("{} packages load in the VM", loadable.len());
 
     // move-vm-load: make_vm with every package (closed linkage or not) as the root.
-    if !v142() {
+    if pinned().is_none() {
         let every_store = Store { by_version: every.clone() };
         let dir = out.join("move-vm-load");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1110,7 +1216,14 @@ fn cmd_build(args: &[String]) -> Result<()> {
                 for s in 0..seeds {
                     // type arguments
                     let mut tys = vec![];
+                    let deep = synth && mname == "ti" && pinned() == Some(145) && s >= 3;
                     for c in &h.type_parameters {
+                        if deep {
+                            // the node and value depth limits are 128
+                            let left = [8, 30, 64, 126][r.below(4) as usize] / h.type_parameters.len() as u64;
+                            tys.push(ti_type(&mut r, root.sp.original_id, left.max(1)));
+                            continue;
+                        }
                         let cands = ty_candidates(*c);
                         tys.push(cands[r.below(cands.len() as u64) as usize].clone());
                     }
@@ -1257,7 +1370,10 @@ fn cmd_build(args: &[String]) -> Result<()> {
     items.extend(oog_res.into_iter().flatten());
 
     // Write.
-    let (gas_dir, trace_dir) = if v142() { (out.join("move-vm-gas/v142"), out.join("move-vm-trace/v142")) } else { (out.join("move-vm-gas"), out.join("move-vm-trace")) };
+    let (gas_dir, trace_dir) = match pinned() {
+        Some(pv) => (out.join(format!("move-vm-gas/v{pv}")), out.join(format!("move-vm-trace/v{pv}"))),
+        None => (out.join("move-vm-gas"), out.join("move-vm-trace")),
+    };
     let _ = std::fs::remove_dir_all(&gas_dir);
     let _ = std::fs::remove_dir_all(&trace_dir);
     std::fs::create_dir_all(&gas_dir)?;

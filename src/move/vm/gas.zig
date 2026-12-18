@@ -407,6 +407,10 @@ pub const Meter = struct {
     pub inline fn chargeCall(m: *Meter, n_args: u64) ChargeError!void {
         return m.charge(1, 0, n_args, 0);
     }
+    /// `charge_type_instantiation`: one instruction per type node, nothing else.
+    pub inline fn chargeTypeInstantiation(m: *Meter, nodes: u64) ChargeError!void {
+        return m.charge(nodes, 0, 0, 0);
+    }
     pub inline fn chargePack(m: *Meter, n_fields: u64) ChargeError!void {
         return m.charge(1, 1, n_fields, STRUCT_SIZE);
     }

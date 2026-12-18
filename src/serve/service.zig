@@ -87,7 +87,7 @@ pub const Service = struct {
     /// x-sui-* header values (router.zig).
     info_cache: router.InfoCache = .{},
     /// StateService (DROP-IN G4), served by the `index` module when the node has built its indexes.
-    /// Null: StateService calls answer UNIMPLEMENTED.
+    /// Null: StateService calls answer NOT_SERVED_HERE.
     state: ?StateHook = null,
     /// Ledger-history index (ListCheckpoints/ListTransactions/ListEvents); null answers them UNIMPLEMENTED.
     history: ?*history.Index = null,
@@ -135,6 +135,8 @@ pub const StateHook = struct {
     /// The live-object index's committed checkpoint (sui-node `highest_live_committed_checkpoint`):
     /// bounds the served tip (`latestOf`) and gates /health (`indexCaughtUp`). Null: no bound.
     live: ?*const fn (ctx: *anyopaque) Live = null,
+    /// Refuses an invalid ListObjects request before its stream starts (null: it is valid).
+    check: ?*const fn (ctx: *anyopaque, svc: *Service, arena: Allocator, body: []const u8, rs: *h2.ResponseStream) ?h2.Status = null,
 
     pub const Live = struct {
         /// False while a fast-start build or replay owns the index (StateService UNAVAILABLE).
@@ -422,6 +424,7 @@ const reqdecode = @import("reqdecode.zig");
 const movepkg = @import("movepkg.zig");
 const protocol = @import("protocol");
 const rpcindex = @import("rpcindex.zig");
+const sysstate = @import("sysstate.zig");
 const epoch_mod = @import("epoch.zig");
 const names = @import("names.zig");
 const verifysig = @import("verifysig.zig");
@@ -432,12 +435,23 @@ fn callVerify(self: *Service, arena: Allocator, req: *const h2.Request, rs: *h2.
     var snap = self.store.snapshot();
     defer snap.release();
     const Live = struct {
+        snap: *store.Snapshot,
+        chain: protocol.Chain,
+
         fn get(ctx: *anyopaque, id: *const [32]u8) ?[]const u8 {
-            const sn: *store.Snapshot = @ptrCast(@alignCast(ctx));
-            return if (sn.liveObject(id)) |l| l.bytes else null;
+            const l: *@This() = @ptrCast(@alignCast(ctx));
+            return if (l.snap.liveObject(id)) |o| o.bytes else null;
+        }
+        fn epochFacts(ctx: *anyopaque) verifysig.EpochFacts {
+            const l: *@This() = @ptrCast(@alignCast(ctx));
+            const state = rpcindex.liveState(l.snap) orelse return .{ .err = "system state not found" };
+            const sum = sysstate.summary(state) catch return .{ .err = "system state does not decode" };
+            const cfg = protocol.get(sum.protocol_version, l.chain) catch return .{ .unsupported = sum.protocol_version };
+            return .{ .ok = .{ .epoch = sum.epoch, .max_epoch_delta = protocol.derived.zkloginMaxEpochUpperBoundDelta(cfg) } };
         }
     };
-    const env: verifysig.Env = .{ .chain_name = self.chain_name, .ctx = &snap, .liveObject = Live.get };
+    var live: Live = .{ .snap = &snap, .chain = self.chain };
+    const env: verifysig.Env = .{ .chain_name = self.chain_name, .ctx = &live, .liveObject = Live.get, .epochFacts = Live.epochFacts };
     return verifysig.call(arena, &env, req, rs);
 }
 const ledger_prefix = "/sui.rpc.v2.LedgerService/";
@@ -452,10 +466,7 @@ pub fn call(ctx: *anyopaque, req: *const h2.Request, rs: *h2.ResponseStream) h2.
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     if (std.mem.startsWith(u8, req.path, package_prefix)) return callPackage(self, arena, req, rs);
-    if (std.mem.startsWith(u8, req.path, state_prefix)) {
-        const hook = self.state orelse return .unimplemented;
-        return hook.call(hook.ctx, self, arena, req.path[state_prefix.len..], req.body, rs);
-    }
+    if (std.mem.startsWith(u8, req.path, state_prefix)) return callState(self, arena, req, rs);
     if (std.mem.startsWith(u8, req.path, subscribe.prefix)) return subscribe.call(self, arena, req, rs);
     if (std.mem.startsWith(u8, req.path, execution_prefix)) {
         const hook = self.execution orelse return .unimplemented;
@@ -499,6 +510,47 @@ pub fn call(ctx: *anyopaque, req: *const h2.Request, rs: *h2.ResponseStream) h2.
         return .unimplemented;
     res catch |e| return fail(arena, rs, e);
     return .ok;
+}
+
+fn callState(self: *Service, arena: Allocator, req: *const h2.Request, rs: *h2.ResponseStream) h2.Status {
+    const method = req.path[state_prefix.len..];
+    const m = stateMessage(method) orelse return .unimplemented;
+    if (reqdecode.check(arena, m, req.body)) |text| {
+        rs.setMessage(text);
+        return .internal;
+    }
+    const hook = self.state orelse
+        return refuse(arena, rs, .unimplemented, "NOT_SERVED_HERE", "rpc indexes are disabled", &.{.{ "cause", "no_rpc_indexes" }});
+    if (std.mem.eql(u8, method, "ListObjects") and h2.streaming()) {
+        if (hook.check) |f| if (f(hook.ctx, self, arena, req.body, rs)) |st| return st;
+        if (lh_service.ListPump.attachTo(self, req.stream_id, req.body, answerListObjects)) return .deferred;
+    }
+    return hook.call(hook.ctx, self, arena, method, req.body, rs);
+}
+
+fn answerListObjects(j: *lh_service.ListPump, arena: Allocator, rs: *h2.ResponseStream) h2.Status {
+    const svc = j.svc.?;
+    const hook = svc.state.?;
+    return hook.call(hook.ctx, svc, arena, "ListObjects", j.body, rs);
+}
+
+fn stateMessage(method: []const u8) ?*const reqdecode.Msg {
+    const eql = std.mem.eql;
+    if (eql(u8, method, "GetCoinInfo")) return &reqdecode.get_coin_info_request;
+    if (eql(u8, method, "GetBalance")) return &reqdecode.get_balance_request;
+    if (eql(u8, method, "BatchGetBalances")) return &reqdecode.batch_get_balances_request;
+    if (eql(u8, method, "ListBalances")) return &reqdecode.list_balances_request;
+    if (eql(u8, method, "ListDynamicFields")) return &reqdecode.list_dynamic_fields_request;
+    if (eql(u8, method, "ListOwnedObjects")) return &reqdecode.list_owned_objects_request;
+    if (eql(u8, method, "ListObjects")) return &reqdecode.list_objects_request;
+    return null;
+}
+
+/// An error reply with an `ErrorInfo` detail (sui-rpc-api reader.rs `refusal`).
+pub fn refuse(arena: Allocator, rs: *h2.ResponseStream, code: h2.Status, reason: []const u8, message: []const u8, metadata: []const [2][]const u8) h2.Status {
+    rs.setMessage(message);
+    if (status.errorInfo(arena, @intFromEnum(code), message, reason, metadata)) |bin| rs.details(bin) else |_| {}
+    return code;
 }
 
 fn requestMessage(method: []const u8) ?*const reqdecode.Msg {
@@ -1030,18 +1082,16 @@ pub fn parseObjectId(text: []const u8) ?[32]u8 {
     return out;
 }
 
-/// Package and object reads for `json`/`display`: the request's overlay objects first (raw
-/// BCS(Object); render.rs passes the checkpoint's object set), then the store's live objects.
+/// Package and object reads for `json`/`display` (render.rs `RenderPackageStore`): the request's
+/// overlay objects first (raw BCS(Object), the response's object set: end-of-epoch objects
+/// resolve against the system packages that checkpoint upgraded), then the store's live objects.
 pub const ObjSource = struct {
     snap: *const store.Snapshot,
     overlay: []const []const u8 = &.{},
 
     fn get(ctx: *const anyopaque, id: *const [32]u8) ?[]const u8 {
         const s: *const ObjSource = @ptrCast(@alignCast(ctx));
-        for (s.overlay) |raw| {
-            // BCS Object: data enum tag 1 = Package, whose first field is its id
-            if (raw.len > 33 and raw[0] == 1 and std.mem.eql(u8, raw[1..33], id)) return raw;
-        }
+        if (movelayout.latestPackage(s.overlay, id)) |raw| return raw;
         return if (s.snap.liveObject(id)) |l| l.bytes else null;
     }
 

@@ -1,6 +1,6 @@
 # RPC, metrics and admin
 
-Deepwave serves the same `sui.rpc.v2` gRPC API as sui-node 1.83.1, on the same port, with the same
+Deepwave serves the same `sui.rpc.v2` gRPC API as sui-node 1.86.1, on the same port, with the same
 response bytes. Clients and SDKs that talk to sui-node over gRPC or gRPC-web work unchanged.
 
 ## Transports
@@ -8,7 +8,7 @@ response bytes. Clients and SDKs that talk to sui-node over gRPC or gRPC-web wor
 One listener (`--serve ADDR`, fullnode.yaml `json-rpc-address`, default port 9000) carries:
 - gRPC over HTTP/2 cleartext (h2c);
 - gRPC-web, binary and text, over HTTP/1.1 and HTTP/2;
-- zstd response compression when the client asks for it;
+- zstd or gzip response compression when the client asks for it, on streams too;
 - CORS preflight (permissive, as sui-node);
 - `GET /health[?threshold_seconds=N]`: `200 up`, or `503 down` when the latest checkpoint is
   unreadable, older than N seconds, or (with indexes on) the index lags the tip by more than 60.
@@ -26,7 +26,7 @@ available checkpoint and objects).
 | service | methods |
 |---|---|
 | `LedgerService` | GetServiceInfo, GetObject, BatchGetObjects, GetTransaction, BatchGetTransactions, GetCheckpoint, GetEpoch, ListCheckpoints, ListTransactions, ListEvents |
-| `StateService` (needs `--indexes`) | ListOwnedObjects, ListDynamicFields, GetBalance, ListBalances, GetCoinInfo |
+| `StateService` (needs `--indexes`) | ListOwnedObjects, ListObjects (by owner), ListDynamicFields, GetBalance, BatchGetBalances, ListBalances, GetCoinInfo |
 | `TransactionExecutionService` | ExecuteTransaction, SimulateTransaction |
 | `MovePackageService` | GetPackage, GetDatatype, GetFunction, ListPackageVersions |
 | `SignatureVerificationService` | VerifySignature (Ed25519, secp256k1, secp256r1, multisig, zkLogin, passkey) |
@@ -47,19 +47,40 @@ acknowledged effects; `--exec-driver sui-node` reproduces sui-node 1.83.1's driv
 responses are the same either way. Submitted transactions are logged and resubmitted after a
 restart (`--pending-tx-dir`).
 
+**SimulateTransaction**, when it picks the expiration of a transaction for a client that knows the
+`Validity` expiration, limits it to the few validators that answer best (`allowed_proposers`), as
+sui-node 1.86 does by default. `--simulate-allowed-proposers false` turns that off.
+
+**Subscriptions** start with a progress-only frame at the node's current checkpoint, so a client
+knows where its stream begins. A stream the server ends says why in its trailers, and what it still
+had queued is dropped:
+
+| status | meaning |
+|---|---|
+| `RESOURCE_EXHAUSTED subscription service is at capacity` | `subscription-max-subscribers` reached |
+| `RESOURCE_EXHAUSTED subscription fell behind` | the client reads slower than the chain moves |
+| `ABORTED subscription stream had a gap; reconnect and backfill` | the node could not read a checkpoint the stream needed |
+| `UNAVAILABLE subscription service shutting down` | the node is stopping |
+
 ## How the answers are checked
 
-Response bytes are compared with sui-node 1.83.1's for the same requests:
+Response bytes are compared with answers recorded from sui-node 1.83.1 for the same requests. What
+later releases changed is compared with the output of their own Rust code: effects, GetEpoch's
+protocol config, reflection, layout limits and zkLogin verification at 1.86.1 (`tools/truth/rpc-misc`).
 
 | check | result |
 |---|---|
 | `grpc-v2` suite: GetCheckpoint, GetTransaction, GetObject, MovePackageService over loopback HTTP/2 | 4,722,443 of 4,722,443 byte-equal |
 | `index-parity`: StateService answers | 19,030 of 19,030 byte-equal |
 | `verifysig`: VerifySignature status, message, details, bytes | 14,742 of 14,742 |
-| `rpc-execute`: ExecuteTransaction responses | 6,990 of 6,990 |
-| `epoch-pkg`: GetEpoch, package versions, names | 5,262 of 5,262 |
-| `render-json`: object json, Display, event json | 31,963 of 31,963 |
-| `rpc-simulate`: SimulateTransaction code, message, details, bytes | 2,804,052 of 2,804,052 |
+| `rpc-execute`: ExecuteTransaction responses | 12,158 of 12,158 |
+| `epoch-pkg`: GetEpoch, package versions, names | 5,298 of 5,298 |
+| `render-json`: object json, Display, event json | 34,363 of 34,363 |
+| `rpc-simulate`: SimulateTransaction code, message, details, bytes | 2,798,005 of 2,804,052 (see below) |
+
+The 6,047 SimulateTransaction differences are one kind of request: an unresolved transaction that
+states the mutability of a shared input and asks for gas selection. sui-node 1.83.1 ignored the
+stated value; since 1.85 it is used, and Deepwave follows 1.85.
 
 Live side-by-side runs at the mainnet tip match on every method that does not need the
 StateService index, including all six checkpoint stream masks frame for frame.
@@ -74,7 +95,7 @@ StateService index, including all six checkpoint stream masks frame for frame.
   replayed over the stored checkpoints. Until it reaches the tip, StateService answers
   `UNAVAILABLE rpc indexes are being built`, as sui-node does while its index builds.
 - **SimulateTransaction gas selection** uses the StateService index, as on sui-node.
-- **JSON-RPC and REST** are not served. sui-node 1.83.1 removed JSON-RPC too; unknown paths answer
+- **JSON-RPC and REST** are not served. sui-node removed JSON-RPC too; unknown paths answer
   404 on both nodes.
 
 ## Metrics
@@ -86,7 +107,8 @@ mean the same thing, so existing dashboards and health checks keep working:
 - epoch and protocol: `current_epoch`, `sui_current_protocol_version`,
   `sui_binary_max_protocol_version`;
 - process: `uptime{process,version,chain_identifier}`;
-- RPC: `rpc_requests{path,status}`, `rpc_request_latency`, `rpc_inflight_requests`;
+- RPC: `rpc_requests{path,status}` (a stream counts when it ends, by the status of its trailers;
+  one the client abandons counts as `canceled`), `rpc_request_latency`, `rpc_inflight_requests`;
 - execution and submission: `total_transaction_certificates`, `total_transaction_effects`,
   `transaction_driver_*`, `validator_client_*`;
 - network: `sui_quinn_network_peers`, `sui_quinn_network_peer_rtt`, `sui_{inbound,outbound}_*`;

@@ -178,7 +178,7 @@ fn emitImpl(c: *Ctx, t: TyArg, ev: Value, stream: ?StreamRef) Error!Outcome {
         rt(c).total_events_size = total;
     }
     if (!c.charge(c.p("event_emit_output_cost_per_byte") *| ev_size)) return c.oog();
-    if (try rt(c).emitEvent(c.arena, c.cfg, tag, ev)) |e| return Ctx.vmErr(e);
+    if (try rt(c).emitEvent(c.arena, c.cfg, tag, ev, t.layout != null)) |e| return Ctx.vmErr(e);
     if (stream) |s| {
         if (rt(c).total_events_emitted == 0) return Ctx.invariant();
         const idx = rt(c).total_events_emitted - 1;

@@ -8,7 +8,8 @@
 //!     is flushed first (a forced flush),
 //!   - after a commit: `flush(timestamp, force)`, which only flushes once
 //!     `min_checkpoint_interval_ms` elapsed since the last flushed checkpoint (the end of an epoch
-//!     forces it),
+//!     forces it, and so does a queue that stayed non-empty for
+//!     `checkpoint_queue_max_undrained_ms` of commit time, protocol 146),
 //!   - a flush drains every buffered root into ONE PendingCheckpoint whose timestamp, height,
 //!     commit ref and rejected-transactions digest are those of the last buffered root, and
 //!     whose sequence number is the next one.
@@ -21,6 +22,35 @@ const types = @import("types");
 const iface = @import("../iface.zig");
 
 pub const Error = error{OutOfMemory};
+
+/// The run of commits that ended with a non-empty queue (`undrained_flush_ms`, `undrained_since`).
+/// Every commit carrying randomness, or overflowing `max_tx`, keeps the queue non-empty; Sui's
+/// consensus output persists only up to commits that drain it, so a long run forces a flush.
+pub const UndrainedRun = struct {
+    /// Null: no limit (before protocol 146), and no run is kept.
+    limit_ms: ?u64 = null,
+    since: ?u64 = null,
+
+    /// `undrained_run_expired`.
+    pub fn expired(u: UndrainedRun, commit_ts: u64) bool {
+        const limit = u.limit_ms orelse return false;
+        const since = u.since orelse return false;
+        return commit_ts -| since >= limit;
+    }
+
+    /// The end of `push_commit`.
+    pub fn endCommit(u: *UndrainedRun, commit_ts: u64, drained: bool) void {
+        if (u.limit_ms == null) return;
+        if (drained) u.since = null else if (u.since == null) u.since = commit_ts;
+    }
+};
+
+/// What one `pushCommit` did (`CommitCheckpoints`).
+pub const CommitCheckpoints = struct {
+    checkpoints: []const iface.PendingCheckpoint,
+    drained: bool,
+    forced_drain: bool,
+};
 
 const Queued = struct {
     roots: iface.CheckpointRoots,
@@ -38,6 +68,7 @@ pub const Queue = struct {
     current_seq: u64,
     max_tx: usize,
     min_interval_ms: u64,
+    undrained: UndrainedRun = .{},
 
     /// `last_built_timestamp`/`height`/`next_seq` resume from the last pending checkpoint written.
     pub fn init(gpa: std.mem.Allocator, last_built_timestamp: u64, height: u64, next_seq: u64, max_tx: usize, min_interval_ms: u64) Queue {
@@ -83,6 +114,29 @@ pub const Queue = struct {
         try q.pending.append(q.gpa, .{ .roots = copy, .timestamp_ms = timestamp_ms, .commit = commit, .rejected = rejected });
         q.pending_tx_count += user_tx_count;
         return flushed;
+    }
+
+    /// `push_commit`: the commit's chunks, a flush, then its randomness chunks, which go into a
+    /// later checkpoint unless the flush is forced (the final round, or an expired undrained run).
+    pub fn pushCommit(
+        q: *Queue,
+        arena: std.mem.Allocator,
+        chunks: []const iface.CheckpointRoots,
+        randomness_chunks: []const iface.CheckpointRoots,
+        timestamp_ms: u64,
+        commit: @FieldType(iface.PendingCheckpointInfo, "consensus_commit_ref"),
+        rejected: types.Digest,
+        final_round: bool,
+    ) Error!CommitCheckpoints {
+        var out: std.ArrayList(iface.PendingCheckpoint) = .empty;
+        for (chunks) |c| if (try q.pushChunk(arena, c, timestamp_ms, commit, rejected)) |p| try out.append(arena, p);
+        const forced_drain = q.undrained.expired(timestamp_ms);
+        const force = final_round or forced_drain;
+        if (try q.flush(arena, timestamp_ms, force)) |p| try out.append(arena, p);
+        for (randomness_chunks) |c| if (try q.pushChunk(arena, c, timestamp_ms, commit, rejected)) |p| try out.append(arena, p);
+        if (force) if (try q.flush(arena, timestamp_ms, true)) |p| try out.append(arena, p);
+        q.undrained.endCommit(timestamp_ms, q.isEmpty());
+        return .{ .checkpoints = out.items, .drained = q.isEmpty(), .forced_drain = forced_drain };
     }
 
     /// `flush`: honours `min_checkpoint_interval_ms` unless `force`.
@@ -200,4 +254,152 @@ test "chunk sizes" {
     try testing.expectEqualSlices(usize, &.{ 10, 10, 5 }, try chunkSizes(a, 25, 10));
     try testing.expectEqualSlices(usize, &.{3}, try chunkSizes(a, 3, 10));
     try testing.expectEqual(@as(usize, 0), (try chunkSizes(a, 0, 10)).len);
+}
+
+// ---- push_commit (1.86.1)
+
+const CommitResult = struct {
+    /// The root heights of each emitted checkpoint.
+    checkpoints: []const []const u64,
+    n_regular: usize,
+    first_height: u64,
+    drained: bool,
+    forced_drain: bool,
+
+    fn isRandomness(r: CommitResult, height: u64) bool {
+        return height >= r.first_height + r.n_regular;
+    }
+};
+
+/// `new_for_testing`: the limit is 1000 ms, raised to the checkpoint interval.
+fn testQueue(last_built: u64, height: u64, seq: u64, max_tx: usize, interval: u64) Queue {
+    var q = Queue.init(testing.allocator, last_built, height, seq, max_tx, interval);
+    q.undrained.limit_ms = @max(1000, interval);
+    return q;
+}
+
+/// `run_commit_with`: one regular chunk per entry of `regular`, one randomness chunk per entry of
+/// `randomness`.
+fn runCommit(a: std.mem.Allocator, q: *Queue, commit: u32, ts: u64, regular: []const usize, randomness: []const usize, final_round: bool) !CommitResult {
+    const first = q.height + 1;
+    const r1 = try a.alloc(iface.CheckpointRoots, regular.len);
+    for (regular, r1) |n, *r| r.* = try mkRoots(a, n, q.nextHeight());
+    const r2 = try a.alloc(iface.CheckpointRoots, randomness.len);
+    for (randomness, r2) |n, *r| r.* = try mkRoots(a, n, q.nextHeight());
+    const res = try q.pushCommit(a, r1, r2, ts, commitRef(commit), zero_digest, final_round);
+    const heights = try a.alloc([]const u64, res.checkpoints.len);
+    for (res.checkpoints, heights) |c, *h| {
+        const hs = try a.alloc(u64, c.roots.len);
+        for (c.roots, hs) |r, *x| x.* = r.height;
+        h.* = hs;
+    }
+    return .{ .checkpoints = heights, .n_regular = regular.len, .first_height = first, .drained = res.drained, .forced_drain = res.forced_drain };
+}
+
+/// `undrained_runs`: the longest run of undrained commits over 60 commits, and the last run.
+fn undrainedRuns(with_limit: bool, spacing: u64, max_tx: usize, regular: []const usize, randomness: []const usize) !struct { u32, u32 } {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var q = testQueue(0, 0, 0, max_tx, 200);
+    defer q.deinit();
+    if (!with_limit) q.undrained.limit_ms = null;
+    var run: u32 = 0;
+    var longest: u32 = 0;
+    for (1..61) |i| {
+        const r = try runCommit(arena_state.allocator(), &q, @intCast(i), 1000 + i * spacing, regular, randomness, false);
+        run = if (r.drained) 0 else run + 1;
+        longest = @max(longest, run);
+    }
+    return .{ longest, run };
+}
+
+test "the queue drains under sustained load" {
+    // test_queue_drains_under_sustained_load
+    try testing.expectEqual(@as(u32, 10), (try undrainedRuns(true, 100, 10, &.{ 10, 5 }, &.{}))[0]);
+    try testing.expectEqual(@as(u32, 60), (try undrainedRuns(false, 100, 10, &.{ 10, 5 }, &.{}))[1]);
+}
+
+test "the queue drains when every commit has randomness" {
+    // test_queue_drains_when_every_commit_has_randomness
+    try testing.expectEqual(@as(u32, 2), (try undrainedRuns(true, 500, 1000, &.{3}, &.{1}))[0]);
+    try testing.expectEqual(@as(u32, 4), (try undrainedRuns(true, 300, 1000, &.{3}, &.{1}))[0]);
+    try testing.expectEqual(@as(u32, 60), (try undrainedRuns(false, 500, 1000, &.{3}, &.{1}))[1]);
+}
+
+test "a forced flush keeps randomness in its own checkpoint" {
+    // test_forced_flush_keeps_randomness_separate
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var q = testQueue(0, 0, 0, 10, 200);
+    defer q.deinit();
+    var forced: usize = 0;
+    for (1..61) |i| {
+        const r = try runCommit(arena_state.allocator(), &q, @intCast(i), 1000 + i * 100, &.{ 10, 5 }, &.{1}, false);
+        if (!r.forced_drain) continue;
+        forced += 1;
+        try testing.expect(r.drained);
+        for (r.checkpoints) |c| {
+            var has_randomness = false;
+            var has_regular = false;
+            for (c) |h| if (h >= r.first_height) {
+                if (r.isRandomness(h)) has_randomness = true else has_regular = true;
+            };
+            try testing.expect(!(has_randomness and has_regular));
+        }
+    }
+    try testing.expect(forced >= 5);
+}
+
+test "the final round flushes randomness separately" {
+    // test_final_round_flushes_randomness_separately
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var q = testQueue(1000, 0, 0, 1000, 200);
+    defer q.deinit();
+    const r = try runCommit(arena_state.allocator(), &q, 1, 1000, &.{2}, &.{1}, true);
+    try testing.expectEqual(@as(usize, 2), r.checkpoints.len);
+    try testing.expectEqualSlices(u64, &.{1}, r.checkpoints[0]);
+    try testing.expectEqualSlices(u64, &.{2}, r.checkpoints[1]);
+    try testing.expect(r.drained and !r.forced_drain);
+}
+
+test "the forced flush waits for a longer checkpoint interval" {
+    // test_forced_flush_waits_for_longer_interval
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var q = testQueue(0, 0, 0, 1000, 1500);
+    defer q.deinit();
+    for ([_]bool{ false, false, false, true, false, false }, 1..) |want, i| {
+        const r = try runCommit(arena_state.allocator(), &q, @intCast(i), 1000 + i * 500, &.{}, &.{1}, false);
+        try testing.expectEqual(want, r.forced_drain);
+    }
+}
+
+test "a queue rebuilt at a drained commit forms the same checkpoints" {
+    // test_queue_rebuilt_at_drained_commit_matches
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var original = testQueue(0, 0, 0, 1000, 200);
+    defer original.deinit();
+    var commit: u32 = 0;
+    var drained: usize = 0;
+    while (drained < 3) {
+        commit += 1;
+        try testing.expect(commit <= 20);
+        const r = try runCommit(a, &original, commit, 1000 + @as(u64, commit) * 500, &.{3}, &.{1}, false);
+        drained += @intFromBool(r.drained);
+    }
+    var rebuilt = testQueue(original.last_built_timestamp, original.height, original.current_seq, 1000, 200);
+    defer rebuilt.deinit();
+    drained = 0;
+    for (0..30) |_| {
+        commit += 1;
+        const ts = 1000 + @as(u64, commit) * 500;
+        const want = try runCommit(a, &original, commit, ts, &.{3}, &.{1}, false);
+        const got = try runCommit(a, &rebuilt, commit, ts, &.{3}, &.{1}, false);
+        try testing.expectEqualDeep(want, got);
+        drained += @intFromBool(want.drained);
+    }
+    try testing.expect(drained >= 5);
 }

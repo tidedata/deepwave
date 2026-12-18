@@ -172,8 +172,11 @@ const usage =
     \\  --native-feed-queue N                edge feed requests held at once, queued or running, for all clients together
     \\                                       (default 64). Each client with requests in flight has an equal share of it
     \\                                       and may use what the others leave; over its share of a full queue it is refused
-    \\  --rpc-release 1.83 | 1.84 | N        GetEpoch protocol_config lists the fields of this sui-node release (default 1.83, as sui-node 1.83.1; raised to the chain's protocol version when newer)
+    \\  --rpc-release 1.83 .. 1.86 | N       GetEpoch protocol_config lists the fields of this sui-node release (default 1.86, as sui-node 1.86.1; raised to the chain's protocol version when newer)
     \\  --indexes | --no-indexes             StateService indexes (on disk in DIR/state-index: built from the live set once, then replayed from its watermark)
+    \\  --checkpoint-snapshots N             sui-node rpc-store-num-checkpoint-snapshots-to-retain (default 15000): how many of the newest
+    \\                                       checkpoints StateService serves at_checkpoint and consistent paging at; held in memory, so the
+    \\                                       window may be shorter (ZUI_INDEX_WINDOW_MB; default RAM/128, 32 to 512 MiB); 0 disables
     \\  --metrics ADDR                       Prometheus text at http://ADDR/metrics
     \\  --metrics-push-url URL               also POST the registry to URL (sui-node metrics.push-url: protobuf, snappy; no mTLS)
     \\  --metrics-push-interval S            push period in seconds (60)
@@ -269,6 +272,8 @@ const usage =
     \\                                       true refuses it as sui-node does, false runs it as sui-node's dev-inspect
     \\                                       (private functions and arbitrary values from any client). Not given: no
     \\                                       dev-inspect execution, requests that need its rules answer UNIMPLEMENTED
+    \\  --simulate-allowed-proposers true|false  SimulateTransaction may restrict a transaction to the validators that
+    \\                                       answer best (fullnode.yaml enable-simulate-allowed-proposers; default true)
     \\  --ledger-history KEY=VALUE           a ListTransactions/ListEvents/ListCheckpoints limit (fullnode.yaml rpc.ledger-history,
     \\                                       e.g. list-checkpoints.max-limit-items=100); repeatable
     \\  --snapshot-write DIR                 at every epoch end write DIR/epoch_<E>/, a formal snapshot (Mysten's format) checked
@@ -761,11 +766,13 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (std.mem.eql(u8, a, "--native-feed-queue")) {
             cfg.native_feed_queue = @max(1, try std.fmt.parseInt(u32, try need(args, &i), 10));
         } else if (std.mem.eql(u8, a, "--rpc-release")) {
-            cfg.rpc_release_max = node.node.parseRpcRelease(try need(args, &i)) orelse return usageErr("--rpc-release 1.83 | 1.84 | protocol version");
+            cfg.rpc_release_max = node.node.parseRpcRelease(try need(args, &i)) orelse return usageErr("--rpc-release 1.83 | 1.84 | 1.85 | 1.86 | protocol version");
         } else if (std.mem.eql(u8, a, "--indexes")) {
             cfg.indexes = true;
         } else if (std.mem.eql(u8, a, "--no-indexes")) {
             cfg.indexes = false; // after a config's `--indexes` (fullnode.yaml rpc.enable-indexing)
+        } else if (std.mem.eql(u8, a, "--checkpoint-snapshots")) {
+            cfg.checkpoint_snapshots = std.fmt.parseInt(u64, try need(args, &i), 10) catch return usageErr("--checkpoint-snapshots takes a number of checkpoints (0 disables)");
         } else if (std.mem.eql(u8, a, "--metrics")) {
             cfg.metrics_addr = try need(args, &i);
         } else if (std.mem.eql(u8, a, "--metrics-push-url")) {
@@ -899,6 +906,13 @@ pub fn main(init: std.process.Init) !u8 {
             } else if (std.mem.eql(u8, v, "false")) {
                 cfg.dev_inspect_disabled = false;
             } else return usageErr("--dev-inspect-disabled takes true or false");
+        } else if (std.mem.eql(u8, a, "--simulate-allowed-proposers")) {
+            const v = try need(args, &i);
+            if (std.mem.eql(u8, v, "true")) {
+                cfg.simulate_allowed_proposers = true;
+            } else if (std.mem.eql(u8, v, "false")) {
+                cfg.simulate_allowed_proposers = false;
+            } else return usageErr("--simulate-allowed-proposers takes true or false");
         } else if (std.mem.eql(u8, a, "--deny-state")) {
             cfg.deny_state = try need(args, &i);
         } else if (std.mem.eql(u8, a, "--ledger-history")) {
@@ -1090,7 +1104,7 @@ pub fn main(init: std.process.Init) !u8 {
             return 1;
         };
         n.exec_rpc.execute = x.handler();
-        n.exec_rpc.setProposers(x.proposerSelector());
+        if (cfg.simulate_allowed_proposers) n.exec_rpc.setProposers(x.proposerSelector());
         const es = n.exec_rpc.env.source();
         x.setEnv(.{ .ctx = es.ctx, .get = es.get });
     }

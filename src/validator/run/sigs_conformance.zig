@@ -71,6 +71,7 @@ fn file(_: void, ctx: *harness.Ctx, name: []const u8) !void {
         c.eql("accept_passkey_in_multisig", hf.accept_passkey_in_multisig, flags.accept_passkey_in_multisig);
         c.eql("accept_mldsa65_in_multisig", hf.accept_mldsa65_in_multisig, flags.accept_mldsa65_in_multisig);
         c.eql("additional_multisig_checks", hf.additional_multisig_checks, flags.additional_multisig_checks);
+        c.eql("secp256r1_strict_public_keys", hf.secp256r1_strict_public_keys, flags.secp256r1_strict_public_keys);
         c.eql("validate_zklogin_public_identifier", hf.validate_zklogin_public_identifier, flags.validate_zklogin_public_identifier);
         c.eql("verify_legacy_zklogin_address", hf.verify_legacy_zklogin_address, flags.verify_legacy_zklogin_address);
         c.eql("zklogin_max_epoch_upper_bound_delta", hf.zklogin_max_epoch_upper_bound_delta, flags.zklogin_max_epoch_upper_bound_delta);

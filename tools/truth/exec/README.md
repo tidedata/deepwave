@@ -107,6 +107,15 @@ whose `T` is a struct of a system package, the 0x403 per-type config fields and 
 deepwave's unit tests replay the file through the coin executor and the Move-call executor
 (`src/exec/ptb/deny_order_vectors.zig`).
 
+## txn-dump (`src/exec/testdata/coin_regulation.jsonl.zst`, in the repository)
+
+`txn-dump/run.sh <work dir> <out.jsonl> <test dir>...`: Mysten's transactional tests
+(`crates/sui-adapter-transactional-tests/tests/<test dir>`) run on a copy of the Sui tree whose
+latest executor also writes each programmable transaction it executed, in the `synth` line format
+plus `"chain":"unknown"` and `"builtin":true` (system packages are the built-in framework of `pv`
+and are left out). `ZUI_DUMP_PV=<n>` runs the tests at an older protocol version. Needs a tree
+with protocol 146 (1.86).
+
 ## synth-conservation (`src/exec/testdata/conservation.jsonl`, in the repository)
 
 `$T synth-conservation $ZUI_CORPUS <out.jsonl>`: the post-execution SUI conservation check

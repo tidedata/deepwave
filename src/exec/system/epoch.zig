@@ -142,7 +142,7 @@ pub fn execute(
         .DisplayRegistryCreate => _ = try b.call(framework, "display_registry", "create", &.{}, &.{}),
         .AddressAliasStateCreate => _ = try b.call(framework, "address_alias", "create", &.{}, &.{}),
         .ForwardingAddressRegistryCreate => _ = try b.call(framework, "forwarding_address", "create", &.{}, &.{}),
-        .FreezeListCreate => _ = try b.call(framework, "freeze_list", "create", &.{}, &.{}),
+        .FreezeListCreate => _ = try b.call(framework, "coin_regulation", "create", &.{}, &.{}),
         .WriteAccumulatorStorageCost => |*w| {
             const st = try b.obj(system_state);
             const cost = try b.pure(u64, w.storage_cost);
@@ -283,7 +283,7 @@ fn appendEvents(arena: Allocator, a: ?[]const u8, b: []const u8) ![]const u8 {
 ///     `create_root_accumulator_object`, WriteAccumulatorStorageCost `enable_accumulators`,
 ///     CoinRegistryCreate `enable_coin_registry`, DisplayRegistryCreate `enable_display_registry`,
 ///     AddressAliasStateCreate `address_aliases`, ForwardingAddressRegistryCreate
-///     `create_forwarding_address_registry`; StoreExecutionTimeObservations under the
+///     `create_forwarding_address_registry`, FreezeListCreate `create_freeze_list`; StoreExecutionTimeObservations under the
 ///     ExecutionTimeEstimate mode without `observations_chunk_size` (`.expect`, :1755).
 /// The flag getters that assert their own invariants (jwk, bridge, address aliases) panic the
 /// same way when those fail.
@@ -311,7 +311,7 @@ pub fn checkKinds(cfg: *const @import("protocol").ProtocolConfig, kinds: []const
             .DisplayRegistryCreate => ev >= 3 and ff.enable_display_registry,
             .AddressAliasStateCreate => ev >= 3 and (derived.addressAliases(cfg) catch false),
             .ForwardingAddressRegistryCreate => ev >= 4 and ff.create_forwarding_address_registry,
-            .FreezeListCreate => false, // not enabled in protocol 144 yet
+            .FreezeListCreate => ev >= 4 and ff.create_freeze_list,
         };
         if (!ok) return error.InvariantViolation;
     }

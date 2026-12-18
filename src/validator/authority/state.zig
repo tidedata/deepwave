@@ -124,6 +124,9 @@ pub const Batch = struct {
     queue_next_seq: ?u64 = null,
     queue_height: ?u64 = null,
     queue_drained: bool = true,
+    /// Timestamp of the first commit of the current run of commits that left the checkpoint queue
+    /// non-empty (`undrained_since`); written only under `checkpoint_queue_max_undrained_ms`.
+    queue_undrained_since: ?u64 = null,
     /// Records of other components that must be durable in this commit's group (the randomness
     /// manager's DKG tables, `ext_randomness`): written after everything else, replayed into
     /// `EpochState.ext` in order. A component that kept state for a commit but whose records were
@@ -163,6 +166,7 @@ const T = struct {
     const sigs_del: u8 = 16;
     const randomness_round: u8 = 17;
     const ext: u8 = 18;
+    const queue_undrained: u8 = 19;
 };
 
 fn putKey(w: *codec.Writer, k: DeferralKey) !void {
@@ -396,6 +400,10 @@ fn encodeInto(w: *codec.Writer, b: *const Batch) !void {
         try w.u64_(b.queue_next_seq orelse std.math.maxInt(u64));
         try w.u64_(b.queue_height orelse std.math.maxInt(u64));
         try w.u8_(@intFromBool(b.queue_drained));
+        if (b.queue_undrained_since) |ts| {
+            try w.u8_(T.queue_undrained);
+            try w.u64_(ts);
+        }
     }
     for (b.ext.items) |e| {
         try w.u8_(T.ext);
@@ -445,6 +453,9 @@ pub const EpochState = struct {
     queue_last_built_ts: u64 = 0,
     queue_pending_tx: u64 = 0,
     queue_drained: bool = true,
+    /// Sui replays from the last drained commit, which rebuilds the run; this queue is durable at
+    /// every commit, so its run is too.
+    queue_undrained_since: ?u64 = null,
     pending: std.ArrayList(PendingOwned) = .empty,
     sigs: std.AutoHashMapUnmanaged(Id, UserSigs) = .empty,
     /// Side-records of other components in group order (`Batch.ext`); bytes in `arena`.
@@ -690,9 +701,11 @@ pub const EpochState = struct {
                     const seq = try r.u64_();
                     const h = try r.u64_();
                     s.queue_drained = (try r.u8_()) != 0;
+                    s.queue_undrained_since = null;
                     if (seq != std.math.maxInt(u64)) s.queue_seq = seq;
                     if (h != std.math.maxInt(u64)) s.queue_height = h;
                 },
+                T.queue_undrained => s.queue_undrained_since = try r.u64_(),
                 else => return error.Corrupt,
             }
         }

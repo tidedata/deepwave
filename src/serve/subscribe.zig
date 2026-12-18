@@ -1,5 +1,5 @@
 //! sui.rpc.v2 SubscriptionService: SubscribeCheckpoints, SubscribeTransactions and SubscribeEvents
-//! (unfiltered and filtered), after sui-rpc-api 1.83.1 `subscription/{mod,matcher}.rs` and
+//! (unfiltered and filtered), after sui-rpc-api 1.86.1 `subscription/{mod,matcher}.rs` and
 //! `grpc/v2/subscription_service.rs`.
 //!
 //! Fan-out. `Hub.publish(seq)` runs once per committed checkpoint, in order (the watcher thread
@@ -8,19 +8,17 @@
 //! update with the matcher's rules and puts it in the subscriber's queue:
 //!   * unfiltered checkpoint stream: every checkpoint, no start frame;
 //!   * filtered checkpoint stream and every transaction stream: first a start tick naming the
-//!     checkpoint before entry, then a match, or a progress tick after `watermark_interval` (25)
+//!     checkpoint before entry (sent at registration, see `activate`), then a match, or a progress tick after `watermark_interval` (25)
 //!     checkpoints without a frame;
 //!   * unfiltered transaction stream: every transaction of every checkpoint.
 //!   * event streams: as transaction streams, in event space (per-event dimension keys, every
 //!     event of a checkpoint unfiltered; a checkpoint without events is not a match).
-//! Queues hold `queue_cap` (256) updates, sui-node's `SUBSCRIPTION_CHANNEL_SIZE`. A full queue
-//! ends the subscription as `slow_consumer`: like tokio's mpsc after the sender is dropped, the
-//! consumer still delivers what is queued, then the stream ends with status OK (no error: clients
-//! reconnect and backfill). At most `max_subscribers` (1024) streams; one more is UNAVAILABLE.
-//! As in sui-node, whose actor drops the subscriber from its table on `try_send` Full, a stream
-//! the hub ends (slow consumer, source lag, shutdown) gives its slot back at once, while its pump
-//! still drains what is queued. A pump whose peer stops reading for `stall_timeout_ms` after the
-//! hub ended it finishes the stream and frees the subscriber.
+//! Queues hold `queue_cap` (256) updates, sui-node's `SUBSCRIPTION_CHANNEL_SIZE`. Streams have no
+//! successful end (`termination_status`): when the hub ends one, what is queued is dropped and the
+//! stream ends at once, between the frames of an update too, with RESOURCE_EXHAUSTED (its queue was
+//! full), ABORTED (the source had a gap) or UNAVAILABLE (shutdown); clients reconnect and backfill.
+//! At most `max_subscribers` (1024) streams; one more is RESOURCE_EXHAUSTED. A stream the hub ends
+//! gives its slot back at once.
 //!
 //! Rendering. The pump of each stream renders its own frames from a store snapshot with the same
 //! code as GetCheckpoint/GetTransaction (service.zig), so masks behave identically. Frames carry
@@ -56,17 +54,26 @@ pub const prefix = "/sui.rpc.v2.SubscriptionService/";
 pub const queue_cap = 256;
 pub const default_max_subscribers = 1024;
 pub const default_watermark_interval = 25;
-/// Ten minutes: long enough that a client pausing its reads (GC, debugger, the G5 stall check's
-/// 150 s) still gets the queued frames and an OK end as from sui-node, short enough that a
-/// silently dead path (h2 window at zero, so TCP has nothing to time out) cannot pin a pump.
-pub const default_stall_timeout_ms = 600_000;
-
 /// The end of a local checkpoint stream whose mask renders certificates, at the first
 /// checkpoint whose certificate is not the core's (an edge with a core upstream).
 pub const foreign_cert_text = "edge holds another certificate for this checkpoint than its core; reconnect";
 
 pub const Kind = enum { checkpoints, transactions, events };
-pub const Reason = enum(u8) { client_closed, slow_consumer, source_lag, service_shutdown };
+/// Why a subscription ended (`SubscriptionTerminationReason`, its metric labels). sui-node's
+/// `source_gap` belongs to a validator's own streams, which deepwave does not serve.
+pub const Reason = enum(u8) { client_closed, fell_behind, source_lag, service_shutdown };
+
+const End = struct { status: h2.Status, text: []const u8 };
+
+/// subscription_service.rs `termination_status`.
+fn terminationStatus(why: Reason) End {
+    return switch (why) {
+        .fell_behind => .{ .status = .resource_exhausted, .text = "subscription fell behind" },
+        .source_lag => .{ .status = .aborted, .text = "subscription stream had a gap; reconnect and backfill" },
+        .service_shutdown => .{ .status = .unavailable, .text = "subscription service shutting down" },
+        .client_closed => .{ .status = .cancelled, .text = "subscription closed by client" },
+    };
+}
 
 const Range = struct { lo: u32, hi: u32 };
 /// One matched event: transaction index in the checkpoint, event index in the transaction.
@@ -98,9 +105,11 @@ pub const Sub = struct {
     ring: [queue_cap]Update = undefined,
     head: usize = 0,
     len: usize = 0,
-    /// Set by the hub: no update follows what is queued.
+    /// Set by the hub, which drops what is queued: the stream is over.
     end: ?Reason = null,
-    /// With `end`: the stream ends UNAVAILABLE with this text instead of OK (`endAllUnavailable`).
+    /// `end` is set: what the pump checks between the frames of one update, without the lock.
+    over: Atomic(bool) = .init(false),
+    /// With `end`: the stream ends UNAVAILABLE with this text (`endAllUnavailable`).
     end_unavailable: ?[]const u8 = null,
     /// Set by the consumer once its stream is over; the hub drops the subscriber.
     gone: bool = false,
@@ -130,6 +139,15 @@ pub const Sub = struct {
         s.hub.io.futexWake(u32, &s.ev.raw, std.math.maxInt(u32));
     }
 
+    /// Under `hub.mu`, or once nothing else uses the subscriber.
+    fn dropQueued(s: *Sub) void {
+        while (s.len > 0) {
+            s.ring[s.head].free(s.hub.gpa);
+            s.head = (s.head + 1) % queue_cap;
+            s.len -= 1;
+        }
+    }
+
     /// Hub side, under `hub.mu`.
     fn offer(s: *Sub, u: Update) bool {
         if (s.len == queue_cap) {
@@ -155,6 +173,13 @@ pub const Stats = struct {
     publish_lag_ms: Atomic(u64) = .init(0),
 };
 
+/// `SubscriptionTip`: the last checkpoint handed to the subscribers.
+const Tip = struct {
+    cp: u64,
+    /// Its `network_total_transactions`; null until somebody needed it.
+    tx_hi: ?u64,
+};
+
 pub const Hub = struct {
     gpa: Allocator,
     io: Io,
@@ -168,11 +193,12 @@ pub const Hub = struct {
     max_filter_literals: u32 = txfilter.default_max_literals,
     /// Last checkpoint handed to `publish` (null until the watcher starts).
     published: ?u64 = null,
+    /// The boundary a stream registered now starts after (`last_checkpoint`), under `mu`. Null
+    /// until the first checkpoint and after a lost one.
+    tip: ?Tip = null,
     stop_flag: Atomic(bool) = .init(false),
     thread: ?std.Thread = null,
     stats: Stats = .{},
-    /// A pump whose stream the hub ended gives up after its peer accepted nothing for this long.
-    stall_timeout_ms: u64 = default_stall_timeout_ms,
     /// Released subscribers kept for reuse (see `freeSub`).
     spare: std.ArrayList(*Sub) = .empty,
     spare_mu: Io.Mutex = .init,
@@ -210,7 +236,10 @@ pub const Hub = struct {
             // subscriber that sees checkpoint N can read N's owned objects and balances
             const committed = if (h.svc.store.committed()) |c| service.boundByIndex(h.svc, c) else null;
             if (committed) |c| {
-                if (h.published == null) h.published = c; // streams start at the tip
+                if (h.published == null) { // streams start at the tip (`initial_tip`)
+                    h.published = c;
+                    h.setTip(.{ .cp = c, .tx_hi = null });
+                }
                 while (h.published.? < c and !h.stop_flag.load(.acquire)) h.publish(h.published.? + 1);
             }
             const idle = h.stats.subscribers.load(.monotonic) == 0;
@@ -218,20 +247,20 @@ pub const Hub = struct {
         }
     }
 
+    fn setTip(h: *Hub, tip: ?Tip) void {
+        h.mu.lockUncancelable(h.io);
+        defer h.mu.unlock(h.io);
+        h.tip = tip;
+    }
+
     /// Ends every open stream with UNAVAILABLE and `text` (a static string): an edge that fell
     /// behind its core closes its local streams so their clients reconnect and are forwarded
-    /// (src/edge/forward.zig, the freshness guard). What is already queued is dropped: it is
-    /// what the edge is behind on. Counted under `source_lag`. Returns how many it ended.
+    /// (src/edge/forward.zig, the freshness guard). Counted under `source_lag`. Returns how many it ended.
     pub fn endAllUnavailable(h: *Hub, text: []const u8) usize {
         h.mu.lockUncancelable(h.io);
         defer h.mu.unlock(h.io);
         var n: usize = 0;
         for (h.subs.items) |s| if (s.end == null) {
-            while (s.len > 0) {
-                s.ring[s.head].free(h.gpa);
-                s.head = (s.head + 1) % queue_cap;
-                s.len -= 1;
-            }
             s.end_unavailable = text;
             h.endSub(s, .source_lag);
             n += 1;
@@ -244,6 +273,8 @@ pub const Hub = struct {
     /// entry leaves `h.subs` at the next `dropUncounted` (callers may be iterating it).
     fn endSub(h: *Hub, s: *Sub, why: Reason) void {
         s.end = why;
+        s.over.store(true, .release);
+        s.dropQueued(); // `SubscriberQueue::terminate`
         _ = h.stats.terminations[@backingInt(why)].fetchAdd(1, .monotonic);
         if (why != .client_closed) h.uncount(s);
         s.bump();
@@ -267,11 +298,7 @@ pub const Hub = struct {
     }
 
     fn freeSub(h: *Hub, s: *Sub) void {
-        while (s.len > 0) {
-            s.ring[s.head].free(h.gpa);
-            s.head = (s.head + 1) % queue_cap;
-            s.len -= 1;
-        }
+        s.dropQueued();
         s.arena.deinit();
         s.arena = .init(h.gpa);
         // Kept for reuse, never freed while the hub lives: a runtime may still call the pump's
@@ -309,6 +336,9 @@ pub const Hub = struct {
         return s;
     }
 
+    /// Puts the subscriber on the fan-out list (`complete_admission`). A stream that begins with a
+    /// start tick gets it now, for the last checkpoint delivered; before there is one, or when it
+    /// cannot be read, the tick comes in front of the next checkpoint (`publish`).
     fn activate(h: *Hub, s: *Sub) !void {
         if (s.kind == .checkpoints and s.query != null) s.needs_start = true;
         h.mu.lockUncancelable(h.io);
@@ -316,6 +346,20 @@ pub const Hub = struct {
         try h.subs.append(h.gpa, s);
         if (s.txKeyed()) _ = h.filtered_count.fetchAdd(1, .monotonic);
         _ = h.stats.subscribers.fetchAdd(1, .monotonic);
+        if (!s.needs_start) return;
+        const tip = if (h.tip) |*t| t else return;
+        if (tip.tx_hi == null) tip.tx_hi = h.networkTotal(tip.cp) catch return;
+        s.needs_start = !s.offer(.{ .tag = .tick, .cp = tip.cp, .tx_hi = tip.tx_hi.? });
+        s.bump();
+    }
+
+    fn networkTotal(h: *Hub, seq: u64) !u64 {
+        var arena_state = std.heap.ArenaAllocator.init(h.gpa);
+        defer arena_state.deinit();
+        var snap = h.svc.store.snapshot();
+        defer snap.release();
+        const rec = snap.checkpoint(seq) orelse return error.NotFound;
+        return (try rc_mod.Cert.parse(arena_state.allocator(), rec.summary_cert)).summary.network_total_transactions;
     }
 
     /// Consumer side: the stream is over (finished or the client left). Called exactly once per
@@ -349,16 +393,25 @@ pub const Hub = struct {
     pub fn publish(h: *Hub, seq: u64) void {
         h.published = seq;
         _ = h.stats.published.fetchAdd(1, .monotonic);
-        if (h.stats.subscribers.load(.monotonic) == 0) return;
+        {
+            // Under the lock: a stream registering meanwhile starts after `seq`, or is on the list.
+            h.mu.lockUncancelable(h.io);
+            defer h.mu.unlock(h.io);
+            if (h.subs.items.len == 0) {
+                h.tip = .{ .cp = seq, .tx_hi = null };
+                return;
+            }
+        }
         var arena_state = std.heap.ArenaAllocator.init(h.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var info = h.checkpointInfo(arena, seq, h.filtered_count.load(.monotonic) > 0) catch |e| {
-            std.log.err("subscriptions: checkpoint {d} unreadable ({s}); ending every stream", .{ seq, @errorName(e) });
+            std.log.warn("subscriptions: checkpoint {d} unreadable ({s}); ending every stream", .{ seq, @errorName(e) });
             h.mu.lockUncancelable(h.io);
             defer h.mu.unlock(h.io);
             for (h.subs.items) |s| if (s.end == null) h.endSub(s, .source_lag);
             h.dropUncounted();
+            h.tip = null;
             return;
         };
         h.stats.publish_lag_ms.store(nowMs() -| info.timestamp_ms, .monotonic);
@@ -367,13 +420,14 @@ pub const Hub = struct {
         h.mu.lockUncancelable(h.io);
         defer h.mu.unlock(h.io);
         defer h.dropUncounted();
+        h.tip = .{ .cp = seq, .tx_hi = info.tx_hi };
         for (h.subs.items) |s| {
             if (s.end != null) continue;
             if (s.needs_start) {
                 s.needs_start = false;
                 if (seq > 0) {
                     if (!s.offer(.{ .tag = .tick, .cp = seq - 1, .tx_hi = tx_lo })) {
-                        h.endSub(s, .slow_consumer);
+                        h.endSub(s, .fell_behind);
                         continue;
                     }
                     s.since_frame = 0;
@@ -396,13 +450,13 @@ pub const Hub = struct {
                     };
                     if (oom) {
                         refs.deinit(h.gpa);
-                        h.endSub(s, .slow_consumer);
+                        h.endSub(s, .fell_behind);
                         continue;
                     }
                     if (refs.items.len > 0) {
                         const owned = refs.toOwnedSlice(h.gpa) catch {
                             refs.deinit(h.gpa);
-                            h.endSub(s, .slow_consumer);
+                            h.endSub(s, .fell_behind);
                             continue;
                         };
                         upd = .{ .tag = .matched, .cp = seq, .evs = owned };
@@ -430,7 +484,7 @@ pub const Hub = struct {
                                 runs.items[runs.items.len - 1].hi = ii + 1;
                             } else runs.append(h.gpa, .{ .lo = ii, .hi = ii + 1 }) catch {
                                 runs.deinit(h.gpa);
-                                h.endSub(s, .slow_consumer);
+                                h.endSub(s, .fell_behind);
                                 break;
                             };
                         };
@@ -439,7 +493,7 @@ pub const Hub = struct {
                             upd = .{ .tag = .matched, .cp = seq, .ranges = runs.toOwnedSlice(h.gpa) catch null };
                             if (upd.?.ranges == null) {
                                 runs.deinit(h.gpa);
-                                h.endSub(s, .slow_consumer);
+                                h.endSub(s, .fell_behind);
                                 continue;
                             }
                         }
@@ -470,7 +524,7 @@ pub const Hub = struct {
             if (s.offer(u)) {
                 s.since_frame = 0;
                 s.bump();
-            } else h.endSub(s, .slow_consumer);
+            } else h.endSub(s, .fell_behind);
         }
     }
 
@@ -619,8 +673,8 @@ fn start(svc: *service.Service, arena: Allocator, req: *const h2.Request, rs: *h
         return .unimplemented;
     }
     const s = hub.subscribe(kind) orelse {
-        rs.setMessage("subscription service is unavailable");
-        return .unavailable;
+        rs.setMessage("subscription service is at capacity");
+        return .resource_exhausted;
     };
     s.arena.deinit();
     s.arena = keep_arena;
@@ -666,40 +720,23 @@ fn pumpRun(ctx: *anyopaque, link: *stream_conn.Link) void {
     defer if (!runtime_done) h.release(s);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(h.gpa);
-    // Since when (monotonic ms) the link has stayed blocked after the hub ended the stream.
-    var stalled_since: ?u64 = null;
     while (true) {
         const seen = s.ev.load(.acquire);
         const blocked = link.blocked() orelse return; // stream reset or connection gone
         var next: ?Update = null;
-        var ended = false;
-        var hub_ended = false;
+        var end: ?End = null;
         {
             h.mu.lockUncancelable(h.io);
             defer h.mu.unlock(h.io);
-            if (!blocked and s.len > 0) {
+            if (s.end) |why| {
+                end = if (s.end_unavailable) |text| .{ .status = .unavailable, .text = text } else terminationStatus(why);
+            } else if (!blocked and s.len > 0) {
                 next = s.ring[s.head];
                 s.head = (s.head + 1) % queue_cap;
                 s.len -= 1;
-            } else if (s.len == 0 and s.end != null) ended = true;
-            hub_ended = s.end != null;
-        }
-        if (ended) {
-            // sui-node: the stream ends when the actor drops the subscriber; tonic sends OK.
-            if (s.end_unavailable) |text| link.finish(.unavailable, text) else link.finish(.ok, "");
-            return;
-        }
-        if (blocked and hub_ended) {
-            // The slot is already free; do not keep the thread and the queue for a peer that
-            // stopped reading (a silently dead path never closes the connection by itself).
-            const now = monoMs();
-            const since = stalled_since orelse now;
-            stalled_since = since;
-            if (now - since >= h.stall_timeout_ms) {
-                link.finish(.unavailable, "subscriber stalled");
-                return;
             }
-        } else stalled_since = null;
+        }
+        if (end) |e| return link.finish(e.status, e.text); // after the bytes still held back by a window
         const u = next orelse {
             h.io.futexWaitTimeout(u32, &s.ev.raw, seen, .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(200), .clock = .awake } }) catch {};
             continue;
@@ -721,15 +758,10 @@ fn pumpRun(ctx: *anyopaque, link: *stream_conn.Link) void {
     }
 }
 
-fn monoMs() u64 {
-    var ts: std.posix.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
-}
-
 /// Renders the update's frames under a store snapshot, releases it, then sends. A snapshot is an
 /// RCU read-side section: holding it across `link.send`, which may block on a peer that stopped
-/// reading, would stop the store from reclaiming anything.
+/// reading, would stop the store from reclaiming anything. Stops between frames once the hub ended
+/// the stream (`check_terminated`).
 fn sendUpdate(s: *Sub, link: *stream_conn.Link, u: Update, out: *std.ArrayList(u8)) !void {
     const h = s.hub;
     var arena_state = std.heap.ArenaAllocator.init(h.gpa);
@@ -743,12 +775,18 @@ fn sendUpdate(s: *Sub, link: *stream_conn.Link, u: Update, out: *std.ArrayList(u
         .transactions => {
             var frames: std.ArrayList([]const u8) = .empty;
             try renderTransactionUpdate(s, arena, u, out, &frames);
-            for (frames.items) |bytes| try sendFrame(h, link, bytes);
+            for (frames.items) |bytes| {
+                if (s.over.load(.acquire)) return;
+                try sendFrame(h, link, bytes);
+            }
         },
         .events => {
             var frames: std.ArrayList([]const u8) = .empty;
             try renderEventUpdate(s, arena, u, out, &frames);
-            for (frames.items) |bytes| try sendFrame(h, link, bytes);
+            for (frames.items) |bytes| {
+                if (s.over.load(.acquire)) return;
+                try sendFrame(h, link, bytes);
+            }
         },
     }
 }
@@ -1106,16 +1144,27 @@ const TestNode = struct {
         return s;
     }
 
+    fn end(self: *TestNode, s: *Sub, why: Reason) void {
+        const h = &self.hub;
+        h.mu.lockUncancelable(h.io);
+        defer h.mu.unlock(h.io);
+        h.endSub(s, why);
+        h.dropUncounted();
+    }
+
     fn readers(self: *TestNode) u64 {
         return self.st.rcu.counts[0].v.load(.seq_cst) + self.st.rcu.counts[1].v.load(.seq_cst);
     }
 };
 
+/// What each test checkpoint adds to `network_total_transactions` (its contents stay empty).
+const test_tx_per_cp = 3;
+
 fn testCert(gpa: Allocator, seq: u64) ![]u8 {
     const summary: types.CheckpointSummary = .{
         .epoch = 0,
         .sequence_number = seq,
-        .network_total_transactions = 0,
+        .network_total_transactions = test_tx_per_cp * (seq + 1),
         .content_digest = .{ .@"0" = .{ .@"0" = @splat(0) } },
         .previous_digest = null,
         .epoch_rolling_gas_cost_summary = .{ .computationCost = 0, .storageCost = 0, .storageRebate = 0, .nonRefundableStorageFee = 0 },
@@ -1141,6 +1190,10 @@ const FakeLink = struct {
     sent: u32 = 0,
     sent_under_snapshot: u32 = 0,
     finished: ?h2.Status = null,
+    text: []const u8 = "",
+    /// The hub shuts `sub` down while its frame number `end_after` is being sent.
+    sub: ?*Sub = null,
+    end_after: u32 = 0,
 
     const vt: stream_conn.Link.VTable = .{ .send = send, .finish = finish, .blocked = blocked };
 
@@ -1152,12 +1205,13 @@ const FakeLink = struct {
         _ = payload;
         f.sent += 1;
         if (f.node.readers() != 0) f.sent_under_snapshot += 1;
+        if (f.sent == f.end_after) f.node.end(f.sub.?, .service_shutdown);
     }
     fn finish(ctx: *anyopaque, _: u32, status: h2.Status, text: []const u8, details_bin: []const u8) void {
-        _ = text;
         _ = details_bin;
         const f: *FakeLink = @ptrCast(@alignCast(ctx));
         f.finished = status;
+        f.text = text;
     }
     fn blocked(ctx: *anyopaque, _: u32) ?bool {
         const f: *FakeLink = @ptrCast(@alignCast(ctx));
@@ -1165,20 +1219,19 @@ const FakeLink = struct {
     }
 };
 
-test "slow consumer frees its slot at once; the pump drains without a snapshot held across send" {
+test "a full queue ends the stream at once: RESOURCE_EXHAUSTED, nothing queued delivered, its slot free" {
     var node: TestNode = undefined;
-    try node.init(queue_cap + 2);
+    try node.init(queue_cap + 4);
     defer node.deinit();
     const h = &node.hub;
     h.max_subscribers = 1;
 
     const s = (try node.subscribe()).?;
-    try testing.expect((try node.subscribe()) == null); // at the limit: UNAVAILABLE
+    try testing.expect((try node.subscribe()) == null); // at the limit: RESOURCE_EXHAUSTED
     var seq: u64 = 0;
     while (seq <= queue_cap) : (seq += 1) h.publish(seq); // queue_cap fit, one more ends it
-    try testing.expectEqual(@as(?Reason, .slow_consumer), s.end);
-    try testing.expectEqual(@as(usize, queue_cap), s.len);
-    // sui-node drops the subscriber from the actor's table on Full: the slot is free already.
+    try testing.expectEqual(@as(?Reason, .fell_behind), s.end);
+    try testing.expectEqual(@as(usize, 0), s.len);
     try testing.expectEqual(@as(usize, 0), h.reserved.load(.monotonic));
     try testing.expectEqual(@as(u64, 0), h.stats.subscribers.load(.monotonic));
     try testing.expectEqual(@as(usize, 0), h.subs.items.len);
@@ -1186,36 +1239,94 @@ test "slow consumer frees its slot at once; the pump drains without a snapshot h
     try testing.expect(s2 != s);
     try testing.expectEqual(@as(usize, 1), h.reserved.load(.monotonic));
 
-    // The ended stream still delivers what was queued, then ends OK; never under a snapshot.
     var fl: FakeLink = .{ .node = &node };
     var l = fl.link();
     pumpRun(s, &l);
-    try testing.expectEqual(@as(u32, queue_cap), fl.sent);
-    try testing.expectEqual(@as(u32, 0), fl.sent_under_snapshot);
-    try testing.expectEqual(@as(?h2.Status, .ok), fl.finished);
-    try testing.expectEqual(@as(u64, 0), node.readers());
+    try testing.expectEqual(@as(u32, 0), fl.sent);
+    try testing.expectEqual(@as(?h2.Status, .resource_exhausted), fl.finished);
+    try testing.expectEqualStrings("subscription fell behind", fl.text);
     try testing.expectEqual(@as(usize, 0), h.spare.items.len); // held until the runtime's `done`
     pumpDone(s);
     // Its release does not give the slot back a second time (s2 still holds the only one).
     try testing.expectEqual(@as(usize, 1), h.reserved.load(.monotonic));
     try testing.expectEqual(@as(u64, 1), h.stats.subscribers.load(.monotonic));
 
-    // s2: a live subscriber released by its consumer.
-    h.publish(queue_cap + 1);
-    try testing.expectEqual(@as(usize, 1), s2.len);
-    h.mu.lockUncancelable(h.io);
-    h.endSub(s2, .service_shutdown);
-    h.dropUncounted();
-    h.mu.unlock(h.io);
-    var fl2: FakeLink = .{ .node = &node };
+    // s2 gets its frames, never under a snapshot, until the hub shuts down: the third is dropped.
+    for (0..3) |i| h.publish(queue_cap + 1 + i);
+    try testing.expectEqual(@as(usize, 3), s2.len);
+    var fl2: FakeLink = .{ .node = &node, .sub = s2, .end_after = 2 };
     var l2 = fl2.link();
     pumpRun(s2, &l2);
     pumpDone(s2);
-    try testing.expectEqual(@as(u32, 1), fl2.sent);
+    try testing.expectEqual(@as(u32, 2), fl2.sent);
     try testing.expectEqual(@as(u32, 0), fl2.sent_under_snapshot);
+    try testing.expectEqual(@as(?h2.Status, .unavailable), fl2.finished);
+    try testing.expectEqualStrings("subscription service shutting down", fl2.text);
+    try testing.expectEqual(@as(u64, 0), node.readers());
     try testing.expectEqual(@as(usize, 0), h.reserved.load(.monotonic));
     try testing.expectEqual(@as(u64, 0), h.stats.subscribers.load(.monotonic));
-    try testing.expectEqual(@as(u64, 1), h.stats.terminations[@backingInt(Reason.slow_consumer)].load(.monotonic));
+    try testing.expectEqual(@as(u64, 1), h.stats.terminations[@backingInt(Reason.fell_behind)].load(.monotonic));
+}
+
+test "the start tick goes out at registration for the last checkpoint delivered; before the first one it waits" {
+    // mod.rs `waiting_for_shard_admission_uses_tip_at_completion`, `unindexed_initial_tip_defers_
+    // start_frame_until_indexed` and `handle_lag`'s reset of `last_checkpoint`.
+    var node: TestNode = undefined;
+    try node.init(8);
+    defer node.deinit();
+    const h = &node.hub;
+    const Open = struct {
+        fn f(hub: *Hub, kind: Kind, filtered: bool) !*Sub {
+            const s = hub.subscribe(kind).?;
+            s.mask_tree = try mask.Tree.parse(s.arena.allocator(), if (kind == .events) "event_type" else "digest");
+            if (filtered) s.query = .{ .terms = &.{} };
+            try hub.activate(s);
+            return s;
+        }
+        fn tick(s: *Sub, cp: u64, tx_hi: u64) !void {
+            try testing.expectEqual(@as(usize, 1), s.len);
+            const u = s.ring[s.head];
+            try testing.expectEqual(.tick, u.tag);
+            try testing.expectEqual(cp, u.cp);
+            try testing.expectEqual(tx_hi, u.tx_hi);
+        }
+    };
+    // no checkpoint yet: nothing, then the tick for checkpoint 4 in front of checkpoint 5
+    const early = try Open.f(h, .transactions, false);
+    try testing.expectEqual(@as(usize, 0), early.len);
+    h.publish(5);
+    try Open.tick(early, 4, test_tx_per_cp * 6); // (checkpoint 5 has no transactions of its own)
+    h.release(early);
+    // checkpoint 6 passes with nobody subscribed: it is the tip all the same
+    h.publish(6);
+    const tx = try Open.f(h, .transactions, false);
+    try Open.tick(tx, 6, test_tx_per_cp * 7);
+    const ev = try Open.f(h, .events, false);
+    try Open.tick(ev, 6, test_tx_per_cp * 7);
+    const cpf = try Open.f(h, .checkpoints, true);
+    try Open.tick(cpf, 6, test_tx_per_cp * 7);
+    // an unfiltered checkpoint stream begins with a payload
+    const cps = try Open.f(h, .checkpoints, false);
+    try testing.expectEqual(@as(usize, 0), cps.len);
+    // the next checkpoint brings no second start tick
+    h.publish(7);
+    for ([_]*Sub{ tx, ev, cpf }) |s| try Open.tick(s, 6, test_tx_per_cp * 7);
+    try testing.expectEqual(@as(usize, 1), cps.len);
+    // a checkpoint that cannot be read ends them ABORTED, and the next stream waits again
+    h.publish(8);
+    for ([_]*Sub{ tx, ev, cpf, cps }) |s| {
+        try testing.expectEqual(@as(?Reason, .source_lag), s.end);
+        var fl: FakeLink = .{ .node = &node };
+        var l = fl.link();
+        pumpRun(s, &l);
+        pumpDone(s);
+        try testing.expectEqual(@as(u32, 0), fl.sent);
+        try testing.expectEqual(@as(?h2.Status, .aborted), fl.finished);
+        try testing.expectEqualStrings("subscription stream had a gap; reconnect and backfill", fl.text);
+    }
+    const late = try Open.f(h, .events, false);
+    try testing.expectEqual(@as(usize, 0), late.len);
+    h.release(late);
 }
 
 test "an edge's local checkpoint stream ends UNAVAILABLE at the first checkpoint whose certificate is not its core's when its mask renders the certificate; a stream that does not render it goes on" {
@@ -1244,11 +1355,6 @@ test "an edge's local checkpoint stream ends UNAVAILABLE at the first checkpoint
     try h.activate(with_cert);
     const without = (try node.subscribe()).?;
     for ([_]u64{ 3, 4, 5 }) |seq| h.publish(seq);
-    h.mu.lockUncancelable(h.io);
-    h.endSub(with_cert, .service_shutdown);
-    h.endSub(without, .service_shutdown);
-    h.dropUncounted();
-    h.mu.unlock(h.io);
     // checkpoint 3 goes out; at 4 the stream ends, and nothing of 4 or 5 was sent
     var fl: FakeLink = .{ .node = &node };
     var l = fl.link();
@@ -1256,14 +1362,16 @@ test "an edge's local checkpoint stream ends UNAVAILABLE at the first checkpoint
     pumpDone(with_cert);
     try testing.expectEqual(@as(u32, 1), fl.sent);
     try testing.expectEqual(@as(?h2.Status, .unavailable), fl.finished);
+    try testing.expectEqualStrings(foreign_cert_text, fl.text);
     try testing.expectEqual(@as(u64, 1), h.stats.foreign_cert_ends.load(.monotonic));
     // the default mask renders no certificate: all three, then the hub's own end
-    var fl2: FakeLink = .{ .node = &node };
+    var fl2: FakeLink = .{ .node = &node, .sub = without, .end_after = 3 };
     var l2 = fl2.link();
     pumpRun(without, &l2);
     pumpDone(without);
     try testing.expectEqual(@as(u32, 3), fl2.sent);
-    try testing.expectEqual(@as(?h2.Status, .ok), fl2.finished);
+    try testing.expectEqual(@as(?h2.Status, .unavailable), fl2.finished);
+    try testing.expectEqualStrings("subscription service shutting down", fl2.text);
     try testing.expectEqual(@as(u64, 1), h.stats.foreign_cert_ends.load(.monotonic));
     // no core reachable: the stream goes on, checkpoint 4 with the certificate the edge holds
     Marks.no_core = true;
@@ -1271,16 +1379,13 @@ test "an edge's local checkpoint stream ends UNAVAILABLE at the first checkpoint
     held.mask_tree = try mask.Tree.parse(held.arena.allocator(), "sequence_number,signature");
     try h.activate(held);
     for ([_]u64{ 3, 4, 5 }) |seq| h.publish(seq);
-    h.mu.lockUncancelable(h.io);
-    h.endSub(held, .service_shutdown);
-    h.dropUncounted();
-    h.mu.unlock(h.io);
-    var fl4: FakeLink = .{ .node = &node };
+    var fl4: FakeLink = .{ .node = &node, .sub = held, .end_after = 3 };
     var l4 = fl4.link();
     pumpRun(held, &l4);
     pumpDone(held);
     try testing.expectEqual(@as(u32, 3), fl4.sent);
-    try testing.expectEqual(@as(?h2.Status, .ok), fl4.finished);
+    try testing.expectEqual(@as(?h2.Status, .unavailable), fl4.finished);
+    try testing.expectEqualStrings("subscription service shutting down", fl4.text);
     try testing.expectEqual(@as(u32, 1), Marks.served);
     try testing.expectEqual(@as(u64, 1), h.stats.foreign_cert_ends.load(.monotonic));
     // no hook (every node that is not an edge with a core upstream): the stream is as before
@@ -1289,35 +1394,31 @@ test "an edge's local checkpoint stream ends UNAVAILABLE at the first checkpoint
     plain.mask_tree = try mask.Tree.parse(plain.arena.allocator(), "sequence_number,signature");
     try h.activate(plain);
     for ([_]u64{ 3, 4, 5 }) |seq| h.publish(seq);
-    h.mu.lockUncancelable(h.io);
-    h.endSub(plain, .service_shutdown);
-    h.dropUncounted();
-    h.mu.unlock(h.io);
-    var fl3: FakeLink = .{ .node = &node };
+    var fl3: FakeLink = .{ .node = &node, .sub = plain, .end_after = 3 };
     var l3 = fl3.link();
     pumpRun(plain, &l3);
     pumpDone(plain);
     try testing.expectEqual(@as(u32, 3), fl3.sent);
-    try testing.expectEqual(@as(?h2.Status, .ok), fl3.finished);
+    try testing.expectEqual(@as(?h2.Status, .unavailable), fl3.finished);
+    try testing.expectEqualStrings("subscription service shutting down", fl3.text);
 }
 
-test "a pump whose peer never reads after the hub ended it gives up and frees the subscriber" {
+test "the hub's end reaches a pump whose peer does not read; the subscriber is reused only after done" {
     var node: TestNode = undefined;
     try node.init(queue_cap + 1);
     defer node.deinit();
     const h = &node.hub;
     h.max_subscribers = 1;
-    h.stall_timeout_ms = 30;
     const s = (try node.subscribe()).?;
     var seq: u64 = 0;
     while (seq <= queue_cap) : (seq += 1) h.publish(seq);
-    try testing.expectEqual(@as(?Reason, .slow_consumer), s.end);
-    // The window never opens: the pump must still return (and release) after the timeout.
+    try testing.expectEqual(@as(?Reason, .fell_behind), s.end);
+    // The window never opens: the status is queued behind what the peer has not read yet.
     var fl: FakeLink = .{ .node = &node, .always_blocked = true };
     var l = fl.link();
     pumpRun(s, &l);
     try testing.expectEqual(@as(u32, 0), fl.sent);
-    try testing.expectEqual(@as(?h2.Status, .unavailable), fl.finished);
+    try testing.expectEqual(@as(?h2.Status, .resource_exhausted), fl.finished);
     try testing.expectEqual(@as(usize, 0), h.reserved.load(.monotonic));
 
     // Between `run` returning and the runtime's `done`, a new stream cannot take `s`: it is not

@@ -89,7 +89,7 @@ pub fn classOf(path: []const u8) Class {
         "/GetCheckpoint",        "/BatchGetObjects",     "/BatchGetTransactions", "/ListDynamicFields",
         "/ListOwnedObjects",     "/ListTransactions",    "/ListEvents",           "/ListCheckpoints",
         "/SimulateTransaction",  "/ExecuteTransaction",  "/GetPackage",           "/VerifySignature",
-        "/ListPackageVersions",  "/BatchGetCheckpoints",
+        "/ListPackageVersions",  "/BatchGetCheckpoints", "/ListObjects",          "/BatchGetBalances",
     };
     for (slow) |m| if (std.mem.endsWith(u8, path, m)) return .slow;
     return .fast;

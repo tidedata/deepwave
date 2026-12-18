@@ -460,6 +460,8 @@ pub const Stream = struct {
     grpc_ct: bool = false,
     /// Request metrics (obs.zig): begun at the request head, ended when the stream goes.
     obs: obs.Track = .{},
+    /// The grpc-status in `trailers`, counted when they end the stream.
+    final_status: Status = .ok,
 
     fn ended(s: *const Stream) bool {
         return s.trailers != null or s.plain_end;
@@ -1411,6 +1413,7 @@ pub const Conn = struct {
         c.encodeHeaders(&blk, arena, list.items) catch return error.OutOfMemory;
         if (s.trailers) |t| c.gpa.free(t);
         s.trailers = c.gpa.dupe(u8, blk.items) catch return error.OutOfMemory;
+        s.final_status = status;
         if (trailers_only) s.headers_sent = true; // the trailers block already is the HEADERS
         s.trailers_only = trailers_only;
         try c.flush(s);
@@ -1493,7 +1496,7 @@ pub const Conn = struct {
         c.frameHeader(blk.items.len, .headers, flag_end_headers, s.id) catch return error.OutOfMemory;
         c.out.appendSlice(c.gpa, blk.items) catch return error.OutOfMemory;
         s.headers_sent = true;
-        s.obs.status(obs.grpcLabel(.ok), meta.monoNs());
+        if (s.web_out != .none) s.obs.status(obs.grpcLabel(.ok), meta.monoNs()) else s.obs.head(meta.monoNs());
     }
 
     fn flush(c: *Conn, s: *Stream) ConnError!void {
@@ -1526,6 +1529,7 @@ pub const Conn = struct {
                 // trailers-only: the stream's only HEADERS (:status, content-type and the status)
                 c.frameHeader(t.len, .headers, flag_end_headers | flag_end_stream, s.id) catch return error.OutOfMemory;
                 c.out.appendSlice(c.gpa, t) catch return error.OutOfMemory;
+                s.obs.status(obs.grpcLabel(s.final_status), meta.monoNs());
                 c.dropStream(s.id);
             } else if (s.plain_end) {
                 c.frameHeader(0, .data, flag_end_stream, s.id) catch return error.OutOfMemory;

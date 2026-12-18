@@ -1,5 +1,5 @@
-//! OIDC providers of zkLogin (fastcrypto-zkp `bn254::zk_login::OIDCProvider`, mainnet-v1.83.1
-//! rev da61cd46): issuer string, JWK endpoint, name parsing, issuer parsing, and the default
+//! OIDC providers of zkLogin (fastcrypto-zkp `bn254::zk_login::OIDCProvider`, mainnet-v1.86.1
+//! rev d79dac23): issuer string, JWK endpoint, name parsing, issuer parsing, and the default
 //! provider set per chain (`sui-config` `default_zklogin_oauth_providers`).
 const std = @import("std");
 
@@ -23,6 +23,7 @@ pub const Kind = enum {
     Arden,
     EveFrontier,
     TestEveFrontier,
+    PtuEveFrontier,
 };
 
 /// A provider; `region` and `tenant_id` are set for AwsTenant only (borrowed from the input).
@@ -74,6 +75,7 @@ pub const Provider = struct {
             .Arden => .{ .iss = "https://oidc.arden.cc", .jwk_endpoint = "https://api.arden.cc/auth/jwks" },
             .EveFrontier => .{ .iss = "auth.evefrontier.com", .jwk_endpoint = "https://auth.evefrontier.com/.well-known/jwks.json" },
             .TestEveFrontier => .{ .iss = "test.auth.evefrontier.com", .jwk_endpoint = "https://test.auth.evefrontier.com/.well-known/jwks.json" },
+            .PtuEveFrontier => .{ .iss = "ptu.auth.evefrontier.com", .jwk_endpoint = "https://ptu.auth.evefrontier.com/.well-known/jwks.json" },
         };
     }
 
@@ -135,6 +137,7 @@ pub const Provider = struct {
             .{ "https://oidc.arden.cc", .Arden },
             .{ "auth.evefrontier.com", .EveFrontier },
             .{ "test.auth.evefrontier.com", .TestEveFrontier },
+            .{ "ptu.auth.evefrontier.com", .PtuEveFrontier },
         };
         for (table) |e| if (std.mem.eql(u8, iss, e[0])) return .{ .kind = e[1] };
         if (std.mem.startsWith(u8, iss, "https://login.microsoftonline.com/") and std.mem.endsWith(u8, iss, "/v2.0"))
@@ -177,7 +180,7 @@ pub fn defaultProviderNames(chain: Chain) []const []const u8 {
         "Arden",                                                                    "FanTV",
         "EveFrontier",                                                              "TestEveFrontier",
         "AwsTenant-region:ap-southeast-1-tenant_id:ap-southeast-1_2QQPyQXDz",       "AwsTenant-region:eu-north-1-tenant_id:eu-north-1_Bpct2JyBg",
-        "AwsTenant-region:eu-north-1-tenant_id:eu-north-1_4HdQTpt3E",
+        "AwsTenant-region:eu-north-1-tenant_id:eu-north-1_4HdQTpt3E",              "PtuEveFrontier",
     };
     const experimental = [_][]const u8{
         "Google",                                                                   "Facebook",
@@ -191,6 +194,7 @@ pub fn defaultProviderNames(chain: Chain) []const []const u8 {
         "AwsTenant-region:eu-west-3-tenant_id:eu-west-3_gGVCx53Es",                 "EveFrontier",
         "TestEveFrontier",                                                          "AwsTenant-region:ap-southeast-1-tenant_id:ap-southeast-1_2QQPyQXDz",
         "AwsTenant-region:eu-north-1-tenant_id:eu-north-1_Bpct2JyBg",               "AwsTenant-region:eu-north-1-tenant_id:eu-north-1_4HdQTpt3E",
+        "PtuEveFrontier",
     };
     return switch (chain) {
         .mainnet, .testnet => &prod,
@@ -217,6 +221,11 @@ test "provider names, issuers and endpoints" {
 
     try std.testing.expect(Provider.fromIss("https://login.microsoftonline.com/abc/v2.0").?.kind == .Microsoft);
     try std.testing.expect(Provider.fromIss("https://example.com") == null);
+    const ptu = Provider.fromName("PtuEveFrontier").?;
+    try std.testing.expectEqualStrings("https://ptu.auth.evefrontier.com/.well-known/jwks.json", (try ptu.config(&buf)).jwk_endpoint);
+    try std.testing.expect(Provider.fromIss((try ptu.config(&buf)).iss).?.eql(ptu));
+    try std.testing.expectEqual(@as(usize, 18), defaultProviderNames(.mainnet).len);
+    try std.testing.expectEqual(@as(usize, 23), defaultProviderNames(.unknown).len);
     for (defaultProviderNames(.mainnet)) |n| try std.testing.expect(Provider.fromName(n) != null);
     for (defaultProviderNames(.unknown)) |n| try std.testing.expect(Provider.fromName(n) != null);
 }

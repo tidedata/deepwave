@@ -1440,6 +1440,7 @@ const p_fields = "/sui.rpc.v2.StateService/ListDynamicFields";
 const p_owned = "/sui.rpc.v2.StateService/ListOwnedObjects";
 const p_balance = "/sui.rpc.v2.StateService/GetBalance";
 const p_balances = "/sui.rpc.v2.StateService/ListBalances";
+const p_batch_balances = "/sui.rpc.v2.StateService/BatchGetBalances";
 const p_batch = "/sui.rpc.v2.LedgerService/BatchGetObjects";
 
 /// What a helper thread waits for before its delay starts: the state the call under test is
@@ -1668,6 +1669,7 @@ test "read-after-write reads: by-address reads, dynamic fields, a batch with one
         .{ .path = p_batch, .body = try batchReq(a, &.{ o_other, a_other }) },
         .{ .path = p_owned, .body = try idReq(a, &a_other) },
         .{ .path = p_balance, .body = try idReq(a, &a_other) },
+        .{ .path = p_batch_balances, .body = try batchReq(a, &.{ a_other, o_gas }) },
         .{ .path = p_fields, .body = try idReq(a, &o_other) },
         // the object id of the owner address is not the address: an object read, another key
         .{ .path = p_object, .body = try idReq(a, &a_owner) },
@@ -1689,6 +1691,7 @@ test "read-after-write reads: by-address reads, dynamic fields, a batch with one
         .{ .e = e, .path = p_balance, .body = try idReq(a, &a_owner) },
         .{ .e = e, .path = p_balance, .body = try idReq(a, &a_owner) }, // a second client, the same address
         .{ .e = e, .path = p_batch, .body = try batchReq(a, &.{ o_other, o_gas, a_other }) }, // one pending item
+        .{ .e = e, .path = p_batch_balances, .body = try batchReq(a, &.{ a_other, a_owner }) }, // one pending owner
         .{ .e = e, .path = p_tx, .body = try txReq(a, &digest) },
     };
     try e.startWaiting(&readers, 250);

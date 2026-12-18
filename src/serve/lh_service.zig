@@ -67,7 +67,7 @@ const Err = error{ Rpc, OutOfMemory, Malformed, Unsupported, NoSpace, Internal }
 
 // ---------------------------------------------------------------- context
 
-fn nowNs() i128 {
+pub fn nowNs() i128 {
     var ts: std.posix.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
     return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
@@ -934,6 +934,18 @@ pub const ListPump = struct {
         }
         return true;
     }
+    /// Streams another service's response: `answer` writes it on a pump. False: there is no
+    /// streaming runtime, and the caller answers inline.
+    pub fn attachTo(svc: *service.Service, stream_id: u32, body: []const u8, answer: *const fn (j: *ListPump, arena: Allocator, rs: *h2.ResponseStream) h2.Status) bool {
+        if (!h2.streaming()) return false;
+        const j = create(svc, &svc.lh_cfg, .events, body) catch return false;
+        j.answer = answer;
+        if (!h2.attach(stream_id, j.pump())) {
+            done(j);
+            return false;
+        }
+        return true;
+    }
     const test_config: Config = .{};
     pub fn requestBody(j: *const ListPump) []const u8 {
         return j.body;
@@ -963,6 +975,11 @@ pub const ListPump = struct {
         if (st == .ok) link.finish(.ok, "") else link.finishDetails(st, rs.msg, rs.details_bin);
     }
 };
+
+/// Bounds the waits of a pump's writes: one that runs past `deadline_ns` fails with error.Deadline.
+pub fn setDeadline(rs: *h2.ResponseStream, deadline_ns: i128) void {
+    if (rs.vt == &LinkSink.vt) @as(*LinkSink, @ptrCast(@alignCast(rs.impl))).deadline_ns = deadline_ns;
+}
 
 /// `ResponseStream` writes of a `ListPump` (identity encoding: the link compresses as the stream
 /// negotiated).
@@ -1175,7 +1192,7 @@ fn run(svc: *service.Service, ix: *history.Index, cfg: *const Config, arena: All
         .sink = Sink.ofStream(rs),
         .deadline_ns = started + @as(i128, p.timeout_ms) * std.time.ns_per_ms,
     };
-    if (rs.vt == &LinkSink.vt) @as(*LinkSink, @ptrCast(@alignCast(rs.impl))).deadline_ns = c.deadline_ns;
+    setDeadline(rs, c.deadline_ns);
     defer c.unlock();
     const prof_on = profOn();
     if (prof_on) service.prof = .{};

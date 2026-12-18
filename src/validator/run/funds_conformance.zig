@@ -15,6 +15,10 @@
 //!                          `zui-truth-exec synth`): the same transaction run as a certified one on
 //!                          a store holding its inputs and the deny list state; Rust's failure
 //!                          (AddressDeniedForCoin, CoinTypeGlobalPause) or success, byte-exact.
+//!   receive/twice          two certified transactions naming the same receiving object of a shared
+//!                          parent (both pass signing before either runs): the first receives it,
+//!                          the second aborts in `transfer::receive` (sui-core
+//!                          transfer_to_object_tests.rs), and a third that only names it succeeds.
 //!
 //! System packages: the corpus (newest epoch), as Rust ran with.
 const std = @import("std");
@@ -138,6 +142,11 @@ fn run(ctx: *harness.Ctx) anyerror!void {
         runFunds(ctx, a, &pkgs, &v) catch |e| ctx.fail(v.name, "{s}", .{@errorName(e)});
     }
 
+    if (ctx.selected("receive/twice")) {
+        ctx.nextItem();
+        runReceiveTwice(ctx, ctx.scratch(), &pkgs, epochs[epochs.len - 1].epoch) catch |e| ctx.fail("receive/twice", "{s}", .{@errorName(e)});
+    }
+
     if (ctx.corpus.readFileAlloc(ctx.io, synth_path, arena, .limited(1 << 30))) |z| {
         const text = try harness.decompressZstd(arena, z, 1 << 31);
         var lines = harness.lines(text);
@@ -222,6 +231,113 @@ fn runRestarts(ctx: *harness.Ctx, a: std.mem.Allocator, pkgs: *const exec.packag
         }
         _ = c.finish();
     }
+}
+
+fn sysId(last: u8) Id {
+    var out: Id = @splat(0);
+    out[31] = last;
+    return out;
+}
+
+/// `receive/twice`: `0x2::coin_registry::finalize_registration<SUI>(&mut CoinRegistry,
+/// Receiving<Currency<SUI>>)` run twice over one Currency sent to the registry.
+fn runReceiveTwice(ctx: *harness.Ctx, a: std.mem.Allocator, pkgs: *const exec.packages.Store, epoch: u64) !void {
+    const cfg = try protocol.get(protocol.max_protocol_version, .mainnet);
+    const two: types.AccountAddress = .{ .@"0" = sysId(2) };
+    const registry = sysId(0xc);
+    const currency: Id = @splat(0x77);
+    const sender: Id = @splat(0x42);
+    const sui: types.TypeTag = .{ .@"struct" = .{ .address = two, .module = .{ .@"0" = "sui" }, .name = .{ .@"0" = "SUI" }, .type_args = &.{} } };
+    const prev: types.TransactionDigest = std.mem.zeroes(types.TransactionDigest);
+    const reg_obj: types.Object = .{
+        .data = .{ .Move = .{
+            .type_ = .{ .@"0" = .{ .Other = .{ .address = two, .module = .{ .@"0" = "coin_registry" }, .name = .{ .@"0" = "CoinRegistry" }, .type_args = &.{} } } },
+            .has_public_transfer = false,
+            .version = .{ .@"0" = 9 },
+            .contents = &registry,
+        } },
+        .owner = .{ .Shared = .{ .initial_shared_version = .{ .@"0" = 1 } } },
+        .previous_transaction = prev,
+        .storage_rebate = 0,
+    };
+    // decimals 9, four empty strings, no supply, RegulatedState::Unknown, no treasury cap id,
+    // MetadataCapState::Unclaimed, no extra fields
+    const currency_obj: types.Object = .{
+        .data = .{ .Move = .{
+            .type_ = .{ .@"0" = .{ .Other = .{ .address = two, .module = .{ .@"0" = "coin_registry" }, .name = .{ .@"0" = "Currency" }, .type_args = &.{sui} } } },
+            .has_public_transfer = false,
+            .version = .{ .@"0" = 5 },
+            .contents = &(currency ++ [_]u8{ 9, 0, 0, 0, 0, 0, 2, 0, 1, 0 }),
+        } },
+        .owner = .{ .AddressOwner = .{ .@"0" = registry } },
+        .previous_transaction = prev,
+        .storage_rebate = 0,
+    };
+    var objs: [5][]const u8 = undefined;
+    objs[0] = try bcs.encodeAlloc(types.Object, a, &reg_obj);
+    objs[1] = try bcs.encodeAlloc(types.Object, a, &currency_obj);
+    const ObjectView = exec.objects.ObjectView;
+    const currency_digest = (try ObjectView.parse(objs[1])).digest();
+    for (objs[2..], 0..) |*o, i| {
+        const raw = try store_mod.testObject(a, @splat(@intCast(0xa0 + i)), 3, sender);
+        std.mem.writeInt(u64, raw[12 + 32 ..][0..8], 1 << 40, .little);
+        o.* = raw;
+    }
+    var rig: Rig = .{ .store = undefined };
+    try rig.init(ctx, a, pkgs, cfg, epoch, 0, 1000, &objs);
+    defer rig.deinit();
+
+    var c = ctx.check("receive/twice");
+    for (objs[2..], 0..) |gas_raw, i| {
+        const gas = try ObjectView.parse(gas_raw);
+        const receiving: types.CallArg = .{ .Object = .{ .Receiving = .{ .{ .@"0" = .{ .@"0" = currency } }, .{ .@"0" = 5 }, .{ .@"0" = .{ .@"0" = currency_digest } } } } };
+        const shared: types.CallArg = .{ .Object = .{ .SharedObject = .{ .id = .{ .@"0" = .{ .@"0" = registry } }, .initial_shared_version = .{ .@"0" = 1 }, .mutability = .Mutable } } };
+        const call: types.Command = .{ .MoveCall = .{
+            .package = .{ .@"0" = two },
+            .module = .{ .@"0" = "coin_registry" },
+            .function = .{ .@"0" = "finalize_registration" },
+            .type_arguments = &.{.{ .@"struct" = .{ .address = two, .module = .{ .@"0" = "sui" }, .name = .{ .@"0" = "SUI" }, .type_args = &.{} } }},
+            .arguments = &.{ .{ .Input = 0 }, .{ .Input = 1 } },
+        } };
+        const td: types.TransactionData = .{ .V1 = .{
+            .kind = .{ .ProgrammableTransaction = .{ .inputs = &.{ shared, receiving }, .commands = if (i < 2) &.{call} else &.{} } },
+            .sender = .{ .@"0" = sender },
+            .gas_data = .{
+                .payment = &.{.{ .{ .@"0" = .{ .@"0" = gas.id } }, .{ .@"0" = gas.version }, .{ .@"0" = .{ .@"0" = gas.digest() } } }},
+                .owner = .{ .@"0" = sender },
+                .price = 1000,
+                .budget = 1_000_000_000,
+            },
+            .expiration = .None,
+        } };
+        const td_bcs = try bcs.encodeAlloc(types.TransactionData, a, &td);
+        const digest = types.digest.transactionDataDigest(td_bcs);
+        const item: exec_bridge.Item = .{
+            .key = .{ .digest = digest },
+            .kind = .user,
+            .td_bcs = td_bcs,
+            .digest = digest,
+            .shared = &.{.{ .id = registry, .isv = 1, .version = 9 + i }},
+            .system = &.{},
+            .owned = &.{ .{ .id = gas.id, .version = gas.version, .digest = gas.digest() }, .{ .id = currency, .version = 5, .digest = currency_digest } },
+        };
+        if (!rig.r.ready(&item)) c.failf("tx {d} is not ready", .{i});
+        const e = rig.r.run(a, &item) catch |err| {
+            c.failf("tx {d}: runner: {s} ({s})", .{ i, @errorName(err), rig.r.lastError() });
+            break;
+        };
+        const fx = (try bcs.decode(types.TransactionEffects, a, e.effects_bcs)).V2;
+        if (i != 1) {
+            if (fx.status != .Success) c.failf("tx {d}: {any}", .{ i, fx.status });
+            continue;
+        }
+        // EUnableToReceiveObject, from the native
+        const ok = fx.status == .Failure and fx.status.Failure.@"error" == .MoveAbort and
+            std.mem.eql(u8, fx.status.Failure.@"error".MoveAbort[0].module.name.@"0", "transfer") and
+            fx.status.Failure.@"error".MoveAbort[1] == 3;
+        if (!ok) c.failf("tx {d}: {any}", .{ i, fx.status });
+    }
+    _ = c.finish();
 }
 
 fn runDeny(ctx: *harness.Ctx, a: std.mem.Allocator, pkgs: *const exec.packages.Store, item_name: []const u8, v: *const SynthLine) !void {

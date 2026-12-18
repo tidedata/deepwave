@@ -43,6 +43,7 @@ const store = @import("store");
 const sorted = @import("sorted.zig");
 const root = @import("root.zig");
 const bulk = @import("bulk.zig");
+const window = @import("window.zig");
 
 /// `delta`: summed into what is older; a zero sum is the identity (reads as absent). `held`: a
 /// delta whose row stays present at a zero sum until a bottom merge (see the balance table above).
@@ -64,6 +65,12 @@ pub const Val = struct {
         return v;
     }
     pub const del: Val = .{ .op = .del };
+    /// A delete that says what it removes (index root `rowsOf`); never stored.
+    pub fn delOf(data: []const u8) Val {
+        var v = put(data);
+        v.op = .del;
+        return v;
+    }
     pub fn delta(a: i128, b: i128) Val {
         var v: Val = .{ .op = .delta, .len = 32 };
         std.mem.writeInt(i128, v.b[0..16], a, .little);
@@ -512,6 +519,14 @@ const TableIter = struct {
     key: std.ArrayList(u8) = .empty,
     val: Val = .del,
     valid: bool = false,
+    /// Backward iteration: the entries of the loaded block (their keys in `rkeys`) and how many
+    /// of them are still ahead. Entries share prefixes with the one before, so a block is decoded
+    /// whole.
+    rents: std.ArrayList(Rev) = .empty,
+    rkeys: std.ArrayList(u8) = .empty,
+    rn: usize = 0,
+
+    const Rev = struct { off: u32, len: u32, val: Val };
 
     fn load(it: *TableIter, b: usize) !void {
         it.blk = b;
@@ -574,6 +589,56 @@ const TableIter = struct {
 
     fn next(it: *TableIter) !void {
         try it.decode();
+    }
+
+    fn loadBack(it: *TableIter, b: usize) !void {
+        try it.load(b);
+        it.rents.clearRetainingCapacity();
+        it.rkeys.clearRetainingCapacity();
+        while (it.pos < it.data.len) {
+            try it.decode();
+            try it.rents.append(it.a, .{ .off = @intCast(it.rkeys.items.len), .len = @intCast(it.key.items.len), .val = it.val });
+            try it.rkeys.appendSlice(it.a, it.key.items);
+        }
+        it.rn = it.rents.items.len;
+    }
+
+    fn revKey(it: *const TableIter, i: usize) []const u8 {
+        const e = it.rents.items[i];
+        return it.rkeys.items[e.off..][0..e.len];
+    }
+
+    /// Positions at the last entry < `key` (null: the last entry).
+    fn seekBack(it: *TableIter, key: ?[]const u8) !void {
+        it.valid = false;
+        if (it.t.nblocks() == 0) return;
+        try it.loadBack(if (key) |k| it.t.blockFor(k) else it.t.nblocks() - 1);
+        if (key) |k| {
+            var lo: usize = 0;
+            var hi = it.rn;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                if (lessKey(it.revKey(mid), k)) lo = mid + 1 else hi = mid;
+            }
+            it.rn = lo;
+        }
+        try it.prev();
+    }
+
+    fn prev(it: *TableIter) !void {
+        while (it.rn == 0) {
+            if (it.blk == 0) {
+                it.valid = false;
+                return;
+            }
+            try it.loadBack(it.blk - 1);
+        }
+        it.rn -= 1;
+        const k = it.revKey(it.rn);
+        it.key.clearRetainingCapacity();
+        try it.key.appendSlice(it.a, k);
+        it.val = it.rents.items[it.rn].val;
+        it.valid = true;
     }
 };
 
@@ -644,6 +709,26 @@ const RunIter = struct {
         try r.it.next();
         try r.settle();
     }
+
+    fn settleBack(r: *RunIter) !void {
+        while (!r.it.valid and r.ti > 0) {
+            r.ti -= 1;
+            r.it.t = r.run.tables[r.ti];
+            try r.it.seekBack(null);
+        }
+    }
+    fn seekBack(r: *RunIter, key: ?[]const u8) !void {
+        r.it.valid = false;
+        if (r.run.tables.len == 0) return;
+        r.ti = if (key) |k| r.run.tableFor(k) else r.run.tables.len - 1;
+        r.it.t = r.run.tables[r.ti];
+        try r.it.seekBack(key);
+        try r.settleBack();
+    }
+    fn prev(r: *RunIter) !void {
+        try r.it.prev();
+        try r.settleBack();
+    }
 };
 
 // ---------------------------------------------------------------------------- merge
@@ -654,19 +739,25 @@ const Src = struct {
     kind: union(enum) {
         mem: sorted.Sorted(Val).Iter,
         run: RunIter,
+        /// Rows that undo checkpoints (a read of an older one, window.zig).
+        undo: window.Iter,
     },
     key: []const u8 = &.{},
     val: Val = .del,
     valid: bool = false,
 
-    fn pull(s: *Src) void {
+    fn pull(s: *Src, back: bool) void {
+        s.valid = false;
         switch (s.kind) {
-            .mem => |*m| if (m.next()) |e| {
+            .mem => |*m| if (if (back) m.prev() else m.next()) |e| {
                 s.key = e.key;
                 s.val = e.val;
                 s.valid = true;
-            } else {
-                s.valid = false;
+            },
+            .undo => |*u| if (if (back) u.prev() else u.next()) |e| {
+                s.key = e.key;
+                s.val = e.val;
+                s.valid = true;
             },
             .run => unreachable,
         }
@@ -683,7 +774,11 @@ const Src = struct {
         switch (s.kind) {
             .mem => |*m| {
                 m.* = m.s.seek(key);
-                s.pull();
+                s.pull(false);
+            },
+            .undo => |*u| {
+                u.seek(key);
+                s.pull(false);
             },
             .run => |*r| {
                 try r.seek(key);
@@ -691,11 +786,28 @@ const Src = struct {
             },
         }
     }
-    fn advance(s: *Src) !void {
+    /// Positions at the last entry < `key` (null: the last one).
+    fn seekBack(s: *Src, key: ?[]const u8) !void {
         switch (s.kind) {
-            .mem => s.pull(),
+            .mem => |*m| {
+                m.* = if (key) |k| m.s.seek(k) else m.s.end();
+                s.pull(true);
+            },
+            .undo => |*u| {
+                if (key) |k| u.seek(k) else u.seekEnd();
+                s.pull(true);
+            },
             .run => |*r| {
-                try r.next();
+                try r.seekBack(key);
+                s.fromRun();
+            },
+        }
+    }
+    fn advance(s: *Src, back: bool) !void {
+        switch (s.kind) {
+            .mem, .undo => s.pull(back),
+            .run => |*r| {
+                if (back) try r.prev() else try r.next();
                 s.fromRun();
             },
         }
@@ -714,11 +826,16 @@ pub const MergeIter = struct {
     /// Drop held deltas that sum to zero (a merge into the bottom of the tree). Reads keep them:
     /// such a row reads as balance 0, as sui-node's uncompacted row does.
     drop_zero_held: bool = false,
+    /// Entries come in descending key order (positioned by `seekBack`).
+    back: bool = false,
+    /// After this many entries left out in a row (0: never) `next` gives the last of them, a delete
+    /// or a zero delta, so that a caller that holds the index lock can let go of it there.
+    rest: u32 = 0,
 
     fn before(m: *const MergeIter, x: u32, y: u32) bool {
         return switch (std.mem.order(u8, m.srcs[x].key, m.srcs[y].key)) {
-            .lt => true,
-            .gt => false,
+            .lt => !m.back,
+            .gt => m.back,
             .eq => x < y,
         };
     }
@@ -748,13 +865,21 @@ pub const MergeIter = struct {
     }
 
     pub fn seek(m: *MergeIter, key: []const u8) !void {
+        m.back = false;
         for (m.srcs) |*s| try s.seek(key);
+        m.rebuild();
+    }
+
+    /// Positions at the last key < `key` (null: the last key); `next` then walks backward.
+    pub fn seekBack(m: *MergeIter, key: ?[]const u8) !void {
+        m.back = true;
+        for (m.srcs) |*s| try s.seekBack(key);
         m.rebuild();
     }
 
     fn popTop(m: *MergeIter) !void {
         const top = m.heap[0];
-        try m.srcs[top].advance();
+        try m.srcs[top].advance(m.back);
         if (!m.srcs[top].valid) {
             m.hn -= 1;
             m.heap[0] = m.heap[m.hn];
@@ -764,6 +889,7 @@ pub const MergeIter = struct {
 
     /// The next live entry (key valid until the next call).
     pub fn next(m: *MergeIter) !?Entry {
+        var dead: u32 = 0;
         while (m.hn > 0) {
             const top = m.heap[0];
             m.key.clearRetainingCapacity();
@@ -774,9 +900,11 @@ pub const MergeIter = struct {
                 if (acc.isDelta()) acc = combine(acc, m.srcs[m.heap[0]].val);
                 try m.popTop();
             }
-            if (acc.isDelta()) {
-                if (acc.zeroSum() and (acc.op == .delta or m.drop_zero_held)) continue;
-            } else if (acc.op == .del and !m.keep_deletes) continue;
+            const left_out = if (acc.isDelta()) acc.zeroSum() and (acc.op == .delta or m.drop_zero_held) else acc.op == .del and !m.keep_deletes;
+            if (left_out) {
+                dead += 1;
+                if (dead != m.rest) continue;
+            }
             return .{ .key = m.key.items, .val = acc };
         }
         return null;
@@ -1228,9 +1356,21 @@ pub const Db = struct {
     /// A merging iterator over everything, positioned at the first live key >= `start`.
     /// Buffers come from `a` (a request arena).
     pub fn iter(db: *const Db, a: Allocator, start: []const u8) !MergeIter {
-        const n = 1 + db.frozen.items.len + db.runs.items.len;
+        var m = try db.sources(a, &.{});
+        try m.seek(start);
+        return m;
+    }
+
+    /// `iter` not yet positioned (`seek` or `seekBack` comes first), over the rows with `undo` on
+    /// top: the state before the checkpoints those blocks undo (first block first).
+    pub fn sources(db: *const Db, a: Allocator, undo: []const window.Iter) !MergeIter {
+        const n = undo.len + 1 + db.frozen.items.len + db.runs.items.len;
         const srcs = try a.alloc(Src, n);
         var i: usize = 0;
+        for (undo) |u| {
+            srcs[i] = .{ .kind = .{ .undo = u } };
+            i += 1;
+        }
         srcs[i] = .{ .kind = .{ .mem = db.mem.s.seek("") } };
         i += 1;
         var f = db.frozen.items.len;
@@ -1245,9 +1385,7 @@ pub const Db = struct {
             srcs[i] = .{ .kind = .{ .run = RunIter.init(a, db.files.?, db.runs.items[r]) } };
             i += 1;
         }
-        var m: MergeIter = .{ .a = a, .srcs = srcs, .heap = try a.alloc(u32, n) };
-        try m.seek(start);
-        return m;
+        return .{ .a = a, .srcs = srcs, .heap = try a.alloc(u32, n) };
     }
 
     pub fn get(db: *const Db, a: Allocator, key: []const u8) !?Val {

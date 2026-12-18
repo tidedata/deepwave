@@ -93,6 +93,93 @@ pub fn finalizeExecutionError(e: VmError) VmError {
     return .{ .major = .UNKNOWN_INVARIANT_VIOLATION_ERROR, .module = e.module };
 }
 
+/// constants.rs: the most size formulae one VM resolves; one more is an invariant violation.
+pub const SIZE_FORMULA_CACHE_CAPACITY = 16_384;
+
+/// Whether the packages of `linkage` define more datatypes than a VM's size formula cache holds.
+/// Under any other linkage the cache cannot fill up, and which formulae Rust has resolved cannot
+/// be observed.
+pub fn linksOverFormulaCapacity(rt: *loader.Runtime, linkage: []const [2]loader.Address) bool {
+    var n: usize = 0;
+    for (linkage) |l| if (rt.package(&l[1])) |p| {
+        n += p.n_datatypes;
+    };
+    return n > SIZE_FORMULA_CACHE_CAPACITY;
+}
+
+/// dispatch_tables.rs `resolve_size_formulas`: calls `close` on `root` and on every datatype it
+/// holds that `cache` does not have, dependencies first, on a stack of its own (datatypes nest
+/// deeper than the thread's stack). `Full` when the cache cannot take them all. A cycle ends in
+/// `Full` as well (Rust: the same status).
+fn resolveFormulas(arena: Allocator, cache: anytype, root: *Datatype) @TypeOf(cache).Fault!void {
+    if (cache.contains(root)) return;
+    var open: usize = 0;
+    var stack: std.ArrayList(struct { dt: *Datatype, open: bool }) = .empty;
+    defer stack.deinit(arena);
+    try stack.append(arena, .{ .dt = root, .open = false });
+    while (stack.items.len != 0) {
+        const top = &stack.items[stack.items.len - 1];
+        const dt = top.dt;
+        if (top.open) {
+            try cache.close(dt);
+            open -= 1;
+            _ = stack.pop();
+            continue;
+        }
+        if (cache.contains(dt)) {
+            _ = stack.pop();
+            continue;
+        }
+        // every open datatype still has to go into the cache
+        if (cache.count() + open >= SIZE_FORMULA_CACHE_CAPACITY) return error.Full;
+        top.open = true;
+        open += 1;
+        if (dt.is_enum) {
+            for (dt.variants) |v| for (v.fields) |fd| try pushUnresolved(arena, cache, dt.module, fd.signature, &stack);
+        } else for (dt.fields) |fd| try pushUnresolved(arena, cache, dt.module, fd.signature, &stack);
+    }
+}
+
+fn pushUnresolved(arena: Allocator, cache: anytype, m: *Module, tok: ff.Token, stack: anytype) @TypeOf(cache).Fault!void {
+    for (tok) |n| if (n.tag == .Datatype or n.tag == .DatatypeInstantiation) {
+        const d = try m.datatype(n.idx);
+        if (!cache.contains(d)) try stack.append(arena, .{ .dt = d, .open = false });
+    };
+}
+
+/// The keys of a VM's size formula cache, for a VM this executor has no session for (the
+/// loading and the writeout VM). Only kept when `linksOverFormulaCapacity`.
+pub const FormulaKeys = struct {
+    map: std.AutoHashMapUnmanaged(*const Datatype, void) = .empty,
+
+    const Cache = struct {
+        k: *FormulaKeys,
+        arena: Allocator,
+        const Fault = loader.LoadError || error{Full};
+        fn contains(c: Cache, d: *const Datatype) bool {
+            return c.k.map.contains(d);
+        }
+        fn count(c: Cache) usize {
+            return c.k.map.count();
+        }
+        fn close(c: Cache, d: *const Datatype) Fault!void {
+            try c.k.map.put(c.arena, d, {});
+        }
+    };
+
+    /// `type_size_of`: resolves every datatype of `t`.
+    pub fn add(k: *FormulaKeys, arena: Allocator, t: *const Type) (loader.LoadError || error{Full})!void {
+        switch (t.*) {
+            .vector, .ref, .mut_ref => |e| try k.add(arena, e),
+            .datatype => |d| {
+                for (d.args) |a| try k.add(arena, a);
+                try resolveFormulas(arena, Cache{ .k = k, .arena = arena }, d.dt);
+            },
+            else => {},
+        }
+    }
+};
+
 /// Calls resolve across packages through the root package's linkage.
 pub const LinkCtx = struct {
     rt: *loader.Runtime,
@@ -102,6 +189,8 @@ pub const LinkCtx = struct {
     /// call site costs one compare instead of a hash lookup. Entries are only ever filled from
     /// `ext`, so they are as valid as it is.
     ic: ?*[IC_SIZE]IcEntry = null,
+    /// `overFormulaCapacity`, once known.
+    over_formulas: ?bool = null,
 
     const Key = struct { m: *const Module, h: u16 };
     const IC_SIZE = 64;
@@ -118,6 +207,11 @@ pub const LinkCtx = struct {
         c.ext.deinit(c.rt.gpa);
         if (c.ic) |t| c.rt.gpa.destroy(t);
         c.ic = null;
+    }
+
+    pub fn overFormulaCapacity(c: *LinkCtx) bool {
+        if (c.over_formulas == null) c.over_formulas = linksOverFormulaCapacity(c.rt, c.root.linkage);
+        return c.over_formulas.?;
     }
 
     pub fn resolve(c: *LinkCtx, m: *Module, fh: u16) loader.LoadError!*Function {
@@ -807,6 +901,9 @@ pub const Session = struct {
             if (f.ty_nodes.len == 0) return;
             return s.checkSubstLegacy(tok, f);
         }
+        // execution version 5: the vector instructions only read the element's specialization
+        // (`vector_spec`); VecPack checks the type with `checkTerm`
+        if (s.cfg.rules.size_formulae) return;
         if (tok.len == 1 and f.ty_nodes.len == 0) return;
         if (substNodes(tok, f.ty_nodes) > MAX_TYPE_INSTANTIATION_NODES) return s.fail(.VM_MAX_TYPE_NODES_REACHED, null);
     }
@@ -827,6 +924,7 @@ pub const Session = struct {
 
     /// `instantiate_datatype_common`: 1 + template nodes + frame type argument nodes, then subst.
     fn checkDatatypeInst(s: *Session, params: []const ff.Token, f: *const Frame) Fail!void {
+        if (s.cfg.rules.size_formulae) return s.checkDatatypeTerms(params, f);
         var sum: u64 = 1 +| f.ty_nodes_sum;
         for (params) |t| sum +|= t.len;
         if (sum > MAX_TYPE_INSTANTIATION_NODES) return s.fail(s.nodesStatus(), null);
@@ -840,6 +938,7 @@ pub const Session = struct {
     /// `instantiate_generic_function`: subst every argument, then 1 + caller type argument nodes
     /// + instantiated argument nodes.
     fn checkCallInst(s: *Session, sig: []const ff.Token, f: *const Frame) Fail!void {
+        if (s.cfg.rules.size_formulae) return s.checkCallTerms(sig, f);
         var sum: u64 = 1 +| f.ty_nodes_sum;
         const legacy = s.cfg.rules.legacyVm();
         for (sig) |t| {
@@ -858,9 +957,77 @@ pub const Session = struct {
         return n;
     }
 
+    // ---- size formulae (execution version 5, `Rules.size_formulae`) ---------------------------
+    //
+    // A term's `type_size` is its own nodes with every type parameter replaced by the argument's
+    // nodes (a parameter is not a node of its own). `type_depth` never exceeds `type_size` and its
+    // limit (256) is twice the node limit, so the only syntactic error is
+    // VM_MAX_TYPE_NODES_REACHED. The charge comes after the syntactic checks and before the
+    // value depth is solved.
+
+    /// `ArenaTypeSizeFormula::solve_type_size` of signature token `tok` under the frame.
+    fn termNodes(tok: ff.Token, ty_nodes: []const u64) u64 {
+        return substNodes(tok, ty_nodes) - typeParamCount(tok);
+    }
+
+    /// `realized_type_size_and_depth`: the term's nodes, checked.
+    fn checkTerm(s: *Session, tok: ff.Token, f: *const Frame) Fail!u64 {
+        const n = termNodes(tok, f.ty_nodes);
+        if (n > MAX_TYPE_INSTANTIATION_NODES) return s.fail(.VM_MAX_TYPE_NODES_REACHED, null);
+        return n;
+    }
+
+    /// `charge_type_instantiation(nodes.saturating_sub(threshold))`.
+    fn chargeTypeInstantiation(s: *Session, nodes: u64) Fail!void {
+        const threshold = s.cfg.rules.type_instantiation_charge_threshold orelse return;
+        s.meter.chargeTypeInstantiation(nodes -| threshold) catch return s.chargeFail();
+    }
+
+    /// `instantiate_generic_function` up to the construction: the caller's and the callee's type
+    /// argument nodes plus one within the limit, then the charge for the callee's.
+    fn checkCallTerms(s: *Session, sig: []const ff.Token, f: *const Frame) Fail!void {
+        var callee: u64 = 0;
+        for (sig) |t| callee += try s.checkTerm(t, f);
+        if (1 +| f.ty_nodes_sum +| callee > MAX_TYPE_INSTANTIATION_NODES) return s.fail(.VM_MAX_TYPE_NODES_REACHED, null);
+        try s.chargeTypeInstantiation(callee);
+    }
+
+    /// `charge_datatype_arguments` and the syntactic half of `check_instantiation`.
+    fn checkDatatypeTerms(s: *Session, params: []const ff.Token, f: *const Frame) Fail!void {
+        var nodes: u64 = 0;
+        for (params) |t| nodes += try s.checkTerm(t, f);
+        if (1 + nodes > MAX_TYPE_INSTANTIATION_NODES) return s.fail(.VM_MAX_TYPE_NODES_REACHED, null);
+        try s.chargeTypeInstantiation(nodes);
+    }
+
+    /// `value_depth_of`: the depth of a value of `ty`, through datatype fields.
+    fn valueDepth(s: *Session, ty: *const Type) (Fail || Error)!u64 {
+        switch (ty.*) {
+            .vector, .ref, .mut_ref => |t| return try s.valueDepth(t) +| 1,
+            .datatype => |d| {
+                var buf: [8]u64 = undefined;
+                const depths = if (d.args.len <= buf.len) buf[0..d.args.len] else try s.lifo.alloc(u64, d.args.len);
+                for (d.args, depths) |a, *o| o.* = try s.valueDepth(a);
+                const f = try s.formula(d.dt);
+                return f.solve(depths) orelse s.fail(.UNKNOWN_INVARIANT_VIOLATION_ERROR, null);
+            },
+            .param => return s.fail(.UNKNOWN_INVARIANT_VIOLATION_ERROR, null),
+            else => return 1,
+        }
+    }
+
+    /// `check_value_depth` of a value `wrap` levels above one of type `ty`.
+    fn checkValueDepth(s: *Session, ty: *const Type, wrap: u64) (Fail || Error)!void {
+        const max = s.cfg.max_value_depth orelse return;
+        const mk = s.lifo.mark();
+        defer s.lifo.reset(mk);
+        if (try s.valueDepth(ty) +| wrap > max) return s.fail(.VM_MAX_VALUE_DEPTH_REACHED, null);
+    }
+
     // ---- depth checks (check_depth_of_type) -----------------------------------------------
 
     fn checkDepth(s: *Session, ty: *const Type) (Fail || Error)!void {
+        if (s.cfg.rules.size_formulae) return s.checkValueDepth(ty, 0);
         const max = s.cfg.max_value_depth orelse return;
         const mk = s.lifo.mark();
         defer s.lifo.reset(mk);
@@ -893,9 +1060,51 @@ pub const Session = struct {
 
     fn formula(s: *Session, dt: *Datatype) (Fail || Error)!Formula {
         var ts = TypeSize{ .max_depth = s.cfg.max_value_depth orelse 128, .max_nodes = s.cfg.max_type_nodes };
-        // exec-history-vm: the v0..v3 depth formulas have no type-size limits.
-        if (s.cfg.rules.legacyVm()) ts = .{ .max_depth = std.math.maxInt(u64), .max_nodes = std.math.maxInt(u64) };
+        // exec-history-vm: the v0..v3 depth formulas have no type-size limits, nor have the size
+        // formulae of execution version 5.
+        if (s.cfg.rules.legacyVm() or s.cfg.rules.size_formulae) ts = .{ .max_depth = std.math.maxInt(u64), .max_nodes = std.math.maxInt(u64) };
+        if (s.depth_cache.get(dt)) |f| return f;
+        // execution version 5: no limit bounds how deep datatypes nest, so the ones `dt` holds
+        // are resolved before it
+        if (s.cfg.rules.size_formulae) resolveFormulas(s.arena, Formulas{ .s = s }, dt) catch |e| switch (e) {
+            error.Full => return s.fail(.UNKNOWN_INVARIANT_VIOLATION_ERROR, null),
+            else => |x| return x,
+        };
         return s.formulaDt(dt, &ts);
+    }
+
+    /// The session's formulae as `resolveFormulas` fills them.
+    const Formulas = struct {
+        s: *Session,
+        const Fault = Fail || Error || error{Full};
+        fn contains(c: Formulas, d: *const Datatype) bool {
+            return c.s.depth_cache.contains(d);
+        }
+        fn count(c: Formulas) usize {
+            return c.s.depth_cache.count();
+        }
+        fn close(c: Formulas, d: *Datatype) Fault!void {
+            var ts = TypeSize{ .max_depth = std.math.maxInt(u64), .max_nodes = std.math.maxInt(u64) };
+            _ = try c.s.formulaDt(d, &ts);
+        }
+    };
+
+    /// `TypeArguments::new`: the size of every type argument, for its one effect the interpreter
+    /// does not have otherwise: the datatypes that enter the formula cache.
+    fn resolveTypeArgs(s: *Session, ty_args: []const *const Type) (Fail || Error)!void {
+        if (!s.cfg.rules.size_formulae or !s.link.overFormulaCapacity()) return;
+        for (ty_args) |t| try s.resolveType(t);
+    }
+
+    fn resolveType(s: *Session, t: *const Type) (Fail || Error)!void {
+        switch (t.*) {
+            .vector, .ref, .mut_ref => |e| try s.resolveType(e),
+            .datatype => |d| {
+                for (d.args) |a| try s.resolveType(a);
+                _ = try s.formula(d.dt);
+            },
+            else => {},
+        }
     }
 
     fn formulaDt(s: *Session, dt: *Datatype, ts: *TypeSize) (Fail || Error)!Formula {
@@ -992,6 +1201,11 @@ pub const Session = struct {
     /// Runs `func` with `args` as its first locals (`execute_function_bypass_visibility`).
     /// Return values are the operand stack at the end.
     pub fn run(s: *Session, func: *const Function, ty_args: []const *const Type, args: []const Value) Error!Outcome {
+        s.resolveTypeArgs(ty_args) catch |e| switch (e) {
+            error.Vm => return .{ .err = .{ .major = s.pending.major, .module = func.module } },
+            error.Tainted => unreachable,
+            else => |x| return x,
+        };
         if (func.is_native) return s.runNative(func, ty_args, args);
         if (args.len != func.params.len) return .{ .err = .{ .major = .NUMBER_OF_ARGUMENTS_MISMATCH, .module = func.module } };
         if (s.tracer) |t| try t.enterInitialFrame(s, func, ty_args, args);
@@ -1216,14 +1430,23 @@ pub const Session = struct {
                     var targs = f.ty_args;
                     var nodes: ?[]const u64 = f.ty_nodes;
                     const mk = s.lifo.mark();
-                    if (!passesTypeArgsOn(sig, f)) {
+                    if (passesTypeArgsOn(sig, f)) {
+                        s.chargeTypeInstantiation(f.ty_nodes_sum) catch return s.chargeErrAt(f, pc);
+                        lim = meter.limits();
+                    } else {
                         s.checkCallInst(sig, f) catch {
                             f.pc = pc;
                             s.atFrame(f);
                             s.raw_err = s.cfg.rules.legacyVm(); // exec-history-vm: no core-dump remap
                             return error.Vm;
                         };
+                        lim = meter.limits();
                         targs = try s.callTypeArgs(f, code[pc].idx, sig);
+                        s.resolveTypeArgs(targs) catch |e| {
+                            f.pc = pc;
+                            if (e == error.Vm) s.atFrame(f);
+                            return e;
+                        };
                         nodes = null;
                     }
                     const target = try s.link.resolve(m, fi.handle);
@@ -1878,6 +2101,7 @@ pub const Session = struct {
 
     /// `checkSubst` as a test with no error to report: true when it would pass.
     inline fn substOk(s: *const Session, tok: ff.Token, f: *const Frame) bool {
+        if (s.cfg.rules.size_formulae) return true;
         const legacy = s.cfg.rules.legacyVm();
         if (f.ty_nodes.len == 0) return legacy or tok.len <= MAX_TYPE_INSTANTIATION_NODES;
         if (legacy) return tok[0].tag != .DatatypeInstantiation or f.ty_nodes_sum +| tok.len <= MAX_TYPE_INSTANTIATION_NODES;
@@ -1976,6 +2200,10 @@ pub const Session = struct {
                 };
                 const mk = s.lifo.mark();
                 const targs = try s.callTypeArgs(f, ins.idx, sig);
+                s.resolveTypeArgs(targs) catch |e| {
+                    if (e == error.Vm) s.atFrame(f);
+                    return e;
+                };
                 const target = try s.link.resolve(f.func.module, fi.handle);
                 try s.callFunction(traced, f, target, targs, mk);
                 return false;
@@ -2644,11 +2872,13 @@ pub const Session = struct {
             .Nop => meter.chargeSimple(.Nop) catch return s.chargeFail(),
             .VecPack => {
                 const n: usize = @intCast(ins.imm);
-                try s.checkSubst(m.cm.signatures[ins.idx][0], f);
+                // `check_vector_element`: the vector around the element counts for the depth
+                const formulae = s.cfg.rules.size_formulae;
+                if (formulae) try s.chargeTypeInstantiation(try s.checkTerm(m.cm.signatures[ins.idx][0], f)) else try s.checkSubst(m.cm.signatures[ins.idx][0], f);
                 const mk = s.lifo.mark();
                 defer s.lifo.reset(mk);
                 const ty = try s.vecElemType(f, ins.idx);
-                try s.checkDepth(ty);
+                if (formulae) try s.checkValueDepth(ty, 1) else try s.checkDepth(ty);
                 meter.chargeVecPack(n) catch return s.chargeFail();
                 const elems = try s.popN(n);
                 const k = ty.vecKind();
@@ -2859,7 +3089,11 @@ test "substOk is checkSubst without the error" {
     s.meter = &meter;
     var round: usize = 0;
     while (round < 20_000) : (round += 1) {
-        s.cfg = .{ .vector_len_max = 1, .max_value_depth = null, .max_type_nodes = 1, .ld_const_abstract_size = false, .rules = .{ .execution_version = if (rnd.boolean()) 4 else 3 } };
+        s.cfg = .{ .vector_len_max = 1, .max_value_depth = null, .max_type_nodes = 1, .ld_const_abstract_size = false, .rules = switch (rnd.uintLessThan(u8, 3)) {
+            0 => .{ .execution_version = 3 },
+            1 => .{ .execution_version = 4 },
+            else => .{ .execution_version = 5, .size_formulae = true },
+        } };
         const len = if (rnd.uintLessThan(u8, 6) == 0) 120 + rnd.uintLessThan(usize, 20) else 1 + rnd.uintLessThan(usize, 6);
         const tok = try a.alloc(ff.Node, len);
         for (tok) |*n| n.* = switch (rnd.uintLessThan(u8, 4)) {
@@ -2880,6 +3114,67 @@ test "substOk is checkSubst without the error" {
         try std.testing.expectEqual(want, s.substOk(tok, &f));
         if (round % 512 == 0) _ = arena_state.reset(.retain_capacity);
     }
+}
+
+// Datatypes that each hold the one before: the numbers of `zui-truth-move-vm` (nest.rs) are
+// vec_126 the last `vector<S>` within the value depth, 16,384 the last type argument accepted.
+test "size formulae: datatypes nested deeper than the stack, and the capacity of the cache" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var rt = loader.Runtime.init(gpa, .{});
+    defer rt.deinit();
+    const n = SIZE_FORMULA_CACHE_CAPACITY + 1;
+    const me: loader.Address = @splat(0xa7);
+    var pkg: loader.Package = .{ .rt = &rt, .version_id = me, .original_id = me, .version = 1, .linkage = &.{.{ me, me }}, .type_origins = &.{}, .modules = &.{}, .n_datatypes = n };
+    try rt.by_version.put(gpa, me, &pkg);
+    var m: Module = undefined;
+    m.structs = try a.alloc(Datatype, n);
+    m.dt_handles = try a.alloc(?*Datatype, n);
+    for (m.structs, m.dt_handles, 0..) |*d, *h, i| {
+        const tok = try a.dupe(ff.Node, &.{if (i == 0) .{ .tag = .U64 } else .{ .tag = .Datatype, .idx = @intCast(i - 1) }});
+        d.* = .{ .module = &m, .name = "S", .def_idx = @intCast(i), .is_enum = false, .n_type_params = 0, .defining_id = me, .fields = try a.dupe(ff.FieldDefinition, &.{.{ .name = 0, .signature = tok }}) };
+        h.* = d;
+    }
+    const T = struct {
+        fn run(al: Allocator, r: *loader.Runtime, p: *loader.Package, ds: []Datatype, out: *anyerror!void) void {
+            out.* = check(al, r, p, ds);
+        }
+        fn check(al: Allocator, r: *loader.Runtime, p: *loader.Package, ds: []Datatype) !void {
+            var lc = LinkCtx.init(r, p);
+            try std.testing.expect(lc.overFormulaCapacity());
+            var meter = gas.Meter.unmetered();
+            const cfg = try ExecConfig.fromProtocol(try protocol.get(147, .mainnet));
+            const last: Type = .{ .datatype = .{ .dt = &ds[ds.len - 1], .args = &.{} } };
+            const fits: Type = .{ .datatype = .{ .dt = &ds[ds.len - 2], .args = &.{} } };
+
+            var s = try Session.init(al, &lc, &meter, cfg);
+            try s.checkValueDepth(&.{ .datatype = .{ .dt = &ds[125], .args = &.{} } }, 1);
+            try std.testing.expectError(error.Vm, s.checkValueDepth(&.{ .datatype = .{ .dt = &ds[126], .args = &.{} } }, 1));
+            try std.testing.expectEqual(StatusCode.VM_MAX_VALUE_DEPTH_REACHED, s.pending.major);
+            try s.resolveTypeArgs(&.{&fits});
+            try std.testing.expectEqual(@as(u64, SIZE_FORMULA_CACHE_CAPACITY + 1), (try s.formula(fits.datatype.dt)).constant);
+            // the cache is full: the next datatype is an invariant violation, what it has is not
+            try std.testing.expectError(error.Vm, s.resolveTypeArgs(&.{&last}));
+            try std.testing.expectEqual(StatusCode.UNKNOWN_INVARIANT_VIOLATION_ERROR, s.pending.major);
+            try s.resolveTypeArgs(&.{&fits});
+
+            var k: FormulaKeys = .{};
+            try k.add(al, &.{ .vector = &fits });
+            try std.testing.expectError(error.Full, k.add(al, &last));
+            // a datatype that holds itself (no package that loads has one) ends as well
+            ds[0].fields = ds[1].fields;
+            k = .{};
+            try std.testing.expectError(error.Full, k.add(al, &fits));
+        }
+    };
+    var res: anyerror!void = {};
+    // Linux takes the thread-local data (768 KiB in the test binary) out of this; what is left is
+    // under 100 bytes a level, which no recursion over the datatypes fits in.
+    const th = try std.Thread.spawn(.{ .stack_size = 1536 << 10 }, T.run, .{ a, &rt, &pkg, m.structs, &res });
+    th.join();
+    try res;
 }
 
 test "Lifo.locals gives what alloc gives: same region, same offsets, same backing requests" {

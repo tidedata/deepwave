@@ -13,6 +13,8 @@ const versions = @import("../versions/root.zig");
 const pkgs = @import("pkgs.zig");
 const deny = @import("deny.zig");
 const compat = @import("compat.zig");
+const regulation = @import("regulation.zig");
+const freeze_list = @import("../freeze_list.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = move_vm.Value;
@@ -55,6 +57,8 @@ pub const Results = struct {
     gas_id: [32]u8 = @splat(0),
     /// Published packages (`package_store.to_new_packages`), in publication order.
     packages: []const NewPackage = &.{},
+    /// Balance tracking for the coin regulation checks (`Run.regulated`), else null.
+    regulation: ?regulation.Tracking = null,
     /// `Run.track`: one entry per executed command (`Mode::finish_command`), else null.
     command_results: ?[]const CommandResult = null,
 };
@@ -119,6 +123,8 @@ pub const Run = struct {
     link: *move_vm.LinkCtx,
     budget: u64,
     sender: [32]u8,
+    /// The transaction's lamport version.
+    lamport: u64 = 0,
     /// The smashed gas coin, or for address-balance payment the payer (`ephemeral`: the coin is
     /// created by Context::new with the budget as its value).
     /// `amount`: the ephemeral coin's value (`GasPayment::amount`, the total smashed).
@@ -152,6 +158,13 @@ pub const Run = struct {
     tracked: std.ArrayList(CommandResult) = .empty,
     /// `Inputs.timings`: per-command durations (`commandsTimed`).
     timings: ?*Timings = null,
+    /// `enable_coin_regulation` in a mode that tracks balances (`Mode::TRACK_BALANCES`: all but
+    /// DevInspect<true>).
+    regulated: bool = false,
+    /// `Context::seize_auths`, `seized_coins` and `address_balance_seizes`.
+    seize_auths: freeze_list.SeizeAuths = .{},
+    seized_coins: []const [32]u8 = &.{},
+    seizes: []const regulation.Seize = &.{},
 
     fn heap(r: *Run) vm_value.Heap {
         return r.sess.heap;
@@ -201,6 +214,7 @@ pub const Run = struct {
                 const v = if (r.p.skip_checks) try r.arbitraryPure(pl.ty, &rd) else move_vm.types.deserialize(r.heap(), pl.ty, &rd, 0) catch return r.diag().unsupported("pure value does not deserialize");
                 try r.charge(move_vm.Meter.chargeCopyLoc, .{r.sizeOf(v)});
                 try r.charge(move_vm.Meter.chargeStoreLoc, .{});
+                if (r.p.skip_checks and typing.linksFirst(r.p.cfg)) try r.recordSyntheticUids(pl.ty, v);
                 s.* = v;
             },
             .receiving => |i| {
@@ -248,6 +262,20 @@ pub const Run = struct {
         };
         if (rd.pos != rd.bytes.len) return r.diag().failWith(.InvariantViolation, null);
         return v;
+    }
+
+    /// `record_synthetic_uids_for_arbitrary_values` (execution version 5, DevInspect<true>): the
+    /// dynamic fields of every UID inside a pure value are read at the version before the
+    /// transaction's, unless the UID already has a root version.
+    fn recordSyntheticUids(r: *Run, ty: Ty, v: Value) Error!void {
+        const lim = vm_host.Limits.of(r.sess.cfg);
+        const hit: ?natives.abi.TyArg = if (r.host.ty_cache) |tc| try tc.get(ty, lim) else null;
+        // the runtime layout, under the same limits, was checked when the value was built
+        const al = (if (hit) |h| h.annotated else try vm_host.annotatedLimited(r.arena, ty, lim)) orelse return r.diag().unsupported("checks disabled: pure value layout over the limits");
+        for (try allUidsOf(r.arena, v, al)) |uid| {
+            const gop = try r.host.rt.root_version.getOrPut(r.arena, uid);
+            if (!gop.found_existing) gop.value_ptr.* = r.lamport - 1;
+        }
     }
 
     /// `Host.ill_typed` (DevInspect<true> only): a native returned a value that is not of its
@@ -302,7 +330,8 @@ pub const Run = struct {
         // the runtime's type-argument cache: the tag and the layout to walk (no field types)
         const hit: ?natives.abi.TyArg = if (r.host.ty_cache) |tc| try tc.get(ty, vm_host.Limits.of(r.sess.cfg)) else null;
         const tag = if (hit) |h| h.tag else try vm_host.typeTag(r.arena, ty, .defining);
-        const lv = if (hit) |h| try vm_host.toLayoutL(r.arena, h.traversal().?, v) else try vm_host.toLayout(r.arena, ty, v);
+        const lay: ?*const natives.abi.Layout = if (hit) |h| h.layout else null;
+        const lv = if (lay) |l| try vm_host.toLayoutL(r.arena, l, v) else try vm_host.toLayout(r.arena, ty, v);
         switch (try r.host.rt.transfer(r.arena, r.p.cfg, owner, tag, lv, end)) {
             .ok => {},
             .err => |e| return r.diag().failWith(convertStatus(r, e.status, e.sub, null), null),
@@ -336,20 +365,25 @@ fn moveLocation(r: *Run, m: *const move_vm.loader.Module, fdef: u16, pc: u16, re
             break;
         };
     }
-    // the name comes from the linked version of the module
-    var name: ?[]const u8 = null;
-    for (r.p.unified) |l| if (std.mem.eql(u8, &l[0], &m.pkg.original_id)) {
-        if (r.p.linker.cache.rt.package(&l[1])) |vp| if (vp.module(m.name)) |vm| {
-            if (fdef < vm.cm.function_defs.len) name = vm.cm.identifiers[vm.cm.function_handles[vm.cm.function_defs[fdef].function].name];
-        };
-        break;
-    };
+    const name = functionName(r, &m.pkg.original_id, m.name, fdef);
     return .{
         .module = .{ .address = .{ .@"0" = addr }, .name = .{ .@"0" = m.name } },
         .function = fdef,
         .instruction = pc,
         .function_name = if (name) |n| .{ .@"0" = n } else null,
     };
+}
+
+/// `convert_vm_error`'s function name: it comes from the linked version of the module, found by
+/// the package's original id (no other id has a name).
+fn functionName(r: *Run, original_id: *const [32]u8, module: []const u8, fdef: u16) ?[]const u8 {
+    for (r.p.unified) |l| if (std.mem.eql(u8, &l[0], original_id)) {
+        const vp = r.p.linker.cache.rt.package(&l[1]) orelse return null;
+        const cm = &(vp.module(module) orelse return null).cm;
+        if (fdef >= cm.function_defs.len) return null;
+        return cm.identifiers[cm.function_handles[cm.function_defs[fdef].function].name];
+    };
+    return null;
 }
 
 pub fn vmError(r: *Run, e: move_vm.VmError) types.ExecutionErrorKind {
@@ -361,10 +395,12 @@ pub fn vmError(r: *Run, e: move_vm.VmError) types.ExecutionErrorKind {
 /// `Context::new`: object inputs (in order), then the gas coin, then the budget held back.
 pub fn init(r: *Run) Error!void {
     const p = r.p;
+    if (r.regulated) r.host.rt.before = .{};
     for (p.objects.items, 0..) |*o, i| {
         const v = try loadObject(r, o.ty, o.view.contents(), o.id, o.view.version, o.owner);
         r.objs[i] = v;
     }
+    if (p.cfg.feature_flags.enable_coin_regulation) try initSeizes(r);
     // load_withdrawal_arg: Withdrawal { owner, limit }, or AllowanceWithdrawal { allowance: ID,
     // is_sponsor: false, inner: Withdrawal }
     r.wds = try r.arena.alloc(Value, p.withdrawals.items.len);
@@ -403,6 +439,52 @@ pub fn init(r: *Run) Error!void {
     r.tx_ctx = try r.heap().pack(.struct_, 0, &.{ try r.heap().address(@splat(0)), Value.container(hash), Value.u64_(0), Value.u64_(0), Value.u64_(0) });
 }
 
+/// The sender's usable SeizeAuth inputs (`sender_seize_auths`), the coin inputs it seizes with
+/// them (`seized_coins`) and the reservation of each seize withdrawal (`address_balance_seizes`).
+fn initSeizes(r: *Run) Error!void {
+    const p = r.p;
+    for (p.objects.items) |*o| {
+        if (typing.isDt(o.ty, 2, "coin_regulation", "SeizeAuth"))
+            try freeze_list.addSenderSeizeAuth(r.arena, &r.seize_auths, &r.sender, r.host.tx.epoch, o.raw);
+    }
+    if (r.seize_auths.entries.items.len > 0) {
+        var coins: std.ArrayList([32]u8) = .empty;
+        for (p.objects.items) |*o| {
+            if (freeze_list.seizedCoinAddress(r.arena, &r.seize_auths, &r.sender, o.raw) != null) try coins.append(r.arena, o.id);
+        }
+        r.seized_coins = coins.items;
+    }
+    var n_seizes: usize = 0;
+    for (p.withdrawals.items) |*w| if (w.seize) {
+        n_seizes += 1;
+    };
+    if (n_seizes == 0) return;
+    // a seizing transaction declares no other withdrawal, and each seize has the SeizeAuth for
+    // its address and type, as checked at signing
+    if (n_seizes != p.withdrawals.items.len) return r.diag().failWith(.InvariantViolation, null);
+    const seizes = try r.arena.alloc(regulation.Seize, n_seizes);
+    for (p.withdrawals.items, seizes, 0..) |*w, *s, i| {
+        const coin_type = try withdrawnCoin(r, w.ty);
+        if (!r.seize_auths.has(&w.owner, coin_type)) return r.diag().failWith(.InvariantViolation, null);
+        for (seizes[0..i]) |*x| if (std.mem.eql(u8, &x.address, &w.owner)) return r.diag().failWith(.InvariantViolation, null);
+        s.* = .{ .address = w.owner, .amount = std.math.cast(u128, w.amount) orelse return r.diag().failWith(.InvariantViolation, null) };
+    }
+    r.seizes = seizes;
+}
+
+/// The `T` of a `Withdrawal<Balance<T>>` or `AllowanceWithdrawal<Balance<T>>` input type
+/// (`withdrawal_funds_type`, `Balance::maybe_get_balance_type_param`).
+fn withdrawnCoin(r: *Run, ty: Ty) Error!*const types.TypeTag {
+    const tag = try vm_host.typeTag(r.arena, ty, .defining);
+    if (tag.* != .@"struct" or tag.@"struct".type_args.len != 1) return r.diag().unsupported("withdrawal input type");
+    return freeze_list.balanceTypeParam(&tag.@"struct".type_args[0]) orelse r.diag().unsupported("withdrawal funds type");
+}
+
+fn isSeized(r: *const Run, id: *const [32]u8) bool {
+    for (r.seized_coins) |*s| if (std.mem.eql(u8, s, id)) return true;
+    return false;
+}
+
 fn loadObject(r: *Run, ty: Ty, contents: []const u8, id: [32]u8, version: u64, owner: types.Owner) Error!Value {
     const lim = vm_host.Limits.of(r.sess.cfg);
     // Layouts from the runtime's type-argument cache when there is one (same functions, kept).
@@ -417,6 +499,10 @@ fn loadObject(r: *Run, ty: Ty, contents: []const u8, id: [32]u8, version: u64, o
     };
     if (rd.pos != contents.len) return r.diag().unsupported("object contents do not decode");
     const uids = try allUidsOf(r.arena, v, al);
+    if (r.host.rt.before) |*b| {
+        try b.uids.appendSlice(r.arena, uids);
+        if (objrt.containsBalance(al)) try collectBalances(r.arena, v, al, b);
+    }
     try r.host.rt.addInput(r.arena, .{ .id = id, .version = version, .owner = try objrt.Owner.fromTypes(r.arena, &owner), .contained_uids = uids });
     try r.charge(move_vm.Meter.chargeCopyLoc, .{r.sizeOf(v)});
     try r.charge(move_vm.Meter.chargeStoreLoc, .{});
@@ -466,6 +552,27 @@ fn collectUids(arena: Allocator, v: Value, l: *const objrt.ALayout, in_uid: bool
             const c = v.cont();
             for (en.variants) |*vr| if (vr.key.tag == c.tag) {
                 for (c.values(), vr.fields) |f, *fl| try collectUids(arena, f, &fl.layout, in_uid, out);
+                break;
+            };
+        },
+        else => {},
+    }
+}
+
+/// objrt.BalancesBefore.walk over a VM value.
+fn collectBalances(arena: Allocator, v: Value, l: *const objrt.ALayout, out: *objrt.BalancesBefore) Allocator.Error!void {
+    switch (l.*) {
+        .vector => |el| {
+            const c = v.cont();
+            if (!c.kind.isPrimVec()) for (c.values()) |e| try collectBalances(arena, e, el, out);
+        },
+        .@"struct" => |st| if (objrt.balanceParam(st)) |t| {
+            if (v.cont().values()[0].a != 0) try out.addType(arena, t);
+        } else for (v.cont().values(), st.fields) |f, *fl| try collectBalances(arena, f, &fl.layout, out),
+        .@"enum" => |en| {
+            const c = v.cont();
+            for (en.variants) |*vr| if (vr.key.tag == c.tag) {
+                for (c.values(), vr.fields) |f, *fl| try collectBalances(arena, f, &fl.layout, out);
                 break;
             };
         },
@@ -721,19 +828,28 @@ fn trackedValue(r: *Run, v: Value, t: Ty, arg: ?types.Argument) Error!TrackedVal
 }
 
 fn takeEvents(r: *Run, call: *const typing.Call) Error!void {
-    return takeEventsAt(r, call.pkg.version_id, call.module);
+    return takeEventsAt(r, call.pkg.version_id, call.module, call.func.def_idx, call.func.code.len);
 }
 
-fn takeEventsAt(r: *Run, version_id: [32]u8, module: []const u8) Error!void {
+/// `take_user_events` of a call of `module`'s function `fdef` (`code_len` instructions).
+fn takeEventsAt(r: *Run, version_id: [32]u8, module: []const u8, fdef: u16, code_len: usize) Error!void {
     const evs = r.host.rt.events.items;
     if (evs.len == r.events_taken) return;
     const max = r.p.cfg.getOpt("max_num_event_emit") orelse std.math.maxInt(u64);
-    if (r.events.items.len + evs.len - r.events_taken > max) return r.diag().unsupported("event count over the limit");
+    if (evs.len > max) return r.diag().failWith(.{ .MovePrimitiveRuntimeError = .{ .@"0" = .{
+        .module = .{ .address = .{ .@"0" = version_id }, .name = .{ .@"0" = module } },
+        .function = fdef,
+        .instruction = @intCast(code_len),
+        .function_name = if (functionName(r, &version_id, module, fdef)) |n| .{ .@"0" = n } else null,
+    } } }, null);
     for (evs[r.events_taken..]) |e| {
         const st = switch (e.ty.*) {
             .@"struct" => |s| s,
             else => return r.diag().unsupported("event type"),
         };
+        // `runtime_type_layout` in the VM of the call: the type's defining packages are not loaded
+        if (versions.executionVersion(r.p.cfg) >= 4 and !e.layout_fits)
+            return r.diag().failWith(.{ .MovePrimitiveRuntimeError = .{ .@"0" = null } }, null);
         try r.events.append(r.arena, .{
             .package_id = .{ .@"0" = .{ .@"0" = version_id } },
             .transaction_module = .{ .@"0" = module },
@@ -743,6 +859,14 @@ fn takeEventsAt(r: *Run, version_id: [32]u8, module: []const u8) Error!void {
         });
     }
     r.events_taken = evs.len;
+    r.host.rt.events_taken = evs.len;
+}
+
+/// `check_layout_limits` of a type.
+fn layoutFits(r: *Run, ty: Ty) Error!bool {
+    const lim = vm_host.Limits.of(r.sess.cfg);
+    const hit: ?natives.abi.TyArg = if (r.host.ty_cache) |tc| try tc.get(ty, lim) else null;
+    return (if (hit) |h| h.layout else try vm_host.layoutLimited(r.arena, ty, lim)) != null;
 }
 
 fn isFw(a: *const [32]u8, b: u8) bool {
@@ -779,7 +903,8 @@ pub fn finish(r: *Run) Error!Results {
             try r.transfer(try objrt.Owner.fromTypes(arena, &o.owner), o.ty, v, true);
         } else switch (o.owner) {
             .Shared => try by_value_shared.append(arena, o.id),
-            .ConsensusAddressOwner => |co| if (!std.mem.eql(u8, &co.owner.@"0", &r.sender)) return r.diag().failWith(.SharedObjectOperationNotAllowed, null),
+            // the sender may use a seized coin, which it does not own
+            .ConsensusAddressOwner => |co| if (!std.mem.eql(u8, &co.owner.@"0", &r.sender) and !isSeized(r, &o.id)) return r.diag().failWith(.SharedObjectOperationNotAllowed, null),
             else => {},
         }
     }
@@ -858,21 +983,40 @@ pub fn finish(r: *Run) Error!Results {
     // writes many objects writes few types (coins, the fields of one table), so the type is
     // resolved once per run of writes of the same type instead of once per write: the last few
     // answers are kept, and a type not among them is resolved as before.
-    var stores: [4]struct { st: *const types.StructTag, has_store: bool } = undefined;
+    // `balances`: the type's layout when it can hold a `Balance<T>` and balances are tracked.
+    var stores: [4]struct { st: *const types.StructTag, has_store: bool, balances: ?*const objrt.ALayout } = undefined;
     var n_stores: usize = 0;
+    var writeout_formulas: move_vm.interp.FormulaKeys = .{};
+    var after: objrt.BalancesBefore = .{};
     for (writes, out) |w, *o| {
         const st = switch (w.ty.*) {
             .@"struct" => |s| s,
             else => return r.diag().unsupported("non-struct object type"),
         };
-        const has_store = for (stores[0..@min(n_stores, stores.len)]) |known| {
-            if (objrt.structEql(known.st, &w.ty.@"struct")) break known.has_store;
+        const known = for (stores[0..@min(n_stores, stores.len)]) |*k| {
+            if (objrt.structEql(k.st, &w.ty.@"struct")) break k;
         } else blk: {
-            const hs = typing.abilities(try typing.fromStruct(p, &st)).hasStore();
-            stores[n_stores % stores.len] = .{ .st = &w.ty.@"struct", .has_store = hs };
+            const ty = try typing.fromStruct(p, &st);
+            if (versions.executionVersion(p.cfg) >= 5) try typing.resolveFormulas(p, &writeout_formulas, &.{ty});
+            // load_type_and_layout_from_struct_for_writeout: `check_layout_limits`, with no
+            // location. exec-history: v3 builds the layout here too, under its own loader's
+            // count and status; a type over that limit is not modeled.
+            if (versions.executionVersion(p.cfg) >= 4) {
+                if (!try layoutFits(r, ty))
+                    return r.diag().failWith(.{ .MovePrimitiveRuntimeError = .{ .@"0" = null } }, null);
+            }
+            const k = &stores[n_stores % stores.len];
+            k.* = .{ .st = &w.ty.@"struct", .has_store = typing.abilities(ty).hasStore(), .balances = if (r.regulated) try balanceLayout(r, &st, ty) else null };
             n_stores += 1;
-            break :blk hs;
+            break :blk k;
         };
+        // add_written_balances
+        if (r.regulated) {
+            // (coins are read without a layout)
+            if (isCoinTag(&st)) |ct| {
+                if (w.value.@"struct"[1].@"struct"[0].u64 != 0) try after.addType(arena, ct);
+            } else if (known.balances) |al| try after.walk(arena, &w.value, al);
+        }
         const contents = try types.layout.encodeAlloc(arena, &w.value);
         if (max_size) |m| if (contents.len > m)
             return r.diag().failWith(.{ .MoveObjectTooBig = .{ .object_size = contents.len, .max_object_size = m } }, null);
@@ -888,7 +1032,7 @@ pub fn finish(r: *Run) Error!Results {
             .id = w.id,
             .owner = owner,
             .tag = st,
-            .has_public_transfer = has_store,
+            .has_public_transfer = known.has_store,
             .contents = contents,
             .old_version = if (loaded.get(w.id)) |l| l.version else 0,
         };
@@ -954,6 +1098,13 @@ pub fn finish(r: *Run) Error!Results {
 
     var modified: std.ArrayList([32]u8) = .empty;
     for (loaded.keys(), loaded.values()) |id, l| if (l.modified) try modified.append(arena, id);
+    const tracking = if (r.host.rt.before) |*before| try trackBalances(r, before, &after, .{
+        .writes = out,
+        .loaded = loaded.keys(),
+        .generated = res.generated,
+        .deleted = res.deleted,
+        .acc = acc.items,
+    }) else null;
     return .{
         .writes = out,
         .modified = modified.items,
@@ -969,8 +1120,70 @@ pub fn finish(r: *Run) Error!Results {
         .gas_send_to = r.gas_send_to,
         .gas_id = r.gas.id,
         .packages = r.packages.items,
+        .regulation = tracking,
         .command_results = if (r.track) r.tracked.items else null,
     };
+}
+
+/// The layout of a written type that can hold a `Balance<T>`, else null (coins too).
+fn balanceLayout(r: *Run, st: *const types.StructTag, ty: Ty) Error!?*const objrt.ALayout {
+    if (isCoinTag(st) != null) return null;
+    const lim = vm_host.Limits.of(r.sess.cfg);
+    const hit: ?natives.abi.TyArg = if (r.host.ty_cache) |tc| try tc.get(ty, lim) else null;
+    const al = (if (hit) |h| h.annotated else try vm_host.annotatedLimited(r.arena, ty, lim)) orelse return r.diag().unsupported("written object layout over the limits");
+    return if (objrt.containsBalance(al)) al else null;
+}
+
+/// `balance_tracking::finish` and the types `coin_regulation::check` takes from it.
+fn trackBalances(r: *Run, before: *const objrt.BalancesBefore, after: *const objrt.BalancesBefore, d: struct {
+    writes: []const Write,
+    /// The mutable inputs, loaded children and received objects.
+    loaded: []const [32]u8,
+    generated: []const [32]u8,
+    deleted: []const [32]u8,
+    acc: []const AccWrite,
+}) Error!regulation.Tracking {
+    const arena = r.arena;
+    const p = r.p;
+    // declared withdrawals are touched whether or not they are redeemed
+    const declared = try arena.alloc(types.TypeTag, p.withdrawals.items.len);
+    for (p.withdrawals.items, declared) |*w, *t| t.* = (try withdrawnCoin(r, w.ty)).*;
+    const touched = try regulation.touchedTypes(arena, &.{ before.types.items, after.types.items, try regulation.eventTypes(arena, d.acc), declared });
+    var out: regulation.Tracking = .{ .touched = touched, .seize_auths = r.seize_auths, .seizes = r.seizes };
+    if (touched.len == 0) return out;
+    var s: regulation.Addresses = .{};
+    try s.add(arena, r.sender);
+    if (p.sponsor) |sp| try s.add(arena, sp);
+    for (p.withdrawals.items) |*w| {
+        try s.add(arena, w.owner);
+        if (w.allowance) |id| try s.add(arena, id);
+    }
+    for (p.pt.inputs) |*in| switch (in.*) {
+        .Object => |*o| switch (o.*) {
+            .Receiving => |rf| try s.add(arena, rf[0].@"0".@"0"),
+            else => {},
+        },
+        else => {},
+    };
+    for (p.objects.items) |*o| {
+        try s.add(arena, o.id);
+        try s.addOwner(arena, &o.owner);
+    }
+    if (!r.gas.absent and !r.gas.ephemeral) {
+        try s.add(arena, r.gas.id);
+        try s.addOwner(arena, &r.gas.owner);
+    }
+    for (d.writes) |*w| {
+        try s.add(arena, w.id);
+        try s.addOwner(arena, &w.owner);
+    }
+    try s.addAll(arena, before.uids.items);
+    try s.addAll(arena, d.generated);
+    try s.addAll(arena, d.loaded);
+    try s.addAll(arena, d.deleted);
+    for (d.acc) |*e| try s.add(arena, e.addr);
+    out.addresses = try s.finish(arena, r.packages.items);
+    return out;
 }
 
 fn isZero(a: *const [32]u8) bool {
@@ -1310,6 +1523,8 @@ fn linkFailure(r: *Run, mods: []const ff.CompiledModule, vlink: []const [2][32]u
     }.lt);
     var ids: std.ArrayList([32]u8) = .empty;
     var loaded: std.ArrayList(*const move_vm.Package) = .empty;
+    const v5 = typing.linksFirst(r.p.cfg);
+    var dep_link: std.ArrayList([2][32]u8) = .empty;
     for (vlink) |l| {
         if (std.mem.eql(u8, &l[0], &original)) continue;
         const pkg = try r.p.linker.pkg(&l[1]);
@@ -1317,9 +1532,12 @@ fn linkFailure(r: *Run, mods: []const ff.CompiledModule, vlink: []const [2][32]u
         if (vp.refused != null) return r.diag().unsupported("dependency refused by the loader");
         try ids.append(arena, l[0]);
         try loaded.append(arena, vp);
+        if (v5) try dep_link.append(arena, l);
     }
+    // the dependencies link among themselves first, without the package
+    if (v5) if (try r.p.linker.verifyLinkage(dep_link.items)) |code| return code;
     const deps: Deps = .{ .original = original, .own = own, .ids = ids.items, .pkgs = loaded.items };
-    return move_format.verifier.dependencies.verifyPackage(arena, own, .{ .ctx = &deps, .find = Deps.find });
+    return move_format.verifier.dependencies.verifyPackage(arena, own, .{ .ctx = &deps, .find = Deps.find }, v5);
 }
 
 pub const Built = struct {
@@ -1356,13 +1574,22 @@ fn buildAndInit(r: *Run, pb: *const typing.Publish, mods: []ff.CompiledModule, b
     const cache = r.p.linker.cache;
     // init_selected_modules, in the payload's module order, under the package's own linkage
     if (run_init) {
-        const root = try pkgs.rootPackage(arena, cache.rt, vlink);
+        const own = if (typing.linksFirst(cfg)) try pkgs.ownVersion(arena, vlink, &b.original_id, &id) else vlink;
+        const root = try pkgs.rootPackage(arena, cache.rt, own);
         const lc = try arena.create(move_vm.LinkCtx);
         lc.* = move_vm.LinkCtx.init(cache.rt, root);
         try r.call_links.append(arena, lc);
         const saved = r.sess.link;
         r.sess.link = lc;
         defer r.sess.link = saved;
+        // the package's own VM, with its own size formulae
+        const saved_formulas = r.sess.depth_cache;
+        r.sess.depth_cache = .empty;
+        defer r.sess.depth_cache = saved_formulas;
+        // errors name modules through the package's linkage (`convert_linked_vm_error`)
+        const unified = r.p.unified;
+        r.p.unified = own;
+        defer r.p.unified = unified;
         for (mods, is_new) |*m, new| {
             if (!new) continue;
             const fd = for (m.function_defs) |fd| {
@@ -1383,7 +1610,7 @@ fn buildAndInit(r: *Run, pb: *const typing.Publish, mods: []ff.CompiledModule, b
                 .ok => |vals| if (vals.len != 0) return r.diag().unsupported("init returned values"),
                 .err => |e| return if (r.host.ill_typed) r.illTyped() else r.diag().failWith(vmError(r, e), null),
             }
-            try takeEventsAt(r, id, m.selfName());
+            try takeEventsAt(r, id, m.selfName(), @intCast(f.def_idx), f.code.len);
         }
     }
     try r.packages.append(arena, .{ .id = id, .version = b.version, .bytes = bp.bytes });

@@ -42,6 +42,9 @@ pub const AliasedAddress = struct {
     allowed_tx_digests: []const [32]u8,
 };
 
+/// One `AccountAddress` of a `BTreeSet<AccountAddress>` (1.86): serialized as 64 hex digits.
+pub const AccountAddr = struct { b: [32]u8 };
+
 /// `(String, u64)`: a type tag and its allowed amount.
 pub const GaslessToken = struct { []const u8, u64 };
 

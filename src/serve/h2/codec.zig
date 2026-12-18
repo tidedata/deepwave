@@ -1,6 +1,6 @@
 //! gRPC message compression and grpc-web text helpers.
 //!
-//! sui-node (tonic 0.14, `send_compressed(Zstd)` on every sui.rpc service but SubscriptionService)
+//! sui-node (tonic 0.14, `send_compressed(Zstd)` on every sui.rpc service)
 //! compresses a response with the first of `gzip` / `zstd` named in the client's
 //! `grpc-accept-encoding` (tonic only checks that some encoding is enabled, so `gzip` is answered
 //! too; `deflate` is not compiled in). Compressed requests are rejected (no `accept_compressed`).

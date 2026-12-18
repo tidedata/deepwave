@@ -22,6 +22,8 @@ mod vm;
 mod v142;
 #[cfg(feature = "sui_184")]
 mod offmain;
+#[cfg(feature = "sui_186")]
+mod v146;
 
 use anyhow::{Context, Result, anyhow};
 use fastcrypto::traits::{KeyPair as _, Signer, ToFromBytes};
@@ -39,8 +41,10 @@ const BIG: u64 = 1_000_000_000_000;
 const PV_MAX: u64 = 141;
 #[cfg(all(feature = "sui_184", not(feature = "sui_185")))]
 const PV_MAX: u64 = 142;
-#[cfg(feature = "sui_185")]
+#[cfg(all(feature = "sui_185", not(feature = "sui_186")))]
 const PV_MAX: u64 = 145;
+#[cfg(feature = "sui_186")]
+const PV_MAX: u64 = 147;
 const PV_MIN_V4: u64 = 119;
 
 struct Item {
@@ -677,6 +681,14 @@ fn run_natives_v142(corpus: &Path) -> Result<()> {
     write_groups(&g, corpus)
 }
 
+/// `natives-v146 <dir>`: what protocol 146 changed (v146.rs).
+#[cfg(feature = "sui_186")]
+fn run_natives_v146(dir: &Path) -> Result<()> {
+    let mut g = Gen { items: BTreeMap::new(), rng: ChaCha20Rng::seed_from_u64(0x146_0186), corpus: dir.to_path_buf() };
+    v146::gen_all(&mut g);
+    write_groups(&g, dir)
+}
+
 fn write_groups(g: &Gen, corpus: &Path) -> Result<()> {
     let out_dir = corpus.join("vectors/natives");
     std::fs::create_dir_all(&out_dir)?;
@@ -961,6 +973,8 @@ fn main() -> Result<()> {
         Some("natives") => run_natives(&corpus),
         #[cfg(feature = "sui_184")]
         Some("natives-v142") => run_natives_v142(&corpus),
+        #[cfg(feature = "sui_186")]
+        Some("natives-v146") => run_natives_v146(&corpus),
         Some("framework") => run_framework(&corpus),
         Some("framework-blob") => run_framework_blob(&corpus),
         _ => Err(anyhow!("usage: zui-truth-sui-natives natives|framework [corpus] | framework-blob <out> | cut <v0|v1|v2|v3> <pv> [corpus]")),

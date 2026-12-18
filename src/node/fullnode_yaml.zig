@@ -1,4 +1,4 @@
-//! sui-node's `fullnode.yaml` (crates/sui-config/src/node.rs, mainnet-v1.83.1) read by deepwave, so
+//! sui-node's `fullnode.yaml` (crates/sui-config/src/node.rs, mainnet-v1.86.1) read by deepwave, so
 //! the cutover is a binary swap with the same config: `deepwave --config-path FILE` (sui-node's
 //! own flag) or `deepwave run --config FILE.yaml`.
 //!
@@ -577,6 +577,9 @@ pub fn translateValue(arena: std.mem.Allocator, root: Value, opts: Options) !Tra
             // file that says false asks for sui-node's dev-inspect, which deepwave runs only
             // when told to (`--dev-inspect-disabled false`).
             if (try t.boolean(k, v)) |b| try t.flag("--dev-inspect-disabled", if (b) "true" else "false");
+        } else if (std.mem.eql(u8, k, "enable-simulate-allowed-proposers")) {
+            // default true since 1.86, as deepwave's own
+            if (try t.boolean(k, v)) |b| try t.flag("--simulate-allowed-proposers", if (b) "true" else "false");
         } else if (findIn(no_effect, k)) |why| {
             try t.note(.info, "{s}: {s}; ignored", .{ k, why });
         } else if (findIn(unsupported, k)) |why| {
@@ -788,6 +791,8 @@ fn rpcKeys(t: *T, v: Value, rpc_address: *bool) !void {
             }
         } else if (std.mem.eql(u8, p.key, "subscription-shards")) {
             try t.note(.info, "rpc.subscription-shards: deepwave's subscription hub sizes its own fan-out; ignored", .{});
+        } else if (std.mem.eql(u8, p.key, "worker-threads")) {
+            try t.note(.info, "rpc.worker-threads: sui-node's async RPC runtime; deepwave's RPC workers also run the blocking part of a call and are sized to the CPUs the node may use; ignored", .{});
         } else if (std.mem.eql(u8, p.key, "index-initialization")) {
             try t.note(.info, "rpc.index-initialization: deepwave builds its indexes with its own loaders (ZUI_INDEX_BUILD_*); ignored", .{});
         } else {
@@ -975,6 +980,8 @@ fn pruningKeys(t: *T, v: Value) !void {
             ckpt = try t.int("num-epochs-to-retain-for-checkpoints", p.value);
         } else if (std.mem.eql(u8, p.key, "num-epochs-to-retain")) {
             objs = try t.int("num-epochs-to-retain", p.value);
+        } else if (std.mem.eql(u8, p.key, "rpc-store-num-checkpoint-snapshots-to-retain")) {
+            if (try t.int("rpc-store-num-checkpoint-snapshots-to-retain", p.value)) |k| try t.flag("--checkpoint-snapshots", try std.fmt.allocPrint(t.arena, "{d}", .{k}));
         } else {
             try t.note(.info, "authority-store-pruning-config.{s}: RocksDB pruner tuning; deepwave's segment cleaning has its own budget; ignored", .{p.key});
         }
@@ -1131,6 +1138,7 @@ test "fullnode.yaml: the whole p2p-config section maps to p2p flags" {
         \\        address: /ip4/10.0.0.2/udp/8084
         \\  state-sync:
         \\    use-get-checkpoint-contents-v2: false
+        \\    checkpoint-content-hedge-delay-ms: 500
         \\    pinned-checkpoints:
         \\      - - 1000
         \\        - 4fFvo2ZbJeKxJzWsNMFsuUm1jMAFZYzhFQyMmRzRtLeB
@@ -1147,6 +1155,7 @@ test "fullnode.yaml: the whole p2p-config section maps to p2p flags" {
         "--p2p-opt discovery.peer-failure-cooldown-ms=60000",
         "--p2p-opt discovery.allowlisted-peers=c7bf6cb93ca8fdda655c47ebb85ace28e6931464564332bf63e27e90199c50ee@/ip4/10.0.0.2/udp/8084",
         "--p2p-opt state-sync.use-get-checkpoint-contents-v2=false",
+        "--p2p-opt state-sync.checkpoint-content-hedge-delay-ms=500",
         "--p2p-pinned 1000:4fFvo2ZbJeKxJzWsNMFsuUm1jMAFZYzhFQyMmRzRtLeB,2000:8rvKTV6iS9sYV8RyEUCkHAfkTUGqH8TvTEoZXFh5V9n4",
     };
     for (want) |w| if (std.mem.indexOf(u8, got, w) == null) {
@@ -1167,6 +1176,22 @@ test "fullnode.yaml: Mysten's template (no checkpoint retention = keep every epo
     // the template's placeholder archive URL is passed through as written
     try std.testing.expectEqualStrings("--dir /opt/sui/db --metrics 0.0.0.0:9184 --serve 0.0.0.0:9000 --genesis /opt/sui/config/genesis.blob --retention-epochs 4294967295 --source http:https://checkpoints.<mainnet|testnet>.sui.io", got);
     try std.testing.expect(hasNote(tr, .info, "keeps every checkpoint"));
+}
+
+test "fullnode.yaml: rpc-store-num-checkpoint-snapshots-to-retain maps to --checkpoint-snapshots" {
+    // sui-config node.rs `rpc_store_num_checkpoint_snapshots_to_retain_defaults_and_disable`
+    var ar: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const head = "json-rpc-address: 127.0.0.1:9000\nauthority-store-pruning-config:\n  num-epochs-to-retain-for-checkpoints: 2\n";
+    const unset = try argsJoined(a, try translate(a, head, .{}));
+    try std.testing.expect(std.mem.indexOf(u8, unset, "--checkpoint-snapshots") == null and std.mem.indexOf(u8, unset, "--retention-epochs 2") != null);
+    for ([_][]const u8{ "0", "42" }) |v| {
+        const text = try std.mem.concat(a, u8, &.{ head, "  rpc-store-num-checkpoint-snapshots-to-retain: ", v, "\n  rpc-store-bitmap-periodic-compaction-days: 17\n" });
+        const tr = try translate(a, text, .{});
+        try std.testing.expect(std.mem.indexOf(u8, try argsJoined(a, tr), try std.mem.concat(a, u8, &.{ "--checkpoint-snapshots ", v })) != null);
+        try std.testing.expect(hasNote(tr, .info, "rpc-store-bitmap-periodic-compaction-days"));
+    }
 }
 
 test "fullnode.yaml: unknown keys warn and never fail; YAML forms" {
@@ -1275,6 +1300,17 @@ test "fullnode.yaml: dev-inspect-disabled maps to --dev-inspect-disabled with it
     try std.testing.expect(hasNote(bad, .warn, "dev-inspect-disabled"));
 }
 
+test "fullnode.yaml: enable-simulate-allowed-proposers maps to --simulate-allowed-proposers" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const off = try translate(a, "json-rpc-address: 127.0.0.1:9000\nenable-simulate-allowed-proposers: false\n", .{});
+    try std.testing.expectEqualStrings("--serve 127.0.0.1:9000 --simulate-allowed-proposers false", try argsJoined(a, off));
+    const on = try translate(a, "json-rpc-address: 127.0.0.1:9000\nenable-simulate-allowed-proposers: true\n", .{});
+    try std.testing.expectEqualStrings("--serve 127.0.0.1:9000 --simulate-allowed-proposers true", try argsJoined(a, on));
+    try std.testing.expectEqual(@as(usize, 0), off.notes.len + on.notes.len);
+}
+
 test "fullnode.yaml: zui section sets the rpc index and ledger-history paths" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
@@ -1318,12 +1354,14 @@ test "fullnode.yaml: rpc tls, https-address, timeouts and the validator-only grp
         \\  subscription-watermark-interval: 10
         \\  subscription-max-subscribers: 64
         \\  subscription-shards: 4
+        \\  worker-threads: 8
         \\  max-json-move-value-size: 1048576
         \\  max-json-move-value-response-size: 1
         \\
     , .{});
     try std.testing.expectEqualStrings("--serve 0.0.0.0:9000 --rpc max-connection-age-secs=0 --rpc max-connection-age-grace-secs=30 --rpc subscription-watermark-interval=10 --rpc subscription-max-subscribers=64", try argsJoined(a, more));
     try std.testing.expect(hasNote(more, .info, "subscription-shards"));
+    try std.testing.expect(hasNote(more, .info, "worker-threads"));
     try std.testing.expect(hasNote(more, .warn, "max-json-move-value-response-size 1"));
     try std.testing.expect(!hasNote(more, .warn, "max-json-move-value-size"));
 }

@@ -220,9 +220,7 @@ pub const Layouts = struct {
     /// `l` must not move afterwards (the resolver keeps a pointer to its arena).
     pub fn init(l: *Layouts, gpa: std.mem.Allocator, pkgs: ml.PackageSource) void {
         l.* = .{ .arena = .init(gpa) };
-        l.resolver = ml.Resolver.init(l.arena.allocator(), pkgs);
-        // Values only: no VM limits apply to reading an existing object.
-        l.resolver.limits = .{ .max_depth = 1 << 16, .max_nodes = 1 << 24 };
+        l.resolver = ml.Resolver.initUnlimited(l.arena.allocator(), pkgs);
     }
 
     pub fn deinit(l: *Layouts) void {

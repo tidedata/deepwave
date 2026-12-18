@@ -28,6 +28,7 @@ const classify = @import("../classify.zig");
 const replay = @import("../replay.zig");
 const ptb = @import("root.zig");
 const versions = @import("../versions/root.zig");
+const natives = @import("natives");
 
 pub const path = "vectors/exec-move-synth/vectors.jsonl.zst";
 /// Vectors made by a newer release's executor (protocol 142: `clock/...`, the implicit Clock),
@@ -49,6 +50,15 @@ const limits_vectors = @embedFile("../testdata/limits.jsonl.zst");
 /// (`panic`) on the legacy recovery; failing transactions that reset the phantom; address-balance
 /// gas and the gas coin sent to an address balance with no injection. Synthetic objects only.
 const conservation_vectors = @embedFile("../testdata/conservation.jsonl");
+
+/// Sui 1.86.1's own transactional tests (`tools/truth/exec/txn-dump/run.sh <work> <out>
+/// coin_regulation mutable_system_object_charge deny_list_v2 allowances`): every programmable
+/// transaction they execute, at protocol 147 on a test network whose genesis installs the built-in
+/// framework (`"builtin"`). Kept in the repository (synthetic objects only).
+const coin_regulation_vectors = @embedFile("../testdata/coin_regulation.jsonl.zst");
+
+/// The same for our own tests (`run.sh <work> <out> deepwave`, tools/truth/exec/txn-dump/tests).
+const zui_txn_vectors = @embedFile("../testdata/zui_txn.jsonl.zst");
 
 const Line = struct {
     name: []const u8,
@@ -75,6 +85,12 @@ const Line = struct {
     /// The early error Rust executed with (`certdeny/...`: "CertificateDenied", the validator's
     /// `certificate-deny-config`); null: none.
     early: ?[]const u8 = null,
+    /// The chain whose protocol config Rust ran with ("unknown": a test network).
+    chain: ?[]const u8 = null,
+    /// The system packages are the built-in framework of `pv`, not the corpus's.
+    builtin: bool = false,
+    /// Set by hand: Rust failed before `check_coin_deny_list`.
+    no_deny_check: bool = false,
 };
 
 const Store = struct {
@@ -92,6 +108,45 @@ const Store = struct {
     fn lookup(s: *const Store) coin_ptb.ObjectLookup {
         return .{ .ctx = s, .get = get, .latest = getLatest };
     }
+};
+
+/// A vector's objects as the pre-state a validator executes over (`Inputs.state`, no effects).
+const State = struct {
+    store: *const Store,
+    arena: std.mem.Allocator,
+
+    fn of(ctx: *const anyopaque) *const State {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn sharedLatest(ctx: *const anyopaque, id: *const [32]u8) ?u64 {
+        const raw = childAtMost(ctx, id, std.math.maxInt(u64)) orelse return null;
+        return (objects.ObjectView.parse(raw) catch return null).version;
+    }
+    fn childAtMost(ctx: *const anyopaque, child: *const [32]u8, upper: u64) ?[]const u8 {
+        const s = of(ctx);
+        var best: ?objects.Key = null;
+        var it = s.store.objs.keyIterator();
+        while (it.next()) |k| if (std.mem.eql(u8, &k.id, child) and k.version <= upper and (best == null or k.version > best.?.version)) {
+            best = k.*;
+        };
+        const newest = s.store.latest.get(child.*);
+        return s.store.objs.get(best orelse return if (upper >= std.math.maxInt(i64)) newest else null);
+    }
+    fn addressBalance(ctx: *const anyopaque, owner: *const [32]u8, ty: *const types.TypeTag) ?u128 {
+        const s = of(ctx);
+        // 0xacc's Field<accumulator::Key<T>, U128> of `owner`
+        var two: [32]u8 = @splat(0);
+        two[31] = 2;
+        const key: types.TypeTag = .{ .@"struct" = .{ .address = .{ .@"0" = two }, .module = .{ .@"0" = "accumulator" }, .name = .{ .@"0" = "Key" }, .type_args = &.{ty.*} } };
+        const tag = bcs.encodeAlloc(types.TypeTag, s.arena, &key) catch return null;
+        var root: [32]u8 = @splat(0);
+        root[30..32].* = .{ 0x0a, 0xcc };
+        const id = @import("hash").blake2b256(&.{ &[_]u8{0xf0}, &root, &std.mem.toBytes(@as(u64, 32)), owner, tag });
+        const raw = childAtMost(ctx, &id, std.math.maxInt(u64)) orelse return 0;
+        const o = bcs.decode(types.Object, s.arena, raw) catch return null;
+        return std.mem.readInt(u128, o.data.Move.contents[64..80], .little);
+    }
+    const vtable: ptb.PreState.VTable = .{ .shared_latest = sharedLatest, .child_at_most = childAtMost, .address_balance = addressBalance };
 };
 
 fn unhex(arena: std.mem.Allocator, h: []const u8) ![]u8 {
@@ -124,6 +179,24 @@ pub fn run(ctx: *harness.Ctx) !void {
     // Move-call executor only: the coin executor has no injection hook (it hands a failing
     // check to the Move-call executor)
     try runLines(ctx, arena, conservation_vectors, &pkgs, false);
+    // reservation inputs and Move calls: no coin item
+    try runLines(ctx, arena, try harness.decompressZstd(arena, @import("exec_limits_test.zig").exec_vectors, 1 << 31), &pkgs, false);
+    const builtin = try builtinPackages(arena, protocol.max_protocol_version);
+    try runLines(ctx, arena, try harness.decompressZstd(arena, coin_regulation_vectors, 1 << 31), &builtin, true);
+    try runLines(ctx, arena, try harness.decompressZstd(arena, zui_txn_vectors, 1 << 31), &builtin, true);
+}
+
+/// `BuiltInFramework::genesis_objects` of protocol `pv`, the whole package store of a new network.
+fn builtinPackages(arena: std.mem.Allocator, pv: u64) !packages.Store {
+    const fw = natives.framework;
+    const snap = fw.snapshot(try fw.load(arena), pv) orelse return error.BadFrameworkBlob;
+    var s: packages.Store = .{ .loaded = true };
+    for (snap.packages) |*p| {
+        var list: std.ArrayList(packages.SystemWrite) = .empty;
+        try list.append(arena, .{ .epoch = 0, .raw = try fw.packageObjectBcs(arena, p, 1, &@as([32]u8, @splat(0))) });
+        try s.system.put(arena, p.id, list);
+    }
+    return s;
 }
 
 fn runLines(ctx: *harness.Ctx, arena: std.mem.Allocator, text: []const u8, pkgs: *const packages.Store, coin_too: bool) !void {
@@ -145,10 +218,42 @@ fn runLines(ctx: *harness.Ctx, arena: std.mem.Allocator, text: []const u8, pkgs:
     }
 }
 
+/// The runtime reads of a run over the pre-state (`Output.loaded`) are the ones Rust's store saw,
+/// but for the implicitly read system objects, the deny list and the address balances (fields of
+/// 0xacc), which the callers add.
+fn checkLoaded(c: anytype, a: std.mem.Allocator, v: *const Line, store: *const Store, got: []const ptb.Ref, want_fx: []const u8) !void {
+    const fx = (try bcs.decode(types.TransactionEffects, a, want_fx)).V2;
+    const latest = try a.alloc([32]u8, v.latest.len);
+    for (v.latest, latest) |h, *id| id.* = (try objects.keyOf(try unhex(a, h))).id;
+    var want: std.AutoArrayHashMapUnmanaged([32]u8, u64) = .empty;
+    outer: for (v.loaded orelse return) |l| {
+        var id: [32]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&id, l.id);
+        if (std.mem.allEqual(u8, id[0..30], 0)) continue;
+        for (latest) |*x| if (std.mem.eql(u8, x, &id)) continue :outer;
+        if (Store.get(store, &id, l.version)) |raw| {
+            const owner = (try objects.ObjectView.parse(raw)).ownerBytes();
+            if (owner[0] == 1 and std.mem.allEqual(u8, owner[1..31], 0) and std.mem.eql(u8, owner[31..33], &.{ 0x0a, 0xcc })) continue;
+        }
+        try want.put(a, id, l.version);
+    }
+    var seen: std.AutoArrayHashMapUnmanaged([32]u8, void) = .empty;
+    outer: for (got) |l| {
+        for (latest) |*x| if (std.mem.eql(u8, x, &l.id)) continue :outer;
+        for (fx.changed_objects) |x| if (x[1].output_state != .AccumulatorWriteV1 and std.mem.eql(u8, &x[0].@"0".@"0", &l.id)) continue :outer;
+        try seen.put(a, l.id, {});
+        if (want.get(l.id)) |ver| {
+            if (ver != l.version) c.failf("loaded {x} at {d}, Rust at {d}", .{ &l.id, l.version, ver });
+        } else c.failf("loaded {x}, Rust did not", .{&l.id});
+    }
+    for (want.keys()) |*id| if (!seen.contains(id.*)) c.failf("not loaded: {x}", .{id});
+}
+
 /// `run_arena` outlives every vector: a vector with packages gets its own package store there,
 /// at an address no other vector's store reuses (the per-thread package cache keys on it).
 fn checkOne(ctx: *harness.Ctx, a: std.mem.Allocator, run_arena: std.mem.Allocator, item: []const u8, v: *const Line, corpus_pkgs: *const packages.Store, coin: bool) !void {
-    const cfg = try protocol.get(v.pv, corpus_chain);
+    const cfg = try protocol.get(v.pv, if (v.chain == null) corpus_chain else .unknown);
+    if (v.builtin and v.pv != protocol.max_protocol_version and v.pv != 146) return ctx.fail(item, "no built-in framework for protocol {d}", .{v.pv});
     const tx_raw = try unhex(a, v.tx);
     const td = try bcs.decode(types.TransactionData, a, tx_raw);
     const data = &td.V1;
@@ -207,10 +312,14 @@ fn checkOne(ctx: *harness.Ctx, a: std.mem.Allocator, run_arena: std.mem.Allocato
     // DevInspect (`track_results`) rerun of the Move path: effects and events must not change,
     // and a successful transaction tracks one result per command
     var tracked: ?ptb.Outcome = null;
+    // `builtin` vectors also run as a validator does, over the pre-state without the effects
+    var stated: ?ptb.Outcome = null;
     const out: coin_ptb.Output = if (coin) blk: {
         const r = try coin_ptb.execute(a, cfg, v.epoch, 0, tx_raw, data, store.lookup());
         switch (r) {
-            .unsupported => |why| return ctx.skip(item, why),
+            // under coin regulation (and for address-balance gas) the coin executor leaves the
+            // transaction to the Move-call executor, whose item carries the vector
+            .unsupported => |why| return if (v.builtin) {} else ctx.skip(item, why),
             .done => |o| break :blk o,
         }
     } else blk: {
@@ -229,7 +338,17 @@ fn checkOne(ctx: *harness.Ctx, a: std.mem.Allocator, run_arena: std.mem.Allocato
             _ = try std.fmt.hexToBytes(&id, l.id);
             try loaded.append(a, .{ .id = id, .version = l.version });
         };
-        const r = try ptb.execute(a, env, tx_raw, data, .{ .objs = store.lookup(), .effects = &fx.V2, .unchanged_loaded = loaded.items, .inject_storage = inject, .certificate_denied = denied });
+        var r = try ptb.execute(a, env, tx_raw, data, .{ .objs = store.lookup(), .effects = &fx.V2, .unchanged_loaded = loaded.items, .inject_storage = inject, .certificate_denied = denied });
+        if (v.builtin) {
+            const pre: State = .{ .store = &store, .arena = a };
+            stated = try ptb.execute(a, env, tx_raw, data, .{ .objs = store.lookup(), .effects = null, .unchanged_loaded = null, .state = .{ .ctx = &pre, .vtable = &State.vtable } });
+            // the replay of one transaction has no unsettled object withdrawals to read
+            if (r == .unsupported and stated.? == .done) {
+                r = stated.?;
+                got_ev = r.done.events;
+                break :blk .{ .effects = r.done.effects, .written = r.done.written };
+            }
+        }
         switch (r) {
             .unsupported => |why| return ctx.skip(item, why),
             .done => |o| {
@@ -248,6 +367,17 @@ fn checkOne(ctx: *harness.Ctx, a: std.mem.Allocator, run_arena: std.mem.Allocato
             if (got_ev) |g| c.bytes("events", w, g) else c.failf("Rust has events, zui none", .{});
         } else if (got_ev != null) c.failf("zui has events, Rust none", .{});
     }
+    if (stated) |t| switch (t) {
+        .unsupported => |why| c.failf("over the pre-state: unsupported: {s}", .{why}),
+        .done => |o| {
+            if (!std.mem.eql(u8, o.effects, want_fx)) c.failf("over the pre-state: effects differ: {s}", .{replay.effectsDiff(a, o.effects, want_fx)});
+            const same_ev = if (o.events) |x| (if (want_ev) |y| std.mem.eql(u8, x, y) else false) else want_ev == null;
+            if (!same_ev) c.failf("over the pre-state: events differ", .{});
+            try checkLoaded(&c, a, v, &store, o.loaded, want_fx);
+            // the FreezeList read limit fails before the legacy deny list check
+            if (v.no_deny_check and o.deny_pairs.len > 0) c.failf("deny list checks reported, Rust made none", .{});
+        },
+    };
     if (tracked) |t| switch (t) {
         .unsupported => |why| c.failf("DevInspect rerun unsupported: {s}", .{why}),
         .done => |o| {

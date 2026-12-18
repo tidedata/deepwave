@@ -427,8 +427,10 @@ test "coin PTB: shared inputs at their assigned versions and an unused receiving
     var data = tData(&ins, &.{}, &gas);
     const raw_td = try bcs_t.encodeAlloc(types.TransactionData, a, &.{ .V1 = data });
 
-    // Execution version 3 (dynamic executor, effects V2) and the latest protocol (static).
-    for ([_]u64{ 107, protocol.max_protocol_version }) |pv| {
+    // Coin regulation (v146) tracks the balances of every object read: only SUI coins stay here.
+    try testing.expect(try coin_ptb.execute(a, try protocol.get(146, .mainnet), 9, 1000, raw_td, &data, .{ .ctx = &lookup, .get = TLookup.get, .assigned = &assigned }) == .unsupported);
+    // Execution version 3 (dynamic executor, effects V2) and the last one before it (static).
+    for ([_]u64{ 107, 145 }) |pv| {
         const cfg = try protocol.get(pv, .mainnet);
         const out = switch (try coin_ptb.execute(a, cfg, 9, 1000, raw_td, &data, .{ .ctx = &lookup, .get = TLookup.get, .assigned = &assigned })) {
             .done => |o| o,

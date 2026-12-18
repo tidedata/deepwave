@@ -1,8 +1,8 @@
 //! The :9000 router: what sui-node 1.83.1 serves besides the sui.rpc services themselves.
 //! - which paths exist (a path outside every service answers HTTP 404, as sui-node's axum
 //!   router does; an unknown method of a known service answers UNIMPLEMENTED);
-//! - which responses are compressed (`send_compressed` on every sui.rpc service except
-//!   SubscriptionService; health and reflection never);
+//! - which responses are compressed (`send_compressed` on every sui.rpc service, the streams of
+//!   SubscriptionService since 1.86; health and reflection never);
 //! - grpc.health.v1.Health and grpc.reflection v1/v1alpha (reflection.zig);
 //! - the x-sui-* response metadata (cached per highest committed checkpoint);
 //! - `GET /health[?threshold_seconds=N]`.
@@ -47,7 +47,6 @@ pub fn method(_: *anyopaque, path: []const u8) bool {
 }
 
 pub fn compress(_: *anyopaque, path: []const u8) bool {
-    if (std.mem.startsWith(u8, path, "/sui.rpc.v2.SubscriptionService/")) return false;
     return std.mem.startsWith(u8, path, "/sui.rpc.v2.") or std.mem.startsWith(u8, path, "/sui.rpc.v2alpha.");
 }
 
@@ -197,6 +196,6 @@ test "router paths" {
     try std.testing.expect(!known(&dummy, "/health"));
     try std.testing.expect(compress(&dummy, "/sui.rpc.v2.LedgerService/GetCheckpoint"));
     try std.testing.expect(compress(&dummy, "/sui.rpc.v2alpha.ProofService/GetCheckpointObjectProof"));
-    try std.testing.expect(!compress(&dummy, "/sui.rpc.v2.SubscriptionService/SubscribeCheckpoints"));
+    try std.testing.expect(compress(&dummy, "/sui.rpc.v2.SubscriptionService/SubscribeCheckpoints"));
     try std.testing.expect(!compress(&dummy, "/grpc.health.v1.Health/Check"));
 }

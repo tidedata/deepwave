@@ -41,6 +41,10 @@ move-vm-types-v0 = { path = "../../sui/external-crates/move/historical-versions/
 move-vm-types-v1 = { path = "../../sui/external-crates/move/historical-versions/v1/crates/move-vm-types" }
 move-vm-types-v2 = { path = "../../sui/external-crates/move/historical-versions/v2/crates/move-vm-types" }
 move-vm-types-v3 = { path = "../../sui/external-crates/move/historical-versions/v3/crates/move-vm-types" }
+# Execution version 4's cut (trees from 1.85 on), for `arena layouts`.
+sui-adapter-v4 = { path = "../../sui/sui-execution/historical-versions/v4/sui-adapter" }
+sui-move-natives-v4 = { path = "../../sui/sui-execution/historical-versions/v4/sui-move-natives" }
+move-vm-runtime-v4 = { path = "../../sui/external-crates/move/historical-versions/v4/crates/move-vm-runtime" }
 indexmap = "2"
 bcs = "0.1.4"
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -59,3 +63,7 @@ debug = 1
 [features]
 # built at a Sui release with protocol 142 (1.84): ImplicitSystemObjectResolver::clock, framework snapshot 142
 sui_184 = []
+# built at a Sui release with protocol 144 (1.85): new_native_extensions track_balances
+sui_185 = ["sui_184"]
+# 1.86 trees (protocol 146/147): build-v147, framework snapshot 146
+sui_186 = ["sui_185"]

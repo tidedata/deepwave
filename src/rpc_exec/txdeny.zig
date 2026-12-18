@@ -427,6 +427,7 @@ pub fn providerName(arena: Allocator, iss: []const u8) Allocator.Error!?[]const 
         .arden => "Arden",
         .eve_frontier => "EveFrontier",
         .test_eve_frontier => "TestEveFrontier",
+        .ptu_eve_frontier => "PtuEveFrontier",
     };
     // regex `https://cognito-idp\.(?P<region>[^.]+)\.amazonaws\.com/(?P<tenant_id>[^/]+)`, unanchored
     const pre = "https://cognito-idp.";

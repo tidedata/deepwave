@@ -582,8 +582,7 @@ pub const RenderSource = struct {
 
     fn get(c: *const anyopaque, id: *const [32]u8) ?[]const u8 {
         const s: *const RenderSource = @ptrCast(@alignCast(c));
-        // BCS Object: data enum tag 1 = Package, whose first field is its id
-        for (s.overlay) |raw| if (raw.len > 33 and raw[0] == 1 and std.mem.eql(u8, raw[1..33], id)) return raw;
+        if (serve.movelayout.latestPackage(s.overlay, id)) |raw| return raw;
         return s.lookup(s.ctx, s.arena, id);
     }
 

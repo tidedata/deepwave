@@ -105,6 +105,31 @@ pub const AgeOut = enum {
     }
 };
 
+test "tipSearchFloor: an epochs.json that names a checkpoint the bucket lacks is passed over" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "epochs.jsonl", .data = "{\"epoch\":0,\"first\":0,\"last\":9}\n{\"epoch\":1,\"first\":10}\n" });
+    var pb: [128]u8 = undefined;
+    var n: Node = undefined;
+    n.gpa = gpa;
+    n.io = std.testing.io;
+    n.cfg = .{ .dir = "", .source = .{ .dir = "" }, .epochs_index = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/epochs.jsonl", .{tmp.sub_path}) };
+    n.bucket_epochs_read = true;
+    n.bucket_epochs = "[9,19]";
+    for ([_][]const u8{ "404 Not Found", "200 OK" }, [_]u64{ 10, 19 }) |status, want| {
+        var rb: [128]u8 = undefined;
+        var srv: @import("netguard.zig").TestServer = undefined;
+        try srv.start(std.testing.io, try std.fmt.bufPrint(&rb, "HTTP/1.1 {s}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n", .{status}));
+        defer srv.stop();
+        var ub: [64]u8 = undefined;
+        var p = http.Public.init(gpa, std.testing.io, srv.url(&ub));
+        defer p.deinit();
+        n.source = .{ .gpa = gpa, .io = std.testing.io, .kind = .{ .http = &p } };
+        try std.testing.expectEqual(want, try n.tipSearchFloor());
+    }
+}
+
 test "age-out mode: the flag's values and ZUI_AGE_OUT" {
     const t = std.testing;
     try t.expectEqual(AgeOut.on, AgeOut.parse("on").?);
@@ -182,7 +207,7 @@ pub const EdgeFallbackSpec = union(enum) {
     dir: []const u8,
 };
 
-/// `--rpc-release` value: `1.83`, `1.83.1`, `v1.84.0` or a max protocol version (serve protocfg).
+/// `--rpc-release` value: `1.86`, `1.85.3`, `v1.84.0` or a max protocol version (serve protocfg).
 pub const parseRpcRelease = serve.protocfg.parseRelease;
 
 pub const Config = struct {
@@ -247,6 +272,10 @@ pub const Config = struct {
     /// StateService indexes (lane indexes, DROP-IN G4): built in memory from the live set at start
     /// (needs RAM for every owned object), then fed per checkpoint. Off: StateService is UNIMPLEMENTED.
     indexes: bool = false,
+    /// `--checkpoint-snapshots` (sui-node `rpc-store-num-checkpoint-snapshots-to-retain`): the
+    /// newest checkpoints StateService serves pinned reads at, as far as `indexWindowMemory`
+    /// holds them. 0: pinned reads are disabled.
+    checkpoint_snapshots: u64 = index.window.default_checkpoints,
     /// Serve the edge feed and its dictionary on the zui/1 listener (`--edge-feed`, docs/EDGE.md):
     /// what makes this node a feed for edges. Off by default.
     edge_feed: bool = false,
@@ -299,7 +328,7 @@ pub const Config = struct {
     /// Chain identifier (digest of checkpoint 0) GetServiceInfo reports; default the network's.
     chain_id: ?[32]u8 = null,
     /// Serve: GetEpoch `protocol_config` lists the fields of this sui-node release, given as its max
-    /// protocol version (`--rpc-release`; default sui-node 1.83.1, the drop-in target). Raised to
+    /// protocol version (`--rpc-release`; default sui-node 1.86.1, the drop-in target). Raised to
     /// the chain's current protocol version when that is newer (serve `protocfg.effectiveRelease`).
     rpc_release_max: u64 = serve.protocfg.drop_in_release_max,
     /// Pre-encoded GetCheckpoint response cache budget (`--cp-cache-mb`; serve/cpcache.zig).
@@ -396,6 +425,10 @@ pub const Config = struct {
     /// SimulateTransaction with checks disabled as sui-node does, false runs it as DevInspect<true>;
     /// null (not given) is `rpc_exec.simulate.Engine.default_dev_inspect`.
     dev_inspect_disabled: ?bool = null,
+    /// `--simulate-allowed-proposers true|false` (fullnode.yaml `enable-simulate-allowed-proposers`):
+    /// SimulateTransaction offers `TransactionExpiration::Validity` with the validators that answer
+    /// best; false leaves `ValidDuring`, or no expiration for a coin-paid transaction.
+    simulate_allowed_proposers: bool = true,
     /// Execute mode: per-transaction verdicts (the `node-execute` suite).
     report: ?execute.Report = null,
     store_cfg: store.Config = .{},
@@ -780,6 +813,9 @@ pub const Node = struct {
     executor: ?*execute.Executor = null,
     history: ?*history.History = null,
     anchor_arena: std.heap.ArenaAllocator,
+    /// The public bucket's `epochs.json` (`extendIndex`), empty when not read or not there.
+    bucket_epochs: []const u8 = "",
+    bucket_epochs_read: bool = false,
     first_seq: u64,
     /// Protocol version of the epoch being applied, and of the next one once an epoch ends.
     cur_epoch: u64 = 0,
@@ -1324,6 +1360,7 @@ pub const Node = struct {
                 if (tun.target_concurrent_connections) |t| pp.discover = t;
                 pp.contents_v2 = tun.use_get_checkpoint_contents_v2;
                 pp.known_peers_v3 = tun.use_get_known_peers_v3;
+                if (tun.checkpoint_content_hedge_delay_ms) |ms| pp.hedge_ms = p2p_config.hedgeMs(ms);
                 const sc = &pp.scores.cfg;
                 if (tun.peer_scoring_window_ms) |ms| sc.window_ns = ms * std.time.ns_per_ms;
                 if (tun.peer_failure_rate) |r| sc.failure_rate = r;
@@ -1865,16 +1902,44 @@ pub const Node = struct {
     /// A sequence number known to exist, to start the tip search from: the epoch index's newest
     /// epoch start, or 0.
     fn tipSearchFloor(n: *Node) !u64 {
-        const path = n.cfg.epochs_index orelse return 0;
         var tmp: std.heap.ArenaAllocator = .init(n.gpa);
         defer tmp.deinit();
-        const idx = try trust.EpochIndex.load(tmp.allocator(), n.io, path);
+        var idx: trust.EpochIndex = .{};
+        if (n.cfg.epochs_index) |path| idx = try trust.EpochIndex.load(tmp.allocator(), n.io, path);
+        if (n.source.kind == .http) {
+            // The bucket drops old checkpoints that end no epoch, so the search starts from an end
+            // (if it is there: epochs.json is a hint).
+            var ext = idx;
+            n.extendIndex(tmp.allocator(), n.source.kind.http, &ext);
+            if (n.bucket_epochs.len > 0) if (ext.newestEnd()) |l| if (try n.source.exists(l)) return l;
+        }
         var e = idx.first.len;
         while (e > 0) {
             e -= 1;
             if (idx.first[e]) |f| return f;
         }
         return 0;
+    }
+
+    /// Completes `idx` from the bucket's `epochs.json` (read once per process). Only a hint, like
+    /// the index itself: the walk verifies every certificate it names. Without one, nothing changes.
+    fn extendIndex(n: *Node, arena: std.mem.Allocator, h: *http.Public, idx: *trust.EpochIndex) void {
+        if (!n.bucket_epochs_read) {
+            n.bucket_epochs_read = true;
+            const a = n.anchor_arena.allocator();
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(n.gpa);
+            const r = h.epochEnds(&buf) catch |e| {
+                std.log.warn("trust walk: no epochs.json from {s} ({s}); using the local epoch index only", .{ h.base, @errorName(e) });
+                return;
+            };
+            if (r == .ok) n.bucket_epochs = a.dupe(u8, buf.items) catch "";
+        }
+        if (n.bucket_epochs.len == 0) return;
+        idx.extend(arena, n.bucket_epochs) catch |e| {
+            std.log.warn("trust walk: epochs.json from {s} is not usable ({s}); using the local epoch index only", .{ h.base, @errorName(e) });
+            n.bucket_epochs = "";
+        };
     }
 
     /// The saved committee of `epoch`, or a walk to it when none is saved or the saved one lacks
@@ -1980,7 +2045,18 @@ pub const Node = struct {
         // Resume the walk from a saved committee, but at least one step back when the caller
         // wants the last end-of-epoch checkpoint (the walk verifies it in its final step).
         const from = try trust.highestSaved(a, n.io, n.epochs_dir, epoch);
-        const info = try w.walk(a, genesis_blob, from, epoch, tip);
+        const local = w.index;
+        if (trust_http orelse if (n.source.kind == .http) n.source.kind.http else null) |h| {
+            if (!w.index.covers(if (from) |f| f.epoch else 0, epoch)) n.extendIndex(a, h, &w.index);
+        }
+        const info = w.walk(a, genesis_blob, from, epoch, tip) catch |e| blk: {
+            // what epochs.json named may be what failed: once more as without it
+            if (w.index.last.ptr == local.last.ptr or (e != error.UntrustedCheckpoint and e != error.SourceMissing)) return e;
+            std.log.warn("trust walk: {s} with the bucket's epochs.json; walking again with the local epoch index only", .{@errorName(e)});
+            n.bucket_epochs = "";
+            w.index = local;
+            break :blk try w.walk(a, genesis_blob, from, epoch, tip);
+        };
         try trust.save(n.io, n.epochs_dir, &info);
         return info;
     }
@@ -2422,6 +2498,23 @@ pub const Node = struct {
         return opts;
     }
 
+    /// What StateService keeps for checkpoint-pinned reads (index/window.zig). Its memory is
+    /// `indexWindowMemory`, or ZUI_INDEX_WINDOW_MB (0: none kept, pinned reads disabled).
+    fn indexWindow(n: *const Node) index.window.Config {
+        var w: index.window.Config = .{ .checkpoints = n.cfg.checkpoint_snapshots, .max_bytes = indexWindowMemory(core.hw.detect(null).ram_bytes) };
+        if (std.c.getenv("ZUI_INDEX_WINDOW_MB")) |v| if (std.fmt.parseInt(usize, std.mem.span(v), 10) catch null) |mb| {
+            w.max_bytes = mb << 20;
+            if (mb == 0) w.checkpoints = 0;
+        };
+        return w;
+    }
+
+    /// Memory for the undo rows of pinned reads when this process can use `ram` bytes (0:
+    /// unknown): 1/128 of it, between 32 MiB and 512 MiB. 64 MiB in an 8 GiB unit.
+    pub fn indexWindowMemory(ram: u64) usize {
+        return @intCast(std.math.clamp(ram / 128, 32 << 20, 512 << 20));
+    }
+
     /// Memory the state index build may allocate when this process can use `ram` bytes (the
     /// cgroup's memory.max or memory.high when there is one, core/hw.zig; 0: unknown): an
     /// eighth of it, between 512 MiB and 4 GiB. 2 GiB in a 16 GiB unit.
@@ -2478,6 +2571,7 @@ pub const Node = struct {
     fn startIndexes(n: *Node) !void {
         const dir = try std.fs.path.join(n.anchor_arena.allocator(), &.{ n.cfg.dir, "state-index" });
         const x = try index.Index.open(n.gpa, n.io, dir, indexBuildOptions());
+        x.retain(n.indexWindow());
         n.ix = x;
         const f = try n.gpa.create(index.feed.Feed);
         f.* = index.feed.Feed.init(n.gpa, x, n.st);
@@ -4055,7 +4149,7 @@ pub const Node = struct {
             .http => try w.print("edge-fallback = http{s}{s}\n", .{ if (n.public != null) ":" else " (off: no bucket for this network)", if (n.public) |h| h.base else "" }),
             .dir => |path| try w.print("edge-fallback = dir:{s}\n", .{path}),
         };
-        try w.print("indexes = {}\nread-sets = {}\nfetchers = {d}\nwindow = {d}\nlookahead = {d}\nsync = {s}\nretention-epochs = {d}\nstate-hash = {s}\nhalt-on-mismatch = {}\n", .{ c.indexes, c.read_sets, c.fetchers, c.window, c.lookahead, @tagName(c.sync_mode), n.st.cfg.retention_epochs, @tagName(c.state_hash), c.halt_on_mismatch });
+        try w.print("indexes = {}\ncheckpoint-snapshots = {d}\nread-sets = {}\nfetchers = {d}\nwindow = {d}\nlookahead = {d}\nsync = {s}\nretention-epochs = {d}\nstate-hash = {s}\nhalt-on-mismatch = {}\n", .{ c.indexes, c.checkpoint_snapshots, c.read_sets, c.fetchers, c.window, c.lookahead, @tagName(c.sync_mode), n.st.cfg.retention_epochs, @tagName(c.state_hash), c.halt_on_mismatch });
         const o = &c.serve_opts;
         try w.print("rpc.max-concurrent-streams = {d}\nrpc.max-request-bytes = {d}\nrpc.grpc-timeout-ms = {?d}\nrpc.http1-header-read-timeout-ms = {d}\nrpc.max-connection-age-secs = {?d}\nrpc.max-connection-age-grace-secs = {d}\nrpc.listen-backlog = {d}\n", .{ o.h2.max_streams, o.h2.max_request_bytes, if (o.h2.default_timeout_ns) |t| t / std.time.ns_per_ms else null, o.web.idle_ns / std.time.ns_per_ms, if (o.max_age_ns) |a| a / std.time.ns_per_s else null, o.age_grace_ns / std.time.ns_per_s, listen_backlog });
     }
@@ -4478,12 +4572,9 @@ fn paramsFromStore(tmp: *std.heap.ArenaAllocator, snap: *const store.Snapshot, c
     return .{};
 }
 
-test "serve answers as sui-node 1.83.1 by default (GetEpoch protocol_config without 1.84 fields)" {
-    // DROP-IN-STATUS round 1: deepwave from main left Service.protocol_release_max at deepwave's own
-    // max (142), so GetEpoch listed check_groth16_pvk_length and
-    // secp256r1_ecrecover_checks_x_below_p, which sui-node 1.83.1 does not have.
+test "serve answers as sui-node 1.86.1 by default (GetEpoch protocol_config lists that release's fields)" {
     const cfg: Config = .{ .dir = "", .source = .{ .dir = "" } };
-    try std.testing.expectEqual(@as(u64, 141), cfg.rpc_release_max);
+    try std.testing.expectEqual(@as(u64, 147), cfg.rpc_release_max);
     try std.testing.expectEqual(@as(?u64, 142), parseRpcRelease("1.84"));
     try std.testing.expectEqual(@as(?u64, 141), parseRpcRelease("1.83.1"));
 }

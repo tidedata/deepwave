@@ -512,6 +512,8 @@ pub fn parseCommittee(arena: Allocator, text: []const u8) ![]const [96]u8 {
 /// Runs every vector file under `root` (the corpus directory). `per_file` limits the wire and
 /// handler files read (null: all of them).
 pub fn runAll(gpa: Allocator, io: std.Io, root: std.Io.Dir, sink: Sink, per_file: ?usize) !void {
+    @import("serve").render_tx.before_186 = true; // vectors made by 1.83.1's renderer
+    defer @import("serve").render_tx.before_186 = false;
     const harness = @import("harness");
     var fixed_state = std.heap.ArenaAllocator.init(gpa);
     defer fixed_state.deinit();

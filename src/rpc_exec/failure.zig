@@ -170,7 +170,7 @@ pub fn kindName(k: types.ExecutionErrorKind) []const u8 {
         .InvalidLinkage => "INVALID_LINKAGE",
         .InsufficientFundsForWithdraw => "INSUFFICIENT_FUNDS_FOR_WITHDRAW",
         .NonExclusiveWriteInputObjectModified => "NON_EXCLUSIVE_WRITE_INPUT_OBJECT_MODIFIED",
-        .TransactionExpired => "EXECUTION_ERROR_KIND_UNKNOWN",
+        .TransactionExpired => "TRANSACTION_EXPIRED",
     };
 }
 

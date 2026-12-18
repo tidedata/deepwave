@@ -1,11 +1,12 @@
-//! Dynamic-field rendering for ListDynamicFields: the port of sui-rpc-api 1.83.1
-//! `list_dynamic_fields::{get_dynamic_field, load_dynamic_field}` with
+//! Dynamic-field rendering for ListDynamicFields: the port of sui-rpc-api 1.86.1
+//! `list_dynamic_fields::{get_dynamic_field_current, get_dynamic_field_pinned}` with
 //! `sui_types::dynamic_field::visitor::FieldVisitor` (split a `0x2::dynamic_field::Field<Name,
 //! Value>` object's contents into the name and value bytes with the Move layout of the field type).
 //!
 //! The layout comes from `serve.movelayout` (the render lane's port of the annotated layout
-//! resolver), fed by the store's live packages. Rust answers None for the entry (it is skipped)
-//! whenever the layout or the field visit fails; so does `writeField`.
+//! resolver), fed by the store's live packages. A listing of the current state skips an entry
+//! whose field or child object is gone or whose contents do not read (`writeField` returns
+//! false); a listing pinned to a checkpoint never skips one and fails instead.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const bcs = @import("bcs");
@@ -34,6 +35,19 @@ pub fn dynamicFieldId(arena: Allocator, parent: *const [32]u8, key_type: types.T
     return hash.blake2b256(&.{ &[_]u8{0xf0}, parent, &len_le, key_bcs, tb });
 }
 
+/// A dynamic object field's child as the owner index names it.
+pub const Child = struct { version: u64, type_bcs: []const u8 };
+
+/// The reads of a listing pinned to a checkpoint. Both answer the call's error when what they
+/// look for is missing.
+pub const Pinned = struct {
+    ctx: *const anyopaque,
+    /// BCS(Object) of `id` at `version`.
+    object: *const fn (ctx: *const anyopaque, id: *const [32]u8, version: u64) anyerror![]const u8,
+    /// The child `id` owned by the field object `field_id` at the checkpoint.
+    child: *const fn (ctx: *const anyopaque, field_id: *const [32]u8, id: *const [32]u8) anyerror!Child,
+};
+
 /// One request's state: the layout resolver (packages and modules parse once per request).
 pub const Session = struct {
     arena: Allocator,
@@ -43,6 +57,8 @@ pub const Session = struct {
     layouts: std.StringHashMapUnmanaged(?Layout) = .empty,
     /// `json`/`display` for `field_object` and `child_object` (null: left out).
     render: ?*const render_object.Ctx = null,
+    /// Set for a listing pinned to a checkpoint.
+    pinned: ?Pinned = null,
 
     pub fn init(arena: Allocator, snap: *const store.Snapshot) Session {
         return .{ .arena = arena, .snap = snap, .resolver = movelayout.Resolver.init(arena, .{ .ctx = snap, .get = getPackage }) };
@@ -67,7 +83,7 @@ pub const Session = struct {
 
 pub fn shouldLoad(m: Mask) bool {
     @setEvalBranchQuota(20000);
-    return m.contains("kind") or m.contains("name") or m.contains("value_type") or m.contains("child_id") or
+    return m.contains("kind") or m.contains("name") or m.contains("value") or m.contains("value_type") or m.contains("child_id") or
         m.contains("child_object") or m.contains("field_object");
 }
 
@@ -165,55 +181,51 @@ fn split(s: *Session, ty: *const types.StructTag, contents: []const u8) !?Split 
     return .{ .dof = false, .name_type = name_t, .name_bytes = contents[ns..ne], .value_type = value_t, .value_bytes = contents[ne..ve] };
 }
 
-/// Writes one DynamicField message body (fields in number order, as prost encodes). Returns false
-/// when sui-node skips the entry (`get_dynamic_field` returning None).
-pub fn writeField(s: *Session, w: *proto.Writer, m: Mask, parent: *const [32]u8, field_id: *const [32]u8) !bool {
+/// Writes one DynamicField message body (fields in number order, as prost encodes). `version`: the
+/// field object's at the checkpoint of a pinned listing. Returns false when sui-node skips the
+/// entry (`get_dynamic_field_current` returning None).
+pub fn writeField(s: *Session, w: *proto.Writer, m: Mask, parent: *const [32]u8, field_id: *const [32]u8, version: ?u64) !bool {
     @setEvalBranchQuota(20000);
     const a = s.arena;
-    if (!shouldLoad(m)) {
-        if (m.contains("parent")) try render_object.addrStr(w, 2, parent);
-        if (m.contains("field_id")) try render_object.addrStr(w, 3, field_id);
-        return true;
-    }
-    const plain = struct {
-        fn f(w2: *proto.Writer, m2: Mask, p: *const [32]u8, fid: *const [32]u8) !bool {
-            @setEvalBranchQuota(20000);
-            if (m2.contains("parent")) try render_object.addrStr(w2, 2, p);
-            if (m2.contains("field_id")) try render_object.addrStr(w2, 3, fid);
-            return true;
-        }
-    }.f;
-    const fo = s.snap.liveObject(field_id) orelse return plain(w, m, parent, field_id);
-    const obj = bcs.decode(types.Object, a, fo.bytes) catch return false;
+    if (!shouldLoad(m)) return idsOnly(w, m, parent, field_id);
+    const fb = if (version) |v| try s.pinned.?.object(s.pinned.?.ctx, field_id, v) else (s.snap.liveObject(field_id) orelse return false).bytes;
+    const unread: error{Internal}!bool = if (version == null) false else error.Internal;
+    const obj = bcs.decode(types.Object, a, fb) catch return unread;
     const mo = switch (obj.data) {
         .Move => |x| x,
-        .Package => return plain(w, m, parent, field_id),
+        .Package => return idsOnly(w, m, parent, field_id),
     };
     const ty = try movelayout.objectStructTag(a, mo.type_);
-    if (!isStruct(&ty, &sui_framework, "dynamic_field", "Field") or ty.type_args.len != 2) return plain(w, m, parent, field_id);
-    const sp = (try split(s, &ty, mo.contents)) orelse return false;
+    if (!isStruct(&ty, &sui_framework, "dynamic_field", "Field") or ty.type_args.len != 2) return idsOnly(w, m, parent, field_id);
+    const sp = (try split(s, &ty, mo.contents)) orelse return unread;
 
     // DynamicObject: the child is needed for value_type and child_object.
     var child_raw: ?[]const u8 = null;
     var child_type: ?[]const u8 = null;
     if (sp.dof and (m.contains("value_type") or m.contains("child_object"))) {
         const cid: *const [32]u8 = sp.value_bytes[0..32];
-        const co = s.snap.liveObject(cid) orelse return false;
-        const cobj = bcs.decode(types.Object, a, co.bytes) catch return false;
-        const cmo = switch (cobj.data) {
-            .Move => |x| x,
-            .Package => return false,
-        };
-        child_raw = co.bytes;
-        child_type = try canonical(a, .{ .@"struct" = try movelayout.objectStructTag(a, cmo.type_) });
+        if (s.pinned) |p| {
+            const ch = try p.child(p.ctx, field_id, cid);
+            child_type = try canonical(a, .{ .@"struct" = try bcs.decode(types.StructTag, a, ch.type_bcs) });
+            if (m.contains("child_object")) child_raw = try p.object(p.ctx, cid, ch.version);
+        } else {
+            const co = s.snap.liveObject(cid) orelse return false;
+            const cobj = bcs.decode(types.Object, a, co.bytes) catch return false;
+            const cmo = switch (cobj.data) {
+                .Move => |x| x,
+                .Package => return false,
+            };
+            child_raw = co.bytes;
+            child_type = try canonical(a, .{ .@"struct" = try movelayout.objectStructTag(a, cmo.type_) });
+        }
     }
 
     if (m.contains("kind")) try w.uint(1, if (sp.dof) 2 else 1);
     if (m.contains("parent")) try render_object.addrStr(w, 2, parent);
     if (m.contains("field_id")) try render_object.addrStr(w, 3, field_id);
     if (m.subtree("field_object")) |sub| {
-        const mark = try w.begin(4, fo.bytes.len + 256);
-        try render_object.writeObjectCtx(a, w, sub, fo.bytes, s.render);
+        const mark = try w.begin(4, fb.len + 256);
+        try render_object.writeObjectCtx(a, w, sub, fb, s.render);
         try w.end(mark);
     }
     if (m.contains("name")) try writeBcs(w, 5, try canonical(a, sp.name_type), sp.name_bytes);
@@ -227,6 +239,12 @@ pub fn writeField(s: *Session, w: *proto.Writer, m: Mask, parent: *const [32]u8,
             try w.end(mark);
         }
     } else if (m.contains("value_type")) try w.string(7, try canonical(a, sp.value_type));
+    return true;
+}
+
+fn idsOnly(w: *proto.Writer, m: Mask, parent: *const [32]u8, field_id: *const [32]u8) !bool {
+    if (m.contains("parent")) try render_object.addrStr(w, 2, parent);
+    if (m.contains("field_id")) try render_object.addrStr(w, 3, field_id);
     return true;
 }
 

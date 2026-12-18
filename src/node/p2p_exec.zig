@@ -791,9 +791,10 @@ fn changed(fx: *const types.TransactionEffectsV2, v1: ?*const types.TransactionE
 /// The system objects a Move transaction read implicitly through the store
 /// (`TemporaryStore::load_implicitly_read_system_object`, which the tracking store records like
 /// any other read): the accumulator root of an object funds check (`object_available_balance`,
-/// protocol 140 on mainnet) and the Clock of `clock::borrow`. The executor lists such a read in
+/// protocol 140 on mainnet), the Clock of `clock::borrow` and the FreezeList of the coin
+/// regulation checks (protocol 146). The executor lists such a read in
 /// the effects as a read-only consensus object (`loaded_system_objects`), and the effects equal
-/// the certified ones, so it is every read-only root entry of one of the two that the
+/// the certified ones, so it is every read-only root entry of one of them that the
 /// transaction does not declare as an input. (A declared input also read implicitly is not told
 /// apart: the effects list it once.)
 pub fn implicitReads(arena: Allocator, data: *const types.TransactionDataV1, fx: *const types.TransactionEffectsV2) ![]const ptb.Ref {
@@ -805,8 +806,8 @@ pub fn implicitReads(arena: Allocator, data: *const types.TransactionDataV1, fx:
     for (fx.unchanged_consensus_objects) |*u| {
         const id = &u[0].@"0".@"0";
         if (!std.mem.eql(u8, id[0..30], &@as([30]u8, @splat(0)))) continue;
-        const clock_or_root = (id[30] == 0 and id[31] == 6) or (id[30] == 0x0a and id[31] == 0xcc);
-        if (!clock_or_root) continue;
+        const implicit = (id[30] == 0 and (id[31] == 6 or id[31] == 0xcf)) or (id[30] == 0x0a and id[31] == 0xcc);
+        if (!implicit) continue;
         const version = switch (u[1]) {
             .ReadOnlyRoot => |vd| vd[0].@"0",
             else => continue,

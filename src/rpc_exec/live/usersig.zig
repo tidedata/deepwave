@@ -158,6 +158,7 @@ pub fn flagsOf(cfg: anytype) ?sig.user.Flags {
         .accept_passkey_in_multisig = ff.accept_passkey_in_multisig,
         .accept_mldsa65_in_multisig = ff.mldsa65_auth,
         .additional_multisig_checks = ff.additional_multisig_checks,
+        .secp256r1_strict_public_keys = ff.secp256r1_strict_public_keys,
         .validate_zklogin_public_identifier = ff.validate_zklogin_public_identifier,
         .verify_legacy_zklogin_address = ff.verify_legacy_zklogin_address,
         .zklogin_max_epoch_upper_bound_delta = ff.zklogin_max_epoch_upper_bound_delta,
@@ -168,7 +169,8 @@ pub fn flagsOf(cfg: anytype) ?sig.user.Flags {
 
 /// Null: submit (valid, or left to the validators). Otherwise the orchestrator's error.
 /// `ee`: the current epoch (protocol flags and epoch number). Without it only Ed25519,
-/// Secp256k1 and Secp256r1 signatures are checked (they need no flag).
+/// Secp256k1 and Secp256r1 signatures are checked, the last with the flags off (a key in the SEC1
+/// compact encoding then goes to the validators).
 /// `jwks`: the chain's JWK set, for zkLogin's `verify_zk_login` (JWK lookup, proof points,
 /// Groth16) and its texts (null: zkLogin past its ephemeral signature goes to the validators).
 pub fn check(arena: Allocator, env: *const Env, req: *const handler.ExecuteRequest, ee: ?*const EpochEnv, jwks: ?*LatestJwks) Allocator.Error!?errors.SubmissionError {
@@ -183,7 +185,11 @@ pub fn check(arena: Allocator, env: *const Env, req: *const handler.ExecuteReque
         sc.* = try arena.alloc(u8, sig.user.scratchLen(s.len));
         if (sig.user.parse(s, p, sc.*) != null) return null;
         switch (p.*) {
-            .single => |x| if (@backingInt(x.scheme) > 2) return null,
+            .single => |x| {
+                if (@backingInt(x.scheme) > 2) return null;
+                // `secp256r1_strict_public_keys` decides this one
+                if (x.scheme == .secp256r1 and x.pk[0] == 0x05) simple = false;
+            },
             else => simple = false,
         }
     }
@@ -320,8 +326,8 @@ fn invalidLit(text: []const u8) Text {
 /// `GenericSignature::verify_authenticator`.
 fn authenticatorText(arena: Allocator, ue: *const sig.user.UserSigEnv, jw: ?*LatestJwks, p: *const sig.user.Parsed, digest: *const [32]u8, author: *const Address, scratch: []u8) Allocator.Error!Text {
     switch (p.*) {
-        .single => |s| return secureText(arena, @backingInt(s.scheme), s.sig, s.pk, digest, author, true),
-        .passkey => |*pk| return passkeyText(pk, digest, author),
+        .single => |s| return secureText(arena, ue, @backingInt(s.scheme), s.sig, s.pk, digest, author, true),
+        .passkey => |*pk| return passkeyText(ue, pk, digest, author),
         .zklogin => |*z| {
             if (try zkEpochText(arena, ue, z.auth.max_epoch)) |t| return t;
             return zkClaimsText(arena, ue, jw, z, digest, author);
@@ -331,9 +337,11 @@ fn authenticatorText(arena: Allocator, ue: *const sig.user.UserSigEnv, jw: ?*Lat
 }
 
 /// `SuiSignature::verify_secure` (`get_verification_inputs`: key, then signature; then the
-/// author check unless the scheme is zkLogin's; then verify).
-fn secureText(arena: Allocator, flag: u8, sg: []const u8, pk: []const u8, digest: *const [32]u8, author: *const Address, check_author: bool) Allocator.Error!Text {
+/// author check unless the scheme is zkLogin's; then verify), after the callers'
+/// `reject_compact_signature_key`.
+fn secureText(arena: Allocator, ue: *const sig.user.UserSigEnv, flag: u8, sg: []const u8, pk: []const u8, digest: *const [32]u8, author: *const Address, check_author: bool) Allocator.Error!Text {
     const bad_key: Text = .{ .reject = .{ .KeyConversionError = .{ .@"0" = "Invalid public key" } } };
+    if (flag == 2 and sig.user.rejectsCompactR1(&ue.flags, pk)) return compactKey();
     if (!pkParses(flag, pk)) return bad_key;
     if (sg.len != 64) return .unknown;
     if (flag != 0 and !scalarsInRange(flag, sg)) return invalidLit("Fail to get pubkey and sig");
@@ -343,6 +351,11 @@ fn secureText(arena: Allocator, flag: u8, sg: []const u8, pk: []const u8, digest
     }
     if (!cryptoVerify(flag, pk, sg[0..64], digest)) return invalidLit("Fail to verify user sig Invalid signature was given to the function");
     return .ok;
+}
+
+/// `VerifyParams::reject_compact_secp256r1_key`'s error.
+fn compactKey() Text {
+    return invalidLit("secp256r1 public key in the SEC1 compact encoding");
 }
 
 fn pkParses(flag: u8, pk: []const u8) bool {
@@ -378,7 +391,8 @@ fn addressOf(flag: u8, pk: []const u8) Address {
 }
 
 /// `PasskeyAuthenticator::verify_claims`.
-fn passkeyText(p: *const sig.user.Passkey, digest: *const [32]u8, author: *const Address) Text {
+fn passkeyText(ue: *const sig.user.UserSigEnv, p: *const sig.user.Passkey, digest: *const [32]u8, author: *const Address) Text {
+    if (sig.user.rejectsCompactR1(&ue.flags, p.pk)) return compactKey();
     if (!std.mem.eql(u8, author, &p.address())) return invalidLit("Invalid author");
     if (!std.mem.eql(u8, &p.challenge, digest)) return invalidLit("Invalid challenge");
     var cdh: [32]u8 = undefined;
@@ -417,7 +431,7 @@ fn zkClaimsText(arena: Allocator, ue: *const sig.user.UserSigEnv, jw: ?*LatestJw
     // "zkLogin is classical (Groth16 over BN254); a PQ ephemeral key adds nothing"
     if (us.len > 0 and us[0] == 7) return invalidLit("zkLogin ephemeral signature scheme not supported: mldsa65");
     if (us.len == 0 or us[0] > 2) return .unknown;
-    const t = try secureText(arena, us[0], us[1..65], us[65..], digest, author, false);
+    const t = try secureText(arena, ue, us[0], us[1..65], us[65..], digest, author, false);
     if (t != .ok) return t;
     // verify_zk_login (fastcrypto-zkp zk_login_api.rs): the JWK for (iss, kid), its modulus,
     // the proof points, then the inputs hash and Groth16 per circuit mode. The text is
@@ -623,7 +637,7 @@ fn multisigText(arena: Allocator, ue: *const sig.user.UserSigEnv, jw: ?*LatestJw
             .ed25519, .secp256k1, .secp256r1 => {
                 const flag: u8 = @backingInt(s.kind);
                 if (strict and @backingInt(pk.kind) != flag) return memberFail(arena, pk, mismatch);
-                if (!pkParses(flag, pk.bytes)) return invalidLit(switch (flag) {
+                if (!pkParses(flag, pk.bytes) or (flag == 2 and sig.user.rejectsCompactR1(&ue.flags, pk.bytes))) return invalidLit(switch (flag) {
                     0 => "Invalid ed25519 pk bytes",
                     1 => "Invalid k1 pk bytes",
                     else => "Invalid r1 pk bytes",
@@ -643,7 +657,7 @@ fn multisigText(arena: Allocator, ue: *const sig.user.UserSigEnv, jw: ?*LatestJw
                 var pp: sig.user.Parsed = undefined;
                 if (s.bytes.len == 0 or s.bytes[0] != 6 or sig.user.parse(s.bytes, &pp, scratch) != null or pp != .passkey) return invalidLit("Invalid passkey authenticator bytes");
                 const member = addressOf(pk.flag(), pk.bytes);
-                if (try memberClaims(arena, pk, passkeyText(&pp.passkey, digest, &member))) |t| return t;
+                if (try memberClaims(arena, pk, passkeyText(ue, &pp.passkey, digest, &member))) |t| return t;
             },
             .mldsa65 => return .unknown,
         }
@@ -683,6 +697,40 @@ test "parse aliases" {
     try testing.expectEqual(@as(usize, 2), out.len);
     try testing.expectEqual(@as(u8, 0xaa), out[0][0]);
     try testing.expectEqual(@as(u8, 0xbb), out[1][0]);
+}
+
+test "secp256r1_strict_public_keys: error texts equal sui-types 1.86.1 (r1_strict.jsonl)" {
+    const conf = sig.conformance;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const no_jwks: conf.JwkList = .{ .items = &.{} };
+    var it = std.mem.tokenizeScalar(u8, conf.r1_strict_vectors, '\n');
+    while (it.next()) |line| {
+        const v = try std.json.parseFromSliceLeaky(conf.R1StrictVec, a, line, .{ .ignore_unknown_fields = true });
+        const ue = conf.envWithJwks(0, &v.flags, &no_jwks);
+        var author: Address = undefined;
+        _ = try std.fmt.hexToBytes(&author, v.author);
+        const bytes = try a.alloc(u8, v.sig.len / 2);
+        _ = try std.fmt.hexToBytes(bytes, v.sig);
+        const msg = try a.alloc(u8, v.msg.len / 2);
+        _ = try std.fmt.hexToBytes(msg, v.msg);
+        const scratch = try a.alloc(u8, sig.user.scratchLen(bytes.len));
+        var p: sig.user.Parsed = undefined;
+        try testing.expect(sig.user.parse(bytes, &p, scratch) == null);
+        const got = try authenticatorText(a, &ue, null, &p, &sig.user.intentDigest(msg), &author, scratch);
+        errdefer std.debug.print("{s}\n", .{v.id});
+        if (v.err) |want| {
+            try testing.expect(got == .reject);
+            try testing.expectEqualStrings(want, try got.reject.text(a));
+        } else try testing.expect(got == .ok);
+    }
+}
+
+test "flagsOf: secp256r1_strict_public_keys from protocol 146" {
+    const protocol = @import("protocol");
+    try testing.expect(!flagsOf(try protocol.get(145, .mainnet)).?.secp256r1_strict_public_keys);
+    try testing.expect(flagsOf(try protocol.get(146, .mainnet)).?.secp256r1_strict_public_keys);
 }
 
 test "an alias set that changed is read again before a local SignerSignatureAbsent" {

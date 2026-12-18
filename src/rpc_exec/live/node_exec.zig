@@ -230,7 +230,7 @@ pub const NodeExec = struct {
             self.ex.min_amplification = 1;
             self.ex.detail_acks = 0;
         }
-        self.ex.render = .{ .ctx = self, .make = makeRender };
+        self.ex.render = .{ .ctx = self, .make = makeRender, .object = objectFromStore };
         self.svc = .{ .gpa = gpa, .ex = self.ex.executor() };
         self.refresher = .{ .gpa = gpa, .io = io, .ex = &self.ex, .up = self.up, .label = epoch_from };
         self.ex.on_drive_error = self.refresher.hook();

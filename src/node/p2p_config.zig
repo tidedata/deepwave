@@ -1,4 +1,4 @@
-//! sui-node's `p2p-config` knobs (sui-config p2p.rs, mainnet-v1.83.1) as `deepwave run
+//! sui-node's `p2p-config` knobs (sui-config p2p.rs, mainnet-v1.86.1) as `deepwave run
 //! --p2p-opt KEY=VALUE`, KEY being the fullnode.yaml path under `p2p-config` (`fullnode_yaml.zig`
 //! emits one flag per key it finds). Unset keys keep sui-node's defaults. List values:
 //!
@@ -43,6 +43,10 @@ pub const Tuning = struct {
     max_checkpoint_summary_size: ?usize = null,
     /// `state-sync.use-get-checkpoint-contents-v2` (true).
     use_get_checkpoint_contents_v2: bool = true,
+    /// `state-sync.checkpoint-content-hedge-delay-ms`: a second peer is asked for a checkpoint's
+    /// contents after this long without an answer (0: never). Unset: deepwave's own `P2p.hedge_ms`
+    /// (sui-node: 300 ms on a full node).
+    checkpoint_content_hedge_delay_ms: ?u64 = null,
     peer_scoring_window_ms: ?u64 = null,
     exploration_probability: ?f64 = null,
     peer_failure_rate: ?f64 = null,
@@ -89,6 +93,12 @@ fn prob(v: []const u8) SetError!f64 {
     return f;
 }
 
+/// `StateSyncConfig::checkpoint_content_hedge_delay`: what a configured delay means for
+/// `P2p.hedge_ms` (0 turns hedging off).
+pub fn hedgeMs(delay_ms: u64) u64 {
+    return if (delay_ms == 0) std.math.maxInt(u64) else delay_ms;
+}
+
 /// `--p2p-opt KEY=VALUE`.
 pub fn set(t: *Tuning, kv: []const u8) SetError!void {
     const eq = std.mem.indexOfScalar(u8, kv, '=') orelse return error.BadP2pOpt;
@@ -133,6 +143,8 @@ pub fn set(t: *Tuning, kv: []const u8) SetError!void {
         t.max_checkpoint_summary_size = try int(usize, v);
     } else if (E(u8, k, "state-sync.use-get-checkpoint-contents-v2")) {
         t.use_get_checkpoint_contents_v2 = try boolean(v);
+    } else if (E(u8, k, "state-sync.checkpoint-content-hedge-delay-ms")) {
+        t.checkpoint_content_hedge_delay_ms = try int(u64, v);
     } else if (E(u8, k, "state-sync.peer-scoring-window-ms")) {
         t.peer_scoring_window_ms = try int(u64, v);
     } else if (E(u8, k, "state-sync.exploration-probability")) {
@@ -227,6 +239,12 @@ test "p2p_config: keys, defaults, lists" {
     try std.testing.expectEqual(@as(?u64, 60000), t.peer_failure_cooldown_ms);
     try std.testing.expect(!t.use_get_checkpoint_contents_v2);
     try std.testing.expectEqual(@as(?f64, 0.25), t.exploration_probability);
+    // p2p.rs `checkpoint_content_hedge_delay_defaults_by_role`: an explicit value wins, 0 is off
+    try std.testing.expect(t.checkpoint_content_hedge_delay_ms == null);
+    try set(&t, "state-sync.checkpoint-content-hedge-delay-ms=500");
+    try std.testing.expectEqual(@as(u64, 500), hedgeMs(t.checkpoint_content_hedge_delay_ms.?));
+    try set(&t, "state-sync.checkpoint-content-hedge-delay-ms=0");
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), hedgeMs(t.checkpoint_content_hedge_delay_ms.?));
     try std.testing.expectError(error.UnknownP2pOpt, set(&t, "discovery.bogus=1"));
     try std.testing.expectError(error.BadP2pOpt, set(&t, "state-sync.peer-failure-rate=2"));
     try std.testing.expect(known("state-sync.max-checkpoint-lookahead"));

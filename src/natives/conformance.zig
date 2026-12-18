@@ -575,7 +575,21 @@ fn runNativesCuts(ctx: *harness.Ctx) !void {
     try ctx.forEachName(all.items, {}, runFile);
 }
 
+/// What protocol 146 changed (`zui-truth-sui-natives natives-v146`), kept in the repo.
+const v146_vectors = @embedFile("testdata/v146.jsonl");
+
 fn runNatives(ctx: *harness.Ctx) !void {
+    {
+        var genesis: Genesis = .init(ctx, fileBuiltin(v146_vectors));
+        defer genesis.arena.deinit();
+        var it = harness.lines(v146_vectors);
+        while (it.next()) |line| {
+            if (line.len == 0) continue;
+            if (ctx.done()) return;
+            ctx.nextItem();
+            try runItem(ctx, &genesis, line);
+        }
+    }
     const names = try ctx.listFiles("vectors/natives", ".jsonl");
     defer ctx.freeNames(names);
     if (ctx.opts.filter != null) {

@@ -10,6 +10,7 @@ const protocol = @import("protocol");
 const exec = @import("exec");
 const serve = @import("serve");
 const hash = @import("hash");
+const regulation = @import("regulation.zig");
 
 const Allocator = std.mem.Allocator;
 const Id = [32]u8;
@@ -213,7 +214,7 @@ fn withdrawalValidity(arena: Allocator, c: *const ValidityCtx, td: *const types.
                 .Sender => {},
                 .Sponsor => return try userInput(arena, "Invalid withdraw reservation: Explicit sponsor withdrawals are not yet supported", .{}),
                 .SenderAllowance => if (!protocol.derived.enableAllowances(cfg)) return try userInput(arena, "Feature is not supported: Allowance withdrawals are not enabled", .{}),
-                .FrozenAddress => return try userInput(arena, "Feature is not supported: Frozen address withdrawals are not enabled", .{}),
+                .FrozenAddress => if (!ff.enable_coin_regulation) return try userInput(arena, "Feature is not supported: Frozen address withdrawals are not enabled", .{}),
             }
             switch (w.reservation) {
                 .MaxAmountU64 => |amt| if (amt == 0) return try userInput(arena, "Invalid withdraw reservation: Balance withdraw reservation amount must be non-zero", .{}),
@@ -1179,22 +1180,47 @@ fn isGasCoinType(raw: []const u8) bool {
 
 /// `check_gas` (non-gasless), `check_objects`, `check_replay_protection` and
 /// `check_receiving_objects`. `inputs` holds every loaded input, the mock gas coin included.
-pub fn transactionInput(arena: Allocator, cfg: *const protocol.ProtocolConfig, rgp: u64, td: *const types.TransactionDataV1, inputs: []const Loaded, recv: []const Receiving, recv_objs: []const ?[]const u8) Error!?Fail {
-    return transactionInputOpts(arena, cfg, rgp, td, inputs, recv, recv_objs, .signing);
+pub fn transactionInput(arena: Allocator, cfg: *const protocol.ProtocolConfig, rgp: u64, epoch: u64, td: *const types.TransactionDataV1, inputs: []const Loaded, recv: []const Receiving, recv_objs: []const ?[]const u8) Error!?Fail {
+    return transactionInputOpts(arena, cfg, rgp, epoch, td, inputs, recv, recv_objs, .signing);
 }
 
 /// What the input checks are for. Signing and simulate with checks run `check_transaction_input`.
-/// A certified transaction runs `check_certificate_input`, which skips the allowance
-/// declarations: the allowance's own Move checks judge the consensus-sequenced state.
+/// A certified transaction runs `check_certificate_input`, which skips the pre-execution charge
+/// (execution settles it against whatever budget the certificate carries), the allowance
+/// declarations (the allowance's own Move checks judge the consensus-sequenced state) and the
+/// receiving objects: one an earlier transaction received meanwhile aborts in `receive`.
 pub const InputMode = enum { signing, certificate };
 
-pub fn transactionInputOpts(arena: Allocator, cfg: *const protocol.ProtocolConfig, rgp: u64, td: *const types.TransactionDataV1, inputs: []const Loaded, recv: []const Receiving, recv_objs: []const ?[]const u8, mode: InputMode) Error!?Fail {
+pub fn transactionInputOpts(arena: Allocator, cfg: *const protocol.ProtocolConfig, rgp: u64, epoch: u64, td: *const types.TransactionDataV1, inputs: []const Loaded, recv: []const Receiving, recv_objs: []const ?[]const u8, mode: InputMode) Error!?Fail {
     if (try gasInput(arena, cfg, rgp, td, inputs)) |f| return f;
-    // check_transaction_input_inner (check_objects, replay protection), then
-    // check_allowance_inputs, then check_receiving_objects
-    if (try objectsInput(arena, cfg, td, inputs, &.{}, &.{})) |f| return f;
-    if (mode == .signing) if (try allowanceInputs(arena, td, inputs)) |f| return f;
-    return objectsInput(arena, cfg, td, inputs, recv, recv_objs);
+    // check_transaction_input_inner (the seize rules, also for certificates: nothing in Move
+    // authorizes a seize; check_objects, replay protection), then check_pre_execution_charge,
+    // check_allowance_inputs and check_receiving_objects
+    if (cfg.feature_flags.enable_coin_regulation) if (try regulation.checkSeizeAuthInputs(arena, td, inputs, epoch)) |f| return f;
+    if (try objectsInput(arena, cfg, epoch, td, inputs, &.{}, &.{})) |f| return f;
+    if (mode == .certificate) return null;
+    if (try preExecutionCharge(arena, cfg, td)) |f| return f;
+    if (try allowanceInputs(arena, td, inputs)) |f| return f;
+    return objectsInput(arena, cfg, epoch, td, inputs, recv, recv_objs);
+}
+
+/// `check_pre_execution_charge`: the budget covers the pre-execution charge on top of the minimum
+/// budget (`minimum_gas_budget`). Runs after `check_gas`, at signing and simulation only.
+fn preExecutionCharge(arena: Allocator, cfg: *const protocol.ProtocolConfig, td: *const types.TransactionDataV1) Error!?Fail {
+    const charge = exec.pre_execution.charge(&td.kind, cfg);
+    if (charge == 0) return null;
+    const budget = td.gas_data.budget;
+    const min_budget = (try minimumGasBudget(cfg, td.gas_data.price)) +| charge;
+    if (budget < min_budget) return try userInput(arena, "Gas budget: {d} is lower than min: {d}", .{ budget, min_budget });
+    return null;
+}
+
+/// sui-types gas.rs `minimum_gas_budget`.
+fn minimumGasBudget(cfg: *const protocol.ProtocolConfig, gas_price: u64) error{ProtocolConfigMissing}!u64 {
+    const base = try cfg.get("base_tx_cost_fixed");
+    const v3 = protocol.gas.bumpOnlyEnabled(try cfg.get("gas_model_version"));
+    // gas_price < max_gas_price (`check_gas_price`): no overflow
+    return if (v3 or cfg.feature_flags.txn_base_cost_as_multiplier) base *% gas_price else base;
 }
 
 /// `TransactionData::check_allowance_inputs`: each `WithdrawFrom::SenderAllowance` names an
@@ -1297,19 +1323,21 @@ fn writeTypeTag(w: *std.Io.Writer, t: *const types.TypeTag) std.Io.Writer.Error!
 }
 
 /// `check_dev_inspect_input` (checks disabled): no non-immutable object twice, then `check_gas`
-/// without the ownership pass (check_gas_balance repeats it, so the same failures).
-pub fn devInspectInput(arena: Allocator, cfg: *const protocol.ProtocolConfig, rgp: u64, td: *const types.TransactionDataV1, inputs: []const Loaded) Error!?Fail {
+/// without the ownership pass (check_gas_balance repeats it, so the same failures), then the
+/// seize rules.
+pub fn devInspectInput(arena: Allocator, cfg: *const protocol.ProtocolConfig, rgp: u64, epoch: u64, td: *const types.TransactionDataV1, inputs: []const Loaded) Error!?Fail {
     for (inputs, 0..) |*l, i| if (l.owner != .Immutable and !l.view.is_package) {
         for (inputs[0..i]) |*p| if (std.mem.eql(u8, &p.view.id, &l.view.id)) {
             return try userInput(arena, "Mutable object {s} cannot appear more than one in one transaction", .{hex(&l.view.id).s()});
         };
     };
-    return gasInput(arena, cfg, rgp, td, inputs);
+    if (try gasInput(arena, cfg, rgp, td, inputs)) |f| return f;
+    if (cfg.feature_flags.enable_coin_regulation) return regulation.checkSeizeAuthInputs(arena, td, inputs, epoch);
+    return null;
 }
 
 /// `check_gas` for a priced transaction.
 fn gasInput(arena: Allocator, cfg: *const protocol.ProtocolConfig, rgp: u64, td: *const types.TransactionDataV1, inputs: []const Loaded) Error!?Fail {
-    const ff = &cfg.feature_flags;
     // gasless: SuiGasStatus::new(gasless_max_computation_units * rgp, rgp, rgp), no balance checks
     if (isGasless(cfg, td)) {
         if ((try cfg.get("gas_model_version")) >= 4 and rgp >= (try cfg.get("max_gas_price")))
@@ -1341,9 +1369,7 @@ fn gasInput(arena: Allocator, cfg: *const protocol.ProtocolConfig, rgp: u64, td:
     // check_gas_objects (twice in Rust: gas_ownership_checks, then check_gas_balance)
     for (gas_objs.items) |g| if (g.owner != .AddressOwner) return try userInput(arena, "Gas object is not an owned object with owner: {s}", .{try ownerDebug(arena, g.owner)});
     const max_budget = try cfg.get("max_tx_gas");
-    const base = try cfg.get("base_tx_cost_fixed");
-    const v3 = protocol.gas.bumpOnlyEnabled(gm);
-    const min_cost = if (v3 or ff.txn_base_cost_as_multiplier) base *% price else base;
+    const min_cost = try minimumGasBudget(cfg, price);
     if (budget > max_budget) return try userInput(arena, "Gas budget: {d} is higher than max: {d}", .{ budget, max_budget });
     if (budget < min_cost) return try userInput(arena, "Gas budget: {d} is lower than min: {d}", .{ budget, min_cost });
     var bal: u128 = if (ab_gas) budget else reserved;
@@ -1357,7 +1383,7 @@ fn gasInput(arena: Allocator, cfg: *const protocol.ProtocolConfig, rgp: u64, td:
 }
 
 /// `check_objects`, `check_replay_protection`, `check_receiving_objects`.
-pub fn objectsInput(arena: Allocator, cfg: *const protocol.ProtocolConfig, td: *const types.TransactionDataV1, inputs: []const Loaded, recv: []const Receiving, recv_objs: []const ?[]const u8) Error!?Fail {
+pub fn objectsInput(arena: Allocator, cfg: *const protocol.ProtocolConfig, epoch: u64, td: *const types.TransactionDataV1, inputs: []const Loaded, recv: []const Receiving, recv_objs: []const ?[]const u8) Error!?Fail {
     const ab_gas = gasPaidFromAddressBalance(td);
     // check_objects
     for (inputs, 0..) |*l, i| if (l.isMutable()) {
@@ -1371,6 +1397,9 @@ pub fn objectsInput(arena: Allocator, cfg: *const protocol.ProtocolConfig, td: *
     };
     const allow_empty = protocol.derived.enableCoinReservationObjRefs(cfg) and (ab_gas or only_reservations);
     if (inputs.len == 0 and !allow_empty) return try userInput(arena, "Wrong number of parameters for the transaction", .{});
+    // the SeizeAuths that let the sender use coins of frozen addresses or frozen coin ids
+    const regulated = cfg.feature_flags.enable_coin_regulation;
+    const auths: exec.freeze_list.SeizeAuths = if (regulated) try regulation.senderSeizeAuths(arena, td, inputs, epoch) else .{};
     for (inputs) |*l| {
         // "We skip checking a removed consensus object because it no longer exists."
         if (l.stream_ended) continue;
@@ -1378,7 +1407,7 @@ pub fn objectsInput(arena: Allocator, cfg: *const protocol.ProtocolConfig, td: *
         for (td.gas_data.payment) |r| if (std.mem.eql(u8, &r[0].@"0".@"0", &l.view.id)) {
             is_gas = true;
         };
-        const owner_addr: *const Id = if (is_gas) &td.gas_data.owner.@"0" else &td.sender.@"0";
+        const owner_addr: *const Id = if (is_gas) &td.gas_data.owner.@"0" else if (regulated) regulation.expectedOwner(arena, td, &auths, l) else &td.sender.@"0";
         if (try oneObject(arena, cfg, owner_addr, l)) |f| return f;
     }
     // check_replay_protection
@@ -1480,21 +1509,25 @@ pub fn fundsForSigning(arena: Allocator, cfg: *const protocol.ProtocolConfig, td
 
 /// `handle_coin_deny_list_checks`: the coin types of the input and receiving objects (the gas
 /// coin excluded) checked for the sender, and each withdrawal's type for its funder and the
-/// sender; v1 when the coin deny list is enabled and its state exists, then v2.
-pub fn coinDenyForSigning(arena: Allocator, cfg: *const protocol.ProtocolConfig, td: *const types.TransactionDataV1, state: anytype, inputs: []const Loaded, recv_objs: []const ?[]const u8, withdrawals: []const Withdraw) Error!?Fail {
+/// sender; v1 when the coin deny list is enabled and its state exists, then v2. With coin
+/// regulation, v2 skips the types the FreezeList regulates; `type_reads` counts those reads.
+pub fn coinDenyForSigning(arena: Allocator, cfg: *const protocol.ProtocolConfig, td: *const types.TransactionDataV1, state: anytype, inputs: []const Loaded, recv_objs: []const ?[]const u8, withdrawals: []const Withdraw, type_reads: *u64) Error!?Fail {
     const deny = exec.ptb.deny;
     const ff = &cfg.feature_flags;
     if (!ff.enable_coin_deny_list and !ff.enable_coin_deny_list_v2) return null;
-    const Entry = struct { ty: []const u8, addrs: std.ArrayList(Id) };
+    const Entry = struct { ty: []const u8, tag: types.TypeTag, addrs: std.ArrayList(Id) };
     var map: std.ArrayList(Entry) = .empty;
+    // entries by type: a transaction may name thousands of coin types with long names
+    var index: std.StringHashMapUnmanaged(usize) = .empty;
     const addTo = struct {
-        fn f(a: Allocator, m: *std.ArrayList(Entry), ty: []const u8, addr: *const Id) Allocator.Error!void {
-            const e = for (m.items) |*x| {
-                if (std.mem.eql(u8, x.ty, ty)) break x;
-            } else blk: {
-                try m.append(a, .{ .ty = ty, .addrs = .empty });
-                break :blk &m.items[m.items.len - 1];
-            };
+        fn f(a: Allocator, m: *std.ArrayList(Entry), ix: *std.StringHashMapUnmanaged(usize), tag: *const types.TypeTag, addr: *const Id) Allocator.Error!void {
+            const ty = try exec.ptb.deny.canonical(a, tag);
+            const gop = try ix.getOrPut(a, ty);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = m.items.len;
+                try m.append(a, .{ .ty = ty, .tag = tag.*, .addrs = .empty });
+            }
+            const e = &m.items[gop.value_ptr.*];
             for (e.addrs.items) |x| if (std.mem.eql(u8, &x, addr)) return;
             try e.addrs.append(a, addr.*);
         }
@@ -1506,12 +1539,11 @@ pub fn coinDenyForSigning(arena: Allocator, cfg: *const protocol.ProtocolConfig,
     for (objs.items) |raw| {
         if (raw.len >= 2 and raw[0] == 0 and raw[1] == 1) continue; // MoveObjectType::GasCoin
         const t = try objCoinType(arena, raw) orelse continue;
-        try addTo(arena, &map, try deny.canonical(arena, &t), sender);
+        try addTo(arena, &map, &index, &t, sender);
     }
     for (withdrawals) |w| {
-        const ty = try deny.canonical(arena, &w.coin);
-        try addTo(arena, &map, ty, sender);
-        try addTo(arena, &map, ty, &w.owner);
+        try addTo(arena, &map, &index, &w.coin, sender);
+        try addTo(arena, &map, &index, &w.coin, &w.owner);
     }
     if (map.items.len == 0) return null;
     std.mem.sort(Entry, map.items, {}, struct {
@@ -1529,12 +1561,22 @@ pub fn coinDenyForSigning(arena: Allocator, cfg: *const protocol.ProtocolConfig,
         if (try deny.checkSigningV1(arena, store, groups)) |d| return try deniedFail(arena, d);
     }
     if (ff.enable_coin_deny_list_v2) {
-        if (try deny.checkSigningV2(arena, store, groups)) |d| return try deniedFail(arena, d);
+        var legacy: []const deny.SigningGroup = groups;
+        if (ff.enable_coin_regulation) {
+            var n_types: usize = 0;
+            for (map.items) |*e| n_types += @intFromBool(!exec.freeze_list.isSui(&e.tag));
+            if (try regulation.addTypeReads(arena, cfg, type_reads, n_types)) |f| return f;
+            var kept: std.ArrayList(deny.SigningGroup) = .empty;
+            for (map.items, groups) |*e, g|
+                if (exec.freeze_list.isSui(&e.tag) or !try regulation.isMigrated(arena, state, &e.tag)) try kept.append(arena, g);
+            legacy = kept.items;
+        }
+        if (try deny.checkSigningV2(arena, store, legacy)) |d| return try deniedFail(arena, d);
     }
     return null;
 }
 
-fn deniedFail(arena: Allocator, d: exec.ptb.deny.Denied) Allocator.Error!Fail {
+pub fn deniedFail(arena: Allocator, d: exec.ptb.deny.Denied) Allocator.Error!Fail {
     return switch (d) {
         .pause => |t| try userInput(arena, "Coin type is globally paused for use: {s}", .{t}),
         .address => |a| try userInput(arena, "Address {s} is denied for coin {s}", .{ hex(&a.address).s(), a.coin_type }),
@@ -1581,6 +1623,7 @@ fn oneObject(arena: Allocator, cfg: *const protocol.ProtocolConfig, owner: *cons
                 const short = shortSystem(&s.id);
                 const ok = if (short) |x| switch (x) {
                     0xfa => cfg.feature_flags.enable_forwarding_addresses,
+                    0xcf => cfg.feature_flags.enable_coin_regulation,
                     0x5, 0xa, 0xc, 0xd, 0x403, 0x9 => true,
                     0x6, 0x8, 0xacc => s.mutability == .Immutable,
                     else => false,
@@ -1815,12 +1858,12 @@ test "signatureCompat: protocol 145 enables mainnet mldsa65_auth and rejects ML-
         0x00, 0x00, // value = 0
     };
 
-    const sigs_slice = [_]types.gen.CompressedSignature{.{ .Ed25519 = .{ .@"0" = @splat(0x11) } }};
+    const sigs_slice = [_]types.gen.CompressedSignature{.{ .Ed25519 = @splat(0x11) }};
 
     // Build MultiSigLegacy (flag 3 ++ BCS(MultiSigLegacy)).
     const legacy_inner = try bcs.encodeAlloc(types.hand.MultiSigLegacyOf(types.gen.CompressedSignature), a, &.{
         .sigs = &sigs_slice,
-        .bitmap = &roaring_zero,
+        .bitmap = .{ .@"0" = &roaring_zero },
         .multisig_pk = .{
             .pk_map = &.{
                 .{ .{ .@"0" = ed_b64 }, 1 },
@@ -1838,8 +1881,8 @@ test "signatureCompat: protocol 145 enables mainnet mldsa65_auth and rejects ML-
         .bitmap = 1,
         .multisig_pk = .{
             .pk_map = &.{
-                .{ .{ .Ed25519 = .{ .@"0" = ed_pk } }, 1 },
-                .{ .{ .MLDSA65 = .{ .@"0" = mldsa_raw[1..].* } }, 1 },
+                .{ .{ .Ed25519 = ed_pk }, 1 },
+                .{ .{ .MLDSA65 = mldsa_raw[1..].* }, 1 },
             },
             .threshold = 1,
         },
@@ -1854,11 +1897,11 @@ test "signatureCompat: protocol 145 enables mainnet mldsa65_auth and rejects ML-
 
     // v144 mainnet: mldsa65_auth off -> both formats rejected as not enabled.
     try std.testing.expectEqualStrings(
-        "Feature is not supported: ML-DSA-65 multisig members are not enabled on this network",
+        "Error checking transaction input objects: Feature is not supported: ML-DSA-65 multisig members are not enabled on this network",
         (try signatureCompat(a, v144_main, &.{legacy_sig})).?.message,
     );
     try std.testing.expectEqualStrings(
-        "Feature is not supported: ML-DSA-65 multisig members are not enabled on this network",
+        "Error checking transaction input objects: Feature is not supported: ML-DSA-65 multisig members are not enabled on this network",
         (try signatureCompat(a, v144_main, &.{upgraded_sig})).?.message,
     );
 
@@ -1870,8 +1913,53 @@ test "signatureCompat: protocol 145 enables mainnet mldsa65_auth and rejects ML-
     for ([_]*const protocol.ProtocolConfig{ v145_main, v145_test }) |cfg| {
         try std.testing.expect((try signatureCompat(a, cfg, &.{upgraded_sig})) == null);
         try std.testing.expectEqualStrings(
-            "Feature is not supported: ML-DSA-65 multisig members are not supported in the legacy multisig format",
+            "Error checking transaction input objects: Feature is not supported: ML-DSA-65 multisig members are not supported in the legacy multisig format",
             (try signatureCompat(a, cfg, &.{legacy_sig})).?.message,
         );
     }
+}
+
+// `check_transaction_input` of sui-transaction-checks on the vectors of exec's
+// `testdata/pre_exec.jsonl.zst`: what signing said, and what a certificate is spared.
+test "check_pre_execution_charge: budgets around the charge (Rust-made vectors)" {
+    const vectors = exec.ptb.pre_exec_vectors;
+    var ar: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer ar.deinit();
+    const arena = ar.allocator();
+    var pkgs = try vectors.systemPackages(arena);
+    var n: usize = 0;
+    var short: usize = 0;
+    for (try vectors.lines(arena)) |*v| {
+        errdefer std.debug.print("{s}\n", .{v.name});
+        const cfg = try protocol.get(v.pv, .mainnet);
+        const td = (try bcs.decode(types.TransactionData, arena, try vectors.unhex(arena, v.tx))).V1;
+        var objs: std.AutoHashMapUnmanaged(Id, []const u8) = .empty;
+        for (v.objects) |h| {
+            const raw = try vectors.unhex(arena, h);
+            try objs.put(arena, (try ObjectView.parse(raw)).id, raw);
+        }
+        var kinds: std.ArrayList(InputKind) = .empty;
+        var recv: std.ArrayList(Receiving) = .empty;
+        try std.testing.expect(try inputKinds(arena, &td, &kinds, &recv) == null);
+        var inputs: std.ArrayList(Loaded) = .empty;
+        for (kinds.items) |k| {
+            const raw = objs.get(k.id().*) orelse pkgs.system.get(k.id().*).?.items[0].raw;
+            const view = try ObjectView.parse(raw);
+            const obj = try bcs.decode(types.Object, arena, raw);
+            try inputs.append(arena, .{ .kind = k, .raw = raw, .view = view, .owner = obj.owner });
+        }
+        const got = try transactionInput(arena, cfg, v.rgp, 0, &td, inputs.items, &.{}, &.{});
+        if (v.signing) |want| {
+            try std.testing.expectEqualStrings(want, (got orelse return error.TestUnexpectedResult).message);
+            if (std.mem.indexOf(u8, want, "is lower than min") != null) short += 1;
+            const cert = try transactionInputOpts(arena, cfg, v.rgp, 0, &td, inputs.items, &.{}, &.{}, .certificate);
+            if (cert) |c| try std.testing.expect(std.mem.indexOf(u8, c.message, "is lower than min") == null);
+        } else if (got) |g| {
+            std.debug.print("{s}: zui {s}, Rust accepts\n", .{ v.name, g.message });
+            return error.TestUnexpectedResult;
+        }
+        n += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3 * (18 + 10 + 2 + 30) + 3), n);
+    try std.testing.expectEqual(@as(usize, 20), short);
 }

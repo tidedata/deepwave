@@ -8,6 +8,8 @@
 //!     pay, an aborted PTB after a StoreExecutionTimeObservations setup call); a new system package
 //!     (0xdee9) whose modules run `init` (one-time witness, shared/owned/frozen objects, an event),
 //!     alone, after safe mode, and after an in-place upgrade of 0x2 in the same ChangeEpoch.
+//!   At 147 (1.86.1, epoch_vectors_147): genesis with its FreezeList, a plain advance epoch, and
+//!     FreezeListCreate over that state without 0xcf, alone and before a safe-mode abort.
 //! deepwave must produce the same effects and events bytes. A genesis line resets the state; the
 //! following lines run over the objects deepwave's own genesis wrote (equal to Rust's: the effects
 //! carry every object's digest).
@@ -24,6 +26,7 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const Id = [32]u8;
 const vectors = @embedFile("../testdata/epoch_vectors.jsonl.zst");
+const vectors_147 = @embedFile("../testdata/epoch_vectors_147.jsonl.zst");
 
 fn unhex(a: Allocator, s: []const u8) ![]u8 {
     const out = try a.alloc(u8, s.len / 2);
@@ -72,11 +75,22 @@ fn decompress(a: Allocator, compressed: []const u8) ![]u8 {
 }
 
 test "genesis and end of epoch (safe mode, new system package with init): effects as Rust at 141 and 142" {
+    const pvs = try runVectors(vectors, .{ 141, 142 });
+    try testing.expect(pvs[0] >= 15 and pvs[1] >= 15);
+}
+
+test "genesis and end of epoch at 147: FreezeListCreate, effects as Rust" {
+    const pvs = try runVectors(vectors_147, .{ 147, 0 });
+    try testing.expectEqual(@as(usize, 7), pvs[0]);
+}
+
+/// Every line of `z`; how many ran at each of `at`, which must be all of them.
+fn runVectors(z: []const u8, at: [2]u64) ![2]usize {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     defer movecall.releaseThreadCaches();
-    const text = try decompress(a, vectors);
+    const text = try decompress(a, z);
     var lines = std.mem.tokenizeScalar(u8, text, '\n');
     var src: Src = .{};
     var ivs: std.ArrayList(sys.InputVersion) = .empty;
@@ -100,7 +114,15 @@ test "genesis and end of epoch (safe mode, new system package with init): effect
         _ = try std.fmt.hexToBytes(&digest, v.get("digest").?.string);
         try testing.expectEqualSlices(u8, &digest, &types.digest.transactionDataDigest(data));
         const env: sys.Env = .{ .cfg = cfg, .epoch = @intCast(v.get("epoch").?.integer), .epoch_start_ms = @intCast(v.get("epoch_start_ms").?.integer), .tx_digest = digest };
-        const res = try sys.execute(a, &env, data, &td.V1, ivs.items, src.source());
+        // the genesis state without one object (FreezeListCreate)
+        var over = src;
+        if (v.get("drop")) |h| {
+            var id: Id = undefined;
+            _ = try std.fmt.hexToBytes(&id, h.string);
+            over.objects = try src.objects.clone(a);
+            try testing.expect(over.objects.remove(id));
+        }
+        const res = try sys.execute(a, &env, data, &td.V1, ivs.items, over.source());
         const out = switch (res) {
             .done => |o| o,
             .unsupported => |why| {
@@ -130,10 +152,10 @@ test "genesis and end of epoch (safe mode, new system package with init): effect
             }
         }
         n += 1;
-        if (pv == 141) pvs[0] += 1 else if (pv == 142) pvs[1] += 1;
+        if (pv == at[0]) pvs[0] += 1 else if (pv == at[1]) pvs[1] += 1;
     }
-    try testing.expect(pvs[0] >= 15 and pvs[1] >= 15);
     try testing.expectEqual(pvs[0] + pvs[1], n);
+    return pvs;
 }
 
 // ---- per-kind EndOfEpoch asserts (execution_engine.rs `execution_loop`) ---------------------

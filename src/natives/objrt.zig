@@ -109,6 +109,69 @@ fn collect(gpa: Allocator, v: *const Value, l: *const ALayout, in_uid: bool, out
     }
 }
 
+/// `Balance::is_balance_layout`: the `T` of a `0x2::balance::Balance<T>` with one field.
+pub fn balanceParam(s: *const AStruct) ?*const TypeTag {
+    const t = &s.type_;
+    for (t.address.@"0"[0..31]) |b| if (b != 0) return null;
+    if (t.address.@"0"[31] != 2 or !std.mem.eql(u8, t.module.@"0", "balance") or !std.mem.eql(u8, t.name.@"0", "Balance")) return null;
+    if (t.type_args.len != 1 or s.fields.len != 1) return null;
+    return &t.type_args[0];
+}
+
+/// `layout_contains_balance`.
+pub fn containsBalance(l: *const ALayout) bool {
+    return switch (l.*) {
+        .vector => |el| containsBalance(el),
+        .@"struct" => |s| balanceParam(s) != null or for (s.fields) |*f| {
+            if (containsBalance(&f.layout)) break true;
+        } else false,
+        .@"enum" => |e| variants: for (e.variants) |*v| {
+            for (v.fields) |*f| if (containsBalance(&f.layout)) break :variants true;
+        } else false,
+        else => false,
+    };
+}
+
+/// `BalancesBefore` (object_runtime/balance_tracking.rs): what the objects a transaction read
+/// from storage held. Rust keeps a total per owner and type; only whether it is zero is used, so
+/// this keeps the types with a nonzero balance.
+pub const BalancesBefore = struct {
+    /// `contained_uids`: every UID in the objects read (with repeats).
+    uids: std.ArrayList(Id) = .empty,
+    /// The `T` of the nonzero `Balance<T>`s (with repeats: a transaction can hold too many types
+    /// to look each one up here, `touchedTypes` sorts them).
+    types: std.ArrayList(TypeTag) = .empty,
+
+    pub fn addType(b: *BalancesBefore, gpa: Allocator, t: *const TypeTag) Allocator.Error!void {
+        const n = b.types.items.len;
+        for (b.types.items[n - @min(n, 8) ..]) |*x| if (tagEql(x, t)) return;
+        try b.types.append(gpa, t.*);
+    }
+
+    /// `walk_contents` of a loaded child or received object.
+    fn record(b: *BalancesBefore, gpa: Allocator, uids: []const Id, v: *const Value, l: *const ALayout) Allocator.Error!void {
+        try b.uids.appendSlice(gpa, uids);
+        if (containsBalance(l)) try b.walk(gpa, v, l);
+    }
+
+    pub fn walk(b: *BalancesBefore, gpa: Allocator, v: *const Value, l: *const ALayout) Allocator.Error!void {
+        switch (l.*) {
+            .vector => |el| if (v.* == .vector) for (v.vector) |*e| try b.walk(gpa, e, el),
+            .@"struct" => |s| if (balanceParam(s)) |t| {
+                if (v.@"struct"[0].u64 != 0) try b.addType(gpa, t);
+            } else for (v.@"struct", s.fields) |*f, *fl| try b.walk(gpa, f, &fl.layout),
+            .@"enum" => |e| {
+                const va = v.variant;
+                for (e.variants) |*vr| if (vr.key.tag == va.tag) {
+                    for (va.fields, vr.fields) |*f, *fl| try b.walk(gpa, f, &fl.layout);
+                    break;
+                };
+            },
+            else => {},
+        }
+    }
+};
+
 pub fn idLess(_: void, a: Id, b: Id) bool {
     return std.mem.order(u8, &a, &b) == .lt;
 }
@@ -312,7 +375,9 @@ pub const ChildObject = struct {
 };
 
 pub const Transfer = struct { owner: Owner, ty: *const TypeTag, value: Value };
-pub const Event = struct { ty: *const TypeTag, value: Value };
+/// `layout_fits`: the VM the event was emitted in gives a layout for its type
+/// (`runtime_type_layout`, which `take_user_events` calls on that same VM).
+pub const Event = struct { ty: *const TypeTag, value: Value, layout_fits: bool = true };
 pub const AccAction = enum(u8) { merge = 0, split = 1 };
 pub const AccValue = union(enum) { u64: u64, event_ref: u64 };
 pub const AccEvent = struct { accumulator_id: Id, action: AccAction, target_addr: Id, target_ty: *const TypeTag, value: AccValue };
@@ -333,11 +398,12 @@ pub const Loaded = struct { info: CacheInfo, child: *ChildObject };
 pub const Fetch = union(enum) { err: VmError, mismatched, loaded: Loaded };
 pub const Receive = union(enum) { err: VmError, none, mismatched, loaded: Value };
 
-const framework_objects = [_]u16{ 0x5, 0x6, 0x7, 0x8, 0x403, 0x9, 0xacc, 0xc, 0xd, 0xa, 0xfa };
+const framework_objects = [_]u16{ 0x5, 0x6, 0x7, 0x8, 0x403, 0x9, 0xacc, 0xc, 0xd, 0xa, 0xfa, 0xcf };
 
 /// exec-history-vm: how many of `framework_objects` each execution version knows (v0: system
 /// state and clock; v1 adds authenticator state; v2 randomness and deny list; v3 bridge,
-/// accumulator root, coin and display registries, address alias; latest the forwarding registry).
+/// accumulator root, coin and display registries, address alias; latest the forwarding registry
+/// and the freeze list).
 const framework_objects_by_version = [_]usize{ 2, 3, 5, 10, framework_objects.len };
 
 fn isFrameworkObject(id: *const Id, cfg: *const ProtocolConfig) bool {
@@ -405,6 +471,9 @@ pub const ObjectRuntime = struct {
     deleted_ids: std.AutoArrayHashMapUnmanaged(Id, void) = .empty,
     transfers: std.AutoArrayHashMapUnmanaged(Id, Transfer) = .empty,
     events: std.ArrayList(Event) = .empty,
+    /// Events of earlier commands, which `take_user_events` took away (here they stay in `events`):
+    /// the event count limit of `emit_event` is per command.
+    events_taken: usize = 0,
     acc_events: std.ArrayList(AccEvent) = .empty,
     total_events_size: u64 = 0,
     total_events_emitted: u64 = 0,
@@ -418,6 +487,10 @@ pub const ObjectRuntime = struct {
     /// `ObjectRuntime::clock`: the Clock loaded by the first `clock::borrow`; every later borrow
     /// in the transaction references the same value.
     clock: ?*Value = null,
+
+    /// `balances_before`: set when the transaction's balances are tracked (a user transaction
+    /// under `enable_coin_regulation`); the objects it reads are then recorded.
+    before: ?BalancesBefore = null,
 
     /// `ScratchRuntime` (its own extension in Rust; it lives here).
     scratch: std.AutoHashMapUnmanaged(Id, ScratchEntry) = .empty,
@@ -528,10 +601,10 @@ pub const ObjectRuntime = struct {
         return .{ .ok = result };
     }
 
-    pub fn emitEvent(rt: *ObjectRuntime, gpa: Allocator, cfg: *const ProtocolConfig, ty: *const TypeTag, v: Value) Allocator.Error!?VmError {
+    pub fn emitEvent(rt: *ObjectRuntime, gpa: Allocator, cfg: *const ProtocolConfig, ty: *const TypeTag, v: Value, layout_fits: bool) Allocator.Error!?VmError {
         const max: u64 = @intCast(cfg.getOpt("max_num_event_emit") orelse std.math.maxInt(u64));
-        if (rt.events.items.len >= max) return memErr(Mem.EVENT_COUNT);
-        try rt.events.append(gpa, .{ .ty = ty, .value = v });
+        if (rt.events.items.len - rt.events_taken >= max) return memErr(Mem.EVENT_COUNT);
+        try rt.events.append(gpa, .{ .ty = ty, .value = v, .layout_fits = layout_fits });
         rt.total_events_emitted += 1;
         return null;
     }
@@ -684,6 +757,7 @@ pub const ObjectRuntime = struct {
             co.value = v;
             co.fp = .{ .preexisting = .{ .owner = parent, .ty = ty, .value = v } };
             const uids = try allUids(gpa, &v, alayout);
+            if (rt.before) |*b| try b.record(gpa, uids, &v, alayout);
             rt.loaded_child_value_size = loaded_size;
             if (rt.root_version.get(parent)) |rv| {
                 for (uids) |u| {
@@ -755,6 +829,7 @@ pub const ObjectRuntime = struct {
                 else => return .{ .err = .{ .status = .FAILED_TO_DESERIALIZE_RESOURCE } },
             };
             const uids = try allUids(gpa, &v, alayout);
+            if (rt.before) |*b| try b.record(gpa, uids, &v, alayout);
             for (uids) |u| {
                 try rt.root_version.put(gpa, u, version);
                 if (!std.mem.eql(u8, &u, &child)) try rt.wrapped.put(gpa, u, child);

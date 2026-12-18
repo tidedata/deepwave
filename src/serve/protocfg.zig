@@ -140,16 +140,17 @@ fn writeGaslessValue(w: *proto.Writer, list: []const protocol.types.GaslessToken
     try w.end(lv);
 }
 
-/// The sui-node release deepwave answers as by default (DROP-IN target): sui-node 1.83.1, whose
-/// MAX_PROTOCOL_VERSION is 141. Its ProtocolConfig struct has no field 1.84 added
-/// (`protocol.release_fields`), so GetEpoch `protocol_config` must not list them at any version.
-pub const drop_in_release_max: u64 = 141;
+/// The sui-node release deepwave answers as by default (DROP-IN target): sui-node 1.86.1, whose
+/// MAX_PROTOCOL_VERSION is 147. GetEpoch `protocol_config` lists the fields that release has, at
+/// any version; an older release's struct lacks the newer ones (`protocol.release_fields`).
+pub const drop_in_release_max: u64 = 147;
 
 /// Sui release lines and their MAX_PROTOCOL_VERSION (sui-protocol-config `MAX_PROTOCOL_VERSION`).
 const release_lines = [_]struct { line: []const u8, max: u64 }{
     .{ .line = "1.83", .max = 141 },
     .{ .line = "1.84", .max = 142 },
     .{ .line = "1.85", .max = 145 },
+    .{ .line = "1.86", .max = 147 },
 };
 
 /// `--rpc-release` value: a release (`1.83`, `1.83.1`, `v1.84.0`, `mainnet-v1.83.1`) or a bare
@@ -174,8 +175,8 @@ pub fn parseRelease(text: []const u8) ?u64 {
 
 /// The release a GetEpoch answer renders as: the configured one, raised to the chain's current
 /// protocol version. A sui-node still following the chain at protocol `current_pv` runs a release
-/// whose max is at least that (an older one halts at the epoch change), so once mainnet is on 142
-/// every real node lists the 1.84 fields, past epochs included.
+/// whose max is at least that (an older one halts at the epoch change), so an older
+/// `--rpc-release` ends at the next protocol upgrade.
 pub fn effectiveRelease(configured: u64, current_pv: u64) u64 {
     return @min(@max(configured, current_pv), protocol.max_protocol_version);
 }
@@ -280,24 +281,28 @@ test "release names and the effective release" {
     try std.testing.expectEqual(@as(?u64, 141), parseRelease("141"));
     try std.testing.expectEqual(@as(?u64, 145), parseRelease("1.85"));
     try std.testing.expectEqual(@as(?u64, 145), parseRelease("mainnet-v1.85.3"));
-    try std.testing.expectEqual(@as(?u64, null), parseRelease("1.86"));
+    try std.testing.expectEqual(@as(?u64, 147), parseRelease("1.86"));
+    try std.testing.expectEqual(@as(?u64, 147), parseRelease("mainnet-v1.86.1"));
+    try std.testing.expectEqual(@as(?u64, null), parseRelease("1.87"));
     try std.testing.expectEqual(@as(?u64, null), parseRelease("1.831"));
     try std.testing.expectEqual(@as(?u64, null), parseRelease("999"));
     try std.testing.expectEqual(@as(?u64, null), parseRelease("1.83.x"));
-    try std.testing.expectEqual(@as(u64, 141), effectiveRelease(drop_in_release_max, 104));
-    try std.testing.expectEqual(@as(u64, 141), effectiveRelease(drop_in_release_max, 141));
-    try std.testing.expectEqual(@as(u64, 142), effectiveRelease(drop_in_release_max, 142));
+    try std.testing.expectEqual(@as(u64, 147), effectiveRelease(drop_in_release_max, 104));
+    try std.testing.expectEqual(@as(u64, 147), effectiveRelease(drop_in_release_max, 145));
+    try std.testing.expectEqual(@as(u64, 141), effectiveRelease(141, 104));
+    try std.testing.expectEqual(@as(u64, 141), effectiveRelease(141, 141));
+    try std.testing.expectEqual(@as(u64, 142), effectiveRelease(141, 142));
     try std.testing.expectEqual(@as(u64, 142), effectiveRelease(142, 104));
 }
 
 test "a 1.83.1 node lists no 1.84 field (DROP-IN-STATUS round 1, SDK getProtocolConfig)" {
-    const cfg = try protocol.get(drop_in_release_max, .mainnet);
+    const cfg = try protocol.get(141, .mainnet);
     var tree = try mask.Tree.parse(std.testing.allocator, "*");
     defer tree.deinit(std.testing.allocator);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const buf = try arena.allocator().alloc(u8, 256 * 1024);
-    inline for (.{ drop_in_release_max, protocol.max_protocol_version }) |rel| {
+    inline for (.{ 141, protocol.max_protocol_version }) |rel| {
         var w = proto.Writer.init(buf);
         try write(arena.allocator(), &w, cfg, tree.mask(), rel);
         const out = w.bytesWritten();
@@ -344,8 +349,8 @@ fn testField(msg: []const u8, num: u64) ?[]const u8 {
 
 test "GetEpoch protocol_config is byte-identical to sui-node 1.83.1 at epoch 1305 (vector)" {
     // sui-node 1.83.1 on a production node, 2026-11-08: GetEpoch read_mask epoch,protocol_config
-    // (protocol 141). deepwave's node default (drop_in_release_max) must render the same bytes; the
-    // 1.84 field set (release 142) must not (DROP-IN-STATUS round 1: 4 SDK getProtocolConfig diffs).
+    // (protocol 141). `--rpc-release 1.83` must render the same bytes; a newer release's field
+    // set must not (DROP-IN-STATUS round 1: 4 SDK getProtocolConfig diffs).
     const resp = @embedFile("vectors/protocfg/getepoch-1305-sui-node-1.83.1.bin");
     const epoch_msg = testField(resp, 1) orelse return error.TestUnexpectedResult;
     const want = testField(epoch_msg, 9) orelse return error.TestUnexpectedResult;
@@ -361,12 +366,29 @@ test "GetEpoch protocol_config is byte-identical to sui-node 1.83.1 at epoch 130
     const buf = try arena.allocator().alloc(u8, 256 * 1024);
     {
         var w = proto.Writer.init(buf);
-        try write(arena.allocator(), &w, cfg, tree.mask(), effectiveRelease(drop_in_release_max, pv));
+        try write(arena.allocator(), &w, cfg, tree.mask(), effectiveRelease(141, pv));
         try std.testing.expectEqualSlices(u8, want, w.bytesWritten());
     }
     {
         var w = proto.Writer.init(buf);
         try write(arena.allocator(), &w, cfg, tree.mask(), protocol.max_protocol_version);
         try std.testing.expect(!std.mem.eql(u8, want, w.bytesWritten()));
+    }
+}
+
+test "protocol_config is byte-identical to sui-node 1.86.1's protocol_config_to_proto (mainnet 145 and 147)" {
+    // tools/truth/rpc-misc `protocol-config`: what a 1.86.1 node answers while mainnet is still
+    // on 145, and after the upgrade to 147
+    var tree = try mask.Tree.parse(std.testing.allocator, "*");
+    defer tree.deinit(std.testing.allocator);
+    const buf = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(buf);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    inline for (.{ 145, 147 }) |pv| {
+        const want = @embedFile(std.fmt.comptimePrint("vectors/protocfg/mainnet-{d}-sui-node-1.86.1.bin", .{pv}));
+        var w = proto.Writer.init(buf);
+        try write(arena.allocator(), &w, try protocol.get(pv, .mainnet), tree.mask(), effectiveRelease(drop_in_release_max, pv));
+        try std.testing.expectEqualSlices(u8, want, w.bytesWritten());
     }
 }

@@ -262,7 +262,7 @@ macro_rules! cut_common {
             }
             j["rt"] = finish_json(&mut s)?;
             let trace = tb.map(|t| t.into_trace().into_compressed_json_bytes());
-            Ok(Res::Done(Outcome { truth: j, trace, used: gs.gas_used_pre_gas_price(), ok }))
+            Ok(Res::Done(Outcome { truth: j, trace, used: gs.gas_used_pre_gas_price(), ok, untracked_parent: None }))
         }
     };
 }

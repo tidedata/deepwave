@@ -302,6 +302,17 @@ fn items_of(cp: &CheckpointData, epochs: &[Epoch], packages: &Packages, kinds: f
     out
 }
 
+/// The gas argument of `execute_transaction_to_effects` for a system transaction: an unmetered
+/// status, from 1.86 the reference gas price (the executor knows a system transaction itself).
+#[cfg(not(feature = "sui_186"))]
+pub(crate) fn unmetered(cfg: &ProtocolConfig) -> sui_types::gas::SuiGasStatus {
+    sui_types::gas::SuiGasStatus::new_unmetered(cfg)
+}
+#[cfg(feature = "sui_186")]
+pub(crate) fn unmetered(_: &ProtocolConfig) -> u64 {
+    1
+}
+
 struct Exec {
     metrics: Arc<sui_types::metrics::ExecutionMetrics>,
     by_pv: HashMap<u64, (ProtocolConfig, Arc<dyn sui_execution::Executor + Send + Sync>)>,
@@ -336,7 +347,7 @@ impl Exec {
             sui_types::base_types::SystemObjectVersions::empty(),
             &sui_types::accumulator_root::EmptyUnsettledObjectFunds,
             it.data.gas_data().clone(),
-            sui_types::gas::SuiGasStatus::new_unmetered(cfg),
+            crate::unmetered(cfg),
             it.data.kind().clone(),
             None,
             it.data.sender(),

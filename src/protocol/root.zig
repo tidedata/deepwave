@@ -26,9 +26,9 @@ pub const ExecutionTimeEstimateParams = types.ExecutionTimeEstimateParams;
 pub const AliasedAddress = types.AliasedAddress;
 pub const Amendments = types.Amendments;
 
-/// MIN_PROTOCOL_VERSION and MAX_PROTOCOL_VERSION of sui-protocol-config 1.85.3.
+/// MIN_PROTOCOL_VERSION and MAX_PROTOCOL_VERSION of sui-protocol-config 1.86.1.
 pub const min_protocol_version: u64 = 1;
-pub const max_protocol_version: u64 = 145;
+pub const max_protocol_version: u64 = 147;
 
 /// `FeatureFlags` and `ProtocolConfig` fields each Sui release added, keyed by that release's
 /// max protocol version. A sui-node of an older release has no such field in any surface (its
@@ -54,6 +54,20 @@ pub const release_fields = [_]struct { max: u64, names: []const []const u8 }{
     } },
     // 1.85.3
     .{ .max = 145, .names = &.{"reject_mldsa65_in_legacy_multisig"} },
+    // 1.86.1
+    .{ .max = 147, .names = &.{
+        "charge_pre_execution_on_early_error",
+        "checkpoint_queue_max_undrained_ms",
+        "create_freeze_list",
+        "enable_coin_regulation",
+        "max_freeze_list_address_reads",
+        "max_freeze_list_type_reads",
+        "mutable_system_object_input_charge",
+        "mutable_system_object_input_charge_ids",
+        "secp256r1_strict_public_keys",
+        "type_instantiation_charge_threshold",
+        "validator_metadata_require_compressed_protocol_pubkey",
+    } },
 };
 
 /// The max protocol version of the release that added field `name` (0: older than every row).
@@ -135,13 +149,14 @@ test "release_fields name real fields" {
     try std.testing.expectEqual(@as(u64, 142), comptime fieldRelease("clock_borrow_cost_base"));
     try std.testing.expectEqual(@as(u64, 144), comptime fieldRelease("package_publish_charge"));
     try std.testing.expectEqual(@as(u64, 145), comptime fieldRelease("reject_mldsa65_in_legacy_multisig"));
+    try std.testing.expectEqual(@as(u64, 147), comptime fieldRelease("enable_coin_regulation"));
     try std.testing.expectEqual(@as(u64, 0), comptime fieldRelease("max_move_object_size"));
 }
 
 test "range" {
     try std.testing.expectError(error.UnsupportedVersion, get(0, .mainnet));
-    try std.testing.expectError(error.UnsupportedVersion, get(146, .mainnet));
-    for (1..146) |v| for ([_]Chain{ .unknown, .mainnet, .testnet }) |ch| {
+    try std.testing.expectError(error.UnsupportedVersion, get(148, .mainnet));
+    for (1..148) |v| for ([_]Chain{ .unknown, .mainnet, .testnet }) |ch| {
         const c = try get(v, ch);
         try std.testing.expectEqual(@as(u64, v), c.version);
         try std.testing.expectEqual(ch, c.chain);
@@ -195,6 +210,15 @@ test "derived invariants (Rust asserts) are errors" {
     try std.testing.expectError(error.InvariantViolated, derived.addressAliases(&c));
     c.max_loop_depth = null;
     try std.testing.expectError(error.ProtocolConfigMissing, derived.verifierConfig(&c, null));
+}
+
+test "checkpoint_queue_force_drain_ms is raised to the checkpoint interval" {
+    // checkpoint_queue_force_drain_ms_raises_to_interval
+    try std.testing.expectEqual(@as(?u64, null), derived.checkpointQueueForceDrainMs(try get(145, .mainnet)));
+    var c = (try get(146, .mainnet)).*;
+    try std.testing.expectEqual(@as(?u64, 1000), derived.checkpointQueueForceDrainMs(&c));
+    c.min_checkpoint_interval_ms = 1500;
+    try std.testing.expectEqual(@as(?u64, 1500), derived.checkpointQueueForceDrainMs(&c));
 }
 
 test "tiers" {

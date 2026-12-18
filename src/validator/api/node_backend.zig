@@ -165,7 +165,7 @@ fn objectLayout(arena: std.mem.Allocator, src: serve.movelayout.PackageSource, o
         .Package => return .{ .ok = null },
     };
     const tag = serve.movelayout.objectStructTag(arena, mo.type_) catch return .{ .err = oom };
-    var res = serve.movelayout.Resolver.init(arena, src);
+    var res = serve.movelayout.Resolver.initUnlimited(arena, src);
     const lay = (res.structLayout(&tag) catch return .{ .err = oom }) orelse {
         const st = std.fmt.allocPrint(arena, "0x{x}::{s}::{s}", .{ &tag.address.@"0", tag.module.@"0", tag.name.@"0" }) catch return .{ .err = oom };
         return .{ .err = .{ .FailObjectLayout = .{ .st = .{ .@"0" = st } } } };

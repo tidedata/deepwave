@@ -204,3 +204,79 @@ test "ExecuteTransaction never sets checkpoint or timestamp, whatever the read m
     const only = try handler.executeTransaction(arena, e.exec.executor(), try requestBody(arena, data, &.{&ed25519_sig}, &.{ "checkpoint", "timestamp" }));
     try testing.expectEqualSlices(u8, &.{ 0x0a, 0x00 }, only.ok);
 }
+
+test "ExecuteTransaction types read-only consensus inputs from the store, outside `objects`" {
+    // mod.rs `execute_transaction` (1.86): the executor returns only changed objects, so the
+    // read-only inputs are read by (id, version) for their unchanged entries' `object_type`
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root: [32]u8 = @splat(0x31);
+    const gone: [32]u8 = @splat(0x32);
+    const fx: types.TransactionEffects = .{ .V2 = .{
+        .status = .Success,
+        .executed_epoch = 5,
+        .gas_used = .{ .computationCost = 0, .storageCost = 0, .storageRebate = 0, .nonRefundableStorageFee = 0 },
+        .transaction_digest = .{ .@"0" = .{ .@"0" = @splat(9) } },
+        .gas_object_index = null,
+        .events_digest = null,
+        .dependencies = &.{},
+        .lamport_version = .{ .@"0" = 8 },
+        .changed_objects = &.{},
+        .unchanged_consensus_objects = &.{
+            .{ .{ .@"0" = .{ .@"0" = root } }, .{ .ReadOnlyRoot = .{ .{ .@"0" = 7 }, .{ .@"0" = .{ .@"0" = @splat(0) } } } } },
+            .{ .{ .@"0" = .{ .@"0" = gone } }, .{ .ReadOnlyRoot = .{ .{ .@"0" = 7 }, .{ .@"0" = .{ .@"0" = @splat(0) } } } } },
+        },
+        .aux_data_digest = null,
+    } };
+    const Node = struct {
+        effects: []const u8,
+        root_object: []const u8,
+        reads: usize = 0,
+
+        fn exec(ctx: *anyopaque, _: std.mem.Allocator, _: *const handler.ExecuteRequest) std.mem.Allocator.Error!drv.Outcome {
+            const n: *@This() = @ptrCast(@alignCast(ctx));
+            return .{ .ok = .{ .effects = n.effects, .effects_digest = types.digest.effectsDigest(n.effects), .events = null, .input_objects = null, .output_objects = null, .source = 0 } };
+        }
+        fn noJson(_: *anyopaque, _: std.mem.Allocator, _: []const []const u8) ?*const serve.render_object.Ctx {
+            return null;
+        }
+        fn object(ctx: *anyopaque, _: std.mem.Allocator, id: *const [32]u8, version: u64) ?[]const u8 {
+            const n: *@This() = @ptrCast(@alignCast(ctx));
+            n.reads += 1;
+            return if (id[0] == 0x31 and version == 7) n.root_object else null;
+        }
+    };
+    const coin: types.Object = .{
+        .data = .{ .Move = .{ .type_ = .{ .@"0" = .GasCoin }, .has_public_transfer = true, .version = .{ .@"0" = 7 }, .contents = &(root ++ @as([8]u8, @splat(1))) } },
+        .owner = .{ .Shared = .{ .initial_shared_version = .{ .@"0" = 7 } } },
+        .previous_transaction = .{ .@"0" = .{ .@"0" = @splat(0) } },
+        .storage_rebate = 0,
+    };
+    var node: Node = .{ .effects = try bcs.encodeAlloc(types.TransactionEffects, arena, &fx), .root_object = try bcs.encodeAlloc(types.Object, arena, &coin) };
+    const ex: handler.Executor = .{ .ctx = &node, .executeFn = Node.exec, .render = .{ .ctx = &node, .make = Node.noJson, .object = Node.object } };
+    const data = try txData(arena, 1000);
+    const reply = try handler.executeTransaction(arena, ex, try requestBody(arena, data, &.{&ed25519_sig}, &.{ "effects.unchanged_consensus_objects", "objects.objects.object_id" }));
+    var tx = proto.Reader.init(try proto.Reader.bytesOf((try blk: {
+        var r = proto.Reader.init(reply.ok);
+        break :blk r.next();
+    }).?));
+    var typed: usize = 0;
+    var untyped: usize = 0;
+    while (try tx.next()) |f| switch (f.number) {
+        4 => {
+            var e = proto.Reader.init(try proto.Reader.bytesOf(f));
+            while (try e.next()) |u| if (u.number == 13) {
+                if (std.mem.indexOf(u8, try proto.Reader.bytesOf(u), "::coin::Coin<") != null) typed += 1 else untyped += 1;
+            };
+        },
+        9 => try testing.expectEqual(@as(usize, 0), (try proto.Reader.bytesOf(f)).len),
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(usize, 1), typed);
+    try testing.expectEqual(@as(usize, 1), untyped);
+    // without that field in the mask, the store is not read
+    node.reads = 0;
+    _ = try handler.executeTransaction(arena, ex, try requestBody(arena, data, &.{&ed25519_sig}, &.{"effects.status"}));
+    try testing.expectEqual(@as(usize, 0), node.reads);
+}

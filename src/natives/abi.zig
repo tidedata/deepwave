@@ -38,8 +38,9 @@ pub const TyArg = struct {
     /// `type_to_type_layout`: null where Rust gets `None` (the layout exceeds the VM's
     /// `max_type_to_layout_nodes` or value depth limits).
     layout: ?*const Layout,
-    /// The shape of the type's values when `layout` is null: natives that walk a value (sizes,
-    /// serialization) use it, natives that ask the VM for a layout see `layout == null`.
+    /// When `layout` is null, the shape of the call's arguments of this type (only what they
+    /// hold): natives that walk such a value (sizes) use it, natives that ask the VM for a layout
+    /// see `layout == null`.
     shape: ?*const Layout = null,
     /// `type_to_fully_annotated_layout`; null where Rust gets `None` (or the native never asks).
     annotated: ?*const objrt.ALayout = null,

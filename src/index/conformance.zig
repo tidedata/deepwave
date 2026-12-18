@@ -6,7 +6,7 @@
 //! dropped). The suite restores the objects into a fresh store, builds the index from them with
 //! `Index.insert` (the restore path), serves every request through the real gRPC stack in-process
 //! (loopback HTTP/2 into `Service` with the StateService hook) and compares status, message and
-//! response bytes. Items are the case names (`owned-full/<addr>/<page>`, `df-full/<parent>/<page>`,
+//! response bytes. The fixtures are of 1.83.1; the texts 1.86.1 changed are in `renamed`. Items are the case names (`owned-full/<addr>/<page>`, `df-full/<parent>/<page>`,
 //! `balances/...`, `balance/...`, `coin/<type>`, ...). With `ZUI_INDEX_DUMP=<dir>` the deepwave answer of
 //! every failing case is written to `<dir>/<fixture file>-<n>.zui` for tools/truth/indexes/diff.py.
 const std = @import("std");
@@ -18,6 +18,7 @@ const serve = @import("serve");
 const index = @import("root.zig");
 const state = @import("state.zig");
 const feed = @import("feed.zig");
+const filter = @import("filter.zig");
 
 pub const suites = [_]harness.Suite{
     .{ .name = "index-parity", .lane = "indexes", .doc = "StateService answers over the restored live set equal sui-node 1.83.1 (G4 fixture)", .run = runParity },
@@ -166,6 +167,15 @@ fn runFixture(ctx: *harness.Ctx, file: []const u8) !void {
     try ctx.forEachName(fx.names, &st, one);
 }
 
+/// Error texts of the fixtures that sui-node 1.86.1 words another way: its type parser and the
+/// listing cursors (both texts from Mysten's code, vectors/statesvc-1861.txt).
+const renamed = [_]struct { was: []const u8, now: []const u8 }{
+    .{ .was = "invalid object_type: Invalid datatype: not a type. Got error", .now = "invalid object_type: Expected end of token stream. Got: a" },
+    .{ .was = "invalid object_type: Invalid datatype: u64", .now = "invalid object_type: Unbound named address: 'u64'" },
+    .{ .was = "invalid page_token", .now = "invalid cursor" },
+    .{ .was = "invalid page token encoding: unexpected end of input", .now = "invalid cursor" },
+};
+
 fn one(st: *const State, ctx: *harness.Ctx, name: []const u8) !void {
     const cs = st.fx.cases.get(name).?;
     const a = ctx.scratch();
@@ -173,7 +183,11 @@ fn one(st: *const State, ctx: *harness.Ctx, name: []const u8) !void {
     var c = ctx.check(name);
     if (rep.status != cs.status) c.failf("status {d} ({s}), sui-node {d} ({s})", .{ rep.status, rep.grpc_message, cs.status, cs.msg });
     if (cs.status != 0) {
-        c.text("grpc-message", cs.msg, rep.grpc_message);
+        var want = cs.msg;
+        for (renamed) |r| if (std.mem.startsWith(u8, cs.msg, r.was)) {
+            want = r.now;
+        };
+        c.text("grpc-message", want, rep.grpc_message);
     } else c.bytes("response", cs.resp, rep.message);
     if (!c.finish()) if (st.dump) |d| {
         const p = try std.fmt.allocPrint(a, "{s}/{s}-{d}.zui", .{ d, st.file, cs.n });
@@ -188,7 +202,8 @@ fn one(st: *const State, ctx: *harness.Ctx, name: []const u8) !void {
 /// through `feed.changesOf` + `applyChanges`; index B inserts every touched object's final state.
 /// Items: `feed/owners`, `feed/balances`, `feed/coins` (A == B, save A's balance rows emptied to
 /// zero during the run and held, which B cannot have; no zero-sum plain delta is listed),
-/// `feed/inputs` (every old version was in the checkpoint's object set).
+/// `feed/inputs` (every old version was in the checkpoint's object set), `feed/window` (A, at the
+/// end of the run, still reads the state of earlier checkpoints: equal to an index that stops there).
 const max_run = 500;
 
 fn runFeed(ctx: *harness.Ctx) !void {
@@ -246,7 +261,19 @@ fn runFeed(ctx: *harness.Ctx) !void {
     defer ib.deinit();
     var it = first.valueIterator();
     while (it.next()) |v| if (v.*) |raw| try ia.insert(raw);
+    ia.setCheckpoint(run[0] - 1);
+    {
+        var warm = try index.Index.init(gpa);
+        defer warm.deinit();
+        var wi = first.valueIterator();
+        while (wi.next()) |v| if (v.*) |raw| try warm.insert(raw);
+        for (per_cp.items, run) |changes, seq| try warm.applyChanges(seq, changes);
+    }
+    ia.retain(.{ .checkpoints = max_run + 1, .max_bytes = 4 << 30 });
+    const t0 = serve.lh_service.nowNs();
     for (per_cp.items, run) |changes, seq| try ia.applyChanges(seq, changes);
+    const t1 = serve.lh_service.nowNs();
+    try checkWindow(ctx, &ia, &first, per_cp.items, run, @divTrunc(t1 - t0, std.time.ns_per_us));
     var lt = last.valueIterator();
     while (lt.next()) |v| if (v.*) |raw| try ib.insert(raw);
 
@@ -297,6 +324,57 @@ fn runFeed(ctx: *harness.Ctx) !void {
         if (t == 1 and plain_zero != 0) c.failf("{d} zero-sum plain delta rows listed", .{plain_zero});
         _ = c.finish();
     }
+}
+
+/// `feed/window`: `ia` read at every 50th checkpoint of the run against a second index brought there.
+fn checkWindow(ctx: *harness.Ctx, ia: *index.Index, first: *std.AutoHashMapUnmanaged([32]u8, ?[]const u8), per_cp: []const []const index.Index.Change, run: []const u64, with_us: i128) !void {
+    var ic = try index.Index.init(ctx.gpa);
+    defer ic.deinit();
+    var it = first.valueIterator();
+    while (it.next()) |v| if (v.*) |raw| try ic.insert(raw);
+    var c = ctx.check("feed/window");
+    var rows: u64 = 0;
+    var us: i128 = 0;
+    for (0..run.len + 1) |i| {
+        const at = run[0] - 1 + i;
+        if (i > 0) {
+            const t0 = serve.lh_service.nowNs();
+            try ic.applyChanges(at, per_cp[i - 1]);
+            us += @divTrunc(serve.lh_service.nowNs() - t0, std.time.ns_per_us);
+        }
+        if (i % 50 != 0 and i != run.len) continue;
+        if (!ia.window.holds(at, run[run.len - 1])) {
+            c.failf("checkpoint {d} is not held", .{at});
+            break;
+        }
+        for ([_]index.Table{ .owner, .balance }) |t| {
+            var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+            defer arena.deinit();
+            const prefix = [1]u8{@intFromEnum(t)};
+            var x = try ia.scan(arena.allocator(), &prefix, filter.everything, .{ .at = at });
+            var y = try ic.scan(arena.allocator(), &prefix, filter.everything, .{});
+            while (true) {
+                const ex = try nextRow(&x);
+                const ey = try nextRow(&y);
+                if (ex == null and ey == null) break;
+                const same = ex != null and ey != null and std.mem.eql(u8, ex.?.key, ey.?.key) and
+                    (if (t == .owner) ex.?.val.version() == ey.?.val.version() else std.mem.eql(i128, &ex.?.val.pair(), &ey.?.val.pair()));
+                if (!same) {
+                    c.failf("checkpoint {d}: {t} rows differ", .{ at, t });
+                    break;
+                }
+                rows += 1;
+            }
+        }
+    }
+    _ = c.finish();
+    ctx.stderr.print("index-feed: window of {d} checkpoints: {d} KiB ({d} bytes a checkpoint), {d} blocks, {d} rows compared; applying the run took {d} us with it, {d} us without\n", .{ run.len, ia.window.bytes >> 10, ia.window.bytes / run.len, ia.window.blocks.items.len, rows, with_us, us }) catch {};
+}
+
+/// The next row that is not a balance of zero.
+fn nextRow(s: *index.Index.Scan) !?index.Index.Scan.Row {
+    while (try s.next()) |e| if (!e.val.zeroSum()) return e;
+    return null;
 }
 
 fn idOf(a: std.mem.Allocator, raw: []const u8) ?[32]u8 {

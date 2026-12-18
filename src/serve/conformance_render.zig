@@ -100,6 +100,7 @@ const ItemSource = struct {
 const objdisplay = @import("objdisplay.zig");
 
 pub fn run(ctx: *harness.Ctx) !void {
+    @import("render_tx.zig").before_186 = true; // sui-node 1.83.1's answers
     // everything the run keeps lives in one arena (the inputs are ~100 MB)
     var run_arena = std.heap.ArenaAllocator.init(ctx.gpa);
     defer run_arena.deinit();

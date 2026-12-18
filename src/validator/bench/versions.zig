@@ -107,7 +107,7 @@ fn parseImplicit(line: []const u8) !versions.Implicit {
         var id: Id = undefined;
         _ = try std.fmt.hexToBytes(&id, e[0..colon]);
         const v = try std.fmt.parseInt(u64, e[colon + 1 ..], 10);
-        if (std.mem.eql(u8, &id, &versions.Implicit.acc_id)) imp.accumulator_root = v else if (std.mem.eql(u8, &id, &versions.Implicit.fwd_id)) imp.forwarding_registry = v else return error.BadRustOutput;
+        if (std.mem.eql(u8, &id, &versions.Implicit.acc_id)) imp.accumulator_root = v else if (std.mem.eql(u8, &id, &versions.Implicit.fwd_id)) imp.forwarding_registry = v else if (std.mem.eql(u8, &id, &versions.Implicit.clock_id)) imp.clock = v else if (std.mem.eql(u8, &id, &versions.Implicit.freeze_id)) imp.freeze_list = v else return error.BadRustOutput;
     }
     return imp;
 }

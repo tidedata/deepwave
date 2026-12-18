@@ -363,8 +363,8 @@ pub const SuiGasStatus = struct {
         return s.move.gasUsedPreGasPrice();
     }
 
-    /// `GasState::settle_pre_execution` (protocol >= 143, `package_publish_charge`): settles
-    /// pre-execution MIST against the budget and caps the execution meter at `budget - mist`.
+    /// `GasState::settle_pre_execution` (protocol >= 143): settles pre_execution.zig's
+    /// MIST against the budget and caps the execution meter at `budget - mist`.
     pub fn settlePreExecution(s: *SuiGasStatus, mist: u64) ?GasError {
         s.pre_execution = mist;
         if (!s.isUnmetered() and mist >= s.gas_budget) {

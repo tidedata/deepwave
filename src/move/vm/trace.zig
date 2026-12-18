@@ -67,13 +67,15 @@ pub const Tracer = struct {
     /// Layout limits (`TypeSize::from_vm_config_for_value_depth`).
     max_depth: u64,
     max_nodes: u64,
+    /// Substituted types are counted by the size formulae (`interp` "size formulae").
+    size_formulae: bool = false,
     /// exec-history-vm: the v3 tracer (`tracing2`) keeps one state per global (`GlobalValue`:
     /// a value, the first local it was stored in, or a stack offset) and never drops frame or
     /// local roots. Here: `locs` holds at most one entry.
     v3_globals: bool = false,
 
     pub fn init(arena: Allocator, cfg: interp.ExecConfig) Tracer {
-        return .{ .arena = arena, .max_depth = cfg.max_value_depth orelse 128, .max_nodes = cfg.max_type_nodes, .v3_globals = cfg.rules.execution_version < 4 };
+        return .{ .arena = arena, .max_depth = cfg.max_value_depth orelse 128, .max_nodes = cfg.max_type_nodes, .size_formulae = cfg.rules.size_formulae, .v3_globals = cfg.rules.execution_version < 4 };
     }
 
     const E = Allocator.Error;
@@ -534,12 +536,12 @@ pub const Tracer = struct {
                         ts.nodes +|= 1;
                         if (ts.nodes > ts.maxn) return false;
                         for (vd.fields) |fd| {
-                            const ft = substOk(t.arena, m, fd.signature, d.args) orelse return false;
+                            const ft = t.substOk(m, fd.signature, d.args) orelse return false;
                             if (!t.layoutWalk(ft, ts)) return false;
                         }
                     }
                 } else for (d.dt.fields) |fd| {
-                    const ft = substOk(t.arena, m, fd.signature, d.args) orelse return false;
+                    const ft = t.substOk(m, fd.signature, d.args) orelse return false;
                     if (!t.layoutWalk(ft, ts)) return false;
                 }
                 if (!ts.ok()) return false;
@@ -552,13 +554,27 @@ pub const Tracer = struct {
         return true;
     }
 
+    /// `ArenaType::subst` (fails above 128 nodes), as a runtime type. The size formulae count a
+    /// type parameter as its argument's nodes only.
+    fn substOk(t: *Tracer, m: *loader.Module, tok: ff.Token, args: []const *const Type) ?*const Type {
+        var n: u64 = tok.len;
+        for (tok) |nd| if (nd.tag == .TypeParameter) {
+            if (nd.idx >= args.len) return null;
+            n +|= nodesOf(args[nd.idx]);
+            if (t.size_formulae) n -= 1;
+        };
+        if (n > MAX_TYPE_INSTANTIATION_NODES) return null;
+        return types.instantiate(t.arena, m, tok, args) catch null;
+    }
+
     fn layoutOf(t: *Tracer, ty: *const Type) ?*const Type {
         return if (t.layoutOk(ty)) ty else null;
     }
 
     /// `subst_and_layout_type` of `FunctionTypeInfo::new`.
     fn tagInfo(t: *Tracer, m: *loader.Module, tok: ff.Token, ty_args: []const *const Type) ?TagInfo {
-        const full = substOk(t.arena, m, tok, ty_args) orelse return null;
+        // `subst_unchecked` with the size formulae: only the tag's own limits apply
+        const full = (if (t.size_formulae) types.instantiate(t.arena, m, tok, ty_args) catch null else t.substOk(m, tok, ty_args)) orelse return null;
         var ty = full;
         var ref: ?bool = null;
         switch (full.*) {
@@ -995,7 +1011,7 @@ pub const Tracer = struct {
                         const sdi = m.cm.struct_def_instantiations[ins.idx];
                         const dt = &m.structs[sdi.def];
                         n = dt.fields.len;
-                        const args = instAll(t.arena, m, m.cm.signatures[sdi.type_parameters], f.ty_args) orelse return null;
+                        const args = instAll(t, m, m.cm.signatures[sdi.type_parameters], f.ty_args) orelse return null;
                         ty = try mkDatatype(t.arena, dt, args);
                     },
                     .PackVariant => {
@@ -1009,7 +1025,7 @@ pub const Tracer = struct {
                         const edi = m.cm.enum_def_instantiations[vh.enum_def];
                         const dt = &m.enums[edi.def];
                         n = dt.variants[vh.variant].fields.len;
-                        const args = instAll(t.arena, m, m.cm.signatures[edi.type_parameters], f.ty_args) orelse return null;
+                        const args = instAll(t, m, m.cm.signatures[edi.type_parameters], f.ty_args) orelse return null;
                         ty = try mkDatatype(t.arena, dt, args);
                     },
                 }
@@ -1082,7 +1098,7 @@ pub const Tracer = struct {
                 return {};
             },
             .VecPack => {
-                const et = substOk(t.arena, m, m.cm.signatures[ins.idx][0], f.ty_args) orelse return null;
+                const et = t.substOk(m, m.cm.signatures[ins.idx][0], f.ty_args) orelse return null;
                 const el = t.layoutOf(et) orelse return null;
                 const vt = try t.arena.create(Type);
                 vt.* = .{ .vector = el };
@@ -1224,20 +1240,9 @@ fn nodesOf(t: *const Type) u64 {
     };
 }
 
-/// `ArenaType::subst` (fails above 128 nodes), as a runtime type.
-fn substOk(arena: Allocator, m: *loader.Module, tok: ff.Token, args: []const *const Type) ?*const Type {
-    var n: u64 = tok.len;
-    for (tok) |nd| if (nd.tag == .TypeParameter) {
-        if (nd.idx >= args.len) return null;
-        n +|= nodesOf(args[nd.idx]);
-    };
-    if (n > MAX_TYPE_INSTANTIATION_NODES) return null;
-    return types.instantiate(arena, m, tok, args) catch null;
-}
-
-fn instAll(arena: Allocator, m: *loader.Module, toks: []const ff.Token, args: []const *const Type) ?[]const *const Type {
-    const out = arena.alloc(*const Type, toks.len) catch return null;
-    for (toks, out) |tok, *o| o.* = substOk(arena, m, tok, args) orelse return null;
+fn instAll(t: *Tracer, m: *loader.Module, toks: []const ff.Token, args: []const *const Type) ?[]const *const Type {
+    const out = t.arena.alloc(*const Type, toks.len) catch return null;
+    for (toks, out) |tok, *o| o.* = t.substOk(m, tok, args) orelse return null;
     return out;
 }
 

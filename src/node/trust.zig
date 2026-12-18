@@ -220,6 +220,45 @@ pub const EpochIndex = struct {
         return x;
     }
 
+    /// Adds what the index lacks from the bucket's `epochs.json` (`text`: a JSON array, entry e =
+    /// the last checkpoint of epoch e). The bucket drops a checkpoint after some weeks unless it
+    /// ends an epoch, so an index older than that cannot be completed by bisection.
+    pub fn extend(x: *EpochIndex, arena: std.mem.Allocator, text: []const u8) !void {
+        const ends = try std.json.parseFromSliceLeaky([]const u64, arena, text, .{});
+        if (ends.len == 0) return;
+        for (ends[0 .. ends.len - 1], ends[1..]) |a, b| if (a >= b) return error.BadEpochIndex;
+        if (ends[ends.len - 1] == std.math.maxInt(u64)) return error.BadEpochIndex;
+        const n = @max(x.last.len, ends.len + 1);
+        inline for (.{ "last", "first", "pv" }) |f| {
+            const grown = try arena.alloc(?u64, n);
+            const old = @field(x, f);
+            @memcpy(grown[0..old.len], old);
+            @memset(grown[old.len..], null);
+            @field(x, f) = grown;
+        }
+        for (ends, 0..) |l, e| {
+            if (x.last[e] == null) x.last[e] = l;
+            if (x.first[e + 1] == null) x.first[e + 1] = l + 1;
+        }
+    }
+
+    /// The newest checkpoint the index knows to end an epoch.
+    pub fn newestEnd(x: *const EpochIndex) ?u64 {
+        var e = x.last.len;
+        while (e > 0) {
+            e -= 1;
+            if (x.last[e]) |l| return l;
+        }
+        return null;
+    }
+
+    /// Does the index name the end of every epoch below `target`, from `from` on?
+    pub fn covers(x: *const EpochIndex, from: u64, target: u64) bool {
+        var e = from;
+        while (e < target) : (e += 1) if (x.get("last", e) == null) return false;
+        return true;
+    }
+
     fn get(x: *const EpochIndex, comptime f: []const u8, e: u64) ?u64 {
         const a = @field(x, f);
         return if (e < a.len) a[@intCast(e)] else null;
@@ -254,6 +293,44 @@ test "EpochIndex.floor: newest known checkpoint at or before an epoch's start" {
     try std.testing.expectEqual(@as(u64, 26), x.floor(2));
     const empty: EpochIndex = .{};
     try std.testing.expectEqual(@as(u64, 0), empty.floor(5));
+}
+
+test "EpochIndex.extend: epochs.json completes a stale index and starts an empty one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var first = [_]?u64{ 0, 10, 20 };
+    var last = [_]?u64{ 9, 19, null };
+    var pv = [_]?u64{ 1, 1, 2 };
+    var x: EpochIndex = .{ .first = &first, .last = &last, .pv = &pv };
+    try std.testing.expect(!x.covers(0, 3));
+    try std.testing.expectEqual(@as(?u64, 19), x.newestEnd());
+    try x.extend(a, "[9,19,29,39]");
+    try std.testing.expect(x.covers(0, 4));
+    try std.testing.expect(!x.covers(0, 5));
+    try std.testing.expectEqual(@as(?u64, 39), x.newestEnd());
+    try std.testing.expectEqualSlices(?u64, &.{ 0, 10, 20, 30, 40 }, x.first);
+    try std.testing.expectEqualSlices(?u64, &.{ 1, 1, 2, null, null }, x.pv);
+    // an index newer than the bucket's list keeps its own entries
+    try x.extend(a, "[9,19]");
+    try std.testing.expectEqual(@as(?u64, 39), x.newestEnd());
+    var y: EpochIndex = .{};
+    try y.extend(a, "[9,19]");
+    try std.testing.expectEqual(@as(u64, 20), y.floor(2));
+    try std.testing.expectError(error.BadEpochIndex, y.extend(a, "[9,9]"));
+    // no checkpoint follows the last number there is
+    try std.testing.expectError(error.BadEpochIndex, y.extend(a, "[9,19,18446744073709551615]"));
+    try std.testing.expectEqual(@as(?u64, 19), y.newestEnd());
+}
+
+test "Walker.findEpochEnd: a hint past the tip leaves nothing to search" {
+    const a = std.testing.allocator;
+    var w: Walker = .{ .gpa = a, .io = std.testing.io, .sources = &.{} };
+    var sc = source_mod.Scratch.init(a);
+    defer sc.deinit(a);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    try std.testing.expectEqual(@as(u64, 901), try w.findEpochEnd(&sc, 3, 901, 500, &buf));
 }
 
 pub const Walker = struct {
@@ -350,7 +427,7 @@ pub const Walker = struct {
     fn findEpochEnd(w: *Walker, sc: *source_mod.Scratch, e: u64, lo_in: u64, hi_in: u64, buf: *std.ArrayList(u8)) !u64 {
         var lo = lo_in;
         var hi = hi_in;
-        while (hi - lo > 1) {
+        while (hi -| lo > 1) {
             const mid = lo + (hi - lo) / 2;
             if (try w.epochOf(sc, mid, buf) <= e) lo = mid else hi = mid;
         }

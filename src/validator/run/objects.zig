@@ -97,7 +97,7 @@ pub fn checkerEnv(ctx: *const runner_mod.EpochCtx, st: *const State, sig_env: *c
     };
 }
 
-fn receivedFn(ctx: *anyopaque, epoch: u64, id: *const Id, version: u64) bool {
+pub fn receivedFn(ctx: *anyopaque, epoch: u64, id: *const Id, version: u64) bool {
     const s: *ExecStore = @ptrCast(@alignCast(ctx));
     return s.receivedAt(epoch, id, version);
 }

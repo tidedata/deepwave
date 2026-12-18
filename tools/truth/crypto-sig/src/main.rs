@@ -17,6 +17,10 @@
 //!   mldsavec <data_dir> <out.jsonl>            ML-DSA-65 (G34): Wycheproof and interop verify vectors,
 //!                                              seeded keys and tampered signatures, flag 7 and MultiSig
 //!                                              user signatures
+//!   r1strict <out.jsonl>                       secp256r1 keys in the SEC1 compact encoding (tag 05) in
+//!                                              every place a user signature carries one, with
+//!                                              `secp256r1_strict_public_keys` off and on (feature
+//!                                              sui_186: sui-types from mainnet-v1.86.1)
 //!   bench <name> --iters N --list <file>       Rust baselines (harness protocol, CONTRACTS.md 7)
 //!   zkvec <corpus_dir> <aux_src> <out_dir>     every mainnet zkLogin signature re-wrapped: as a
 //!                                              MultiSig member (and beside an Ed25519 member) and at
@@ -75,6 +79,8 @@ fn main() -> Result<()> {
         Some("scan") => cmd_scan(&args[2..]),
         Some("zkvec") => cmd_zkvec(&args[2..]),
         Some("mldsavec") => cmd_mldsavec(&args[2..]),
+        #[cfg(feature = "sui_186")]
+        Some("r1strict") => cmd_r1strict(&args[2..]),
         _ => bail!("usage: zui-truth-sig vectors|uservec|mldsavec|corpus|zkvec|ecmh|ecvrf|bench ..."),
     }
 }
@@ -767,6 +773,15 @@ fn load_pv(corpus: &Path) -> Result<Vec<u64>> {
     Ok(v)
 }
 
+#[cfg(feature = "sui_186")]
+fn r1_strict(p: &VerifyParams) -> bool {
+    p.secp256r1_strict_public_keys
+}
+#[cfg(not(feature = "sui_186"))]
+fn r1_strict(_: &VerifyParams) -> bool {
+    false
+}
+
 fn params_for(pv: u64) -> VerifyParams {
     let cfg = ProtocolConfig::get_for_version(ProtocolVersion::new(pv), Chain::Mainnet);
     VerifyParams {
@@ -779,6 +794,8 @@ fn params_for(pv: u64) -> VerifyParams {
         zklogin_max_epoch_upper_bound_delta: cfg.zklogin_max_epoch_upper_bound_delta(),
         additional_multisig_checks: cfg.additional_multisig_checks(),
         validate_zklogin_public_identifier: cfg.validate_zklogin_public_identifier(),
+        #[cfg(feature = "sui_186")]
+        secp256r1_strict_public_keys: cfg.secp256r1_strict_public_keys(),
         // exactly as AuthorityPerEpochStore builds the SignatureVerifier
         supported_providers: cfg
             .zklogin_supported_providers()
@@ -1063,6 +1080,7 @@ fn cmd_corpus(args: &[String]) -> Result<()> {
                 "accept_passkey_in_multisig": prm.accept_passkey_in_multisig,
                 "accept_mldsa65_in_multisig": prm.accept_mldsa65_in_multisig,
                 "additional_multisig_checks": prm.additional_multisig_checks,
+                "secp256r1_strict_public_keys": r1_strict(prm),
                 "validate_zklogin_public_identifier": prm.validate_zklogin_public_identifier,
                 "verify_legacy_zklogin_address": prm.verify_legacy_zklogin_address,
                 "zklogin_max_epoch_upper_bound_delta": prm.zklogin_max_epoch_upper_bound_delta,
@@ -3099,5 +3117,158 @@ fn cmd_mldsavec(args: &[String]) -> Result<()> {
     }
     f.flush()?;
     eprintln!("{} lines ({nwy} wycheproof, {nprim} verify, {nuser} user_sig) -> {out_path}", lines.len());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// r1strict
+
+/// The inputs of sui-types' `test_secp256r1_compact_public_key_gated_by_protocol_config`,
+/// `test_compact_encoding_check_skips_other_schemes_and_non_signers`,
+/// `test_passkey_compact_public_key_gated_by_protocol_config` and
+/// `zklogin_compact_secp256r1_ephemeral_key_gated_by_protocol_config` from seeded keys, each with
+/// the flag off and on. Lines are `user_sig` lines plus "err", the SuiError text.
+#[cfg(feature = "sui_186")]
+fn cmd_r1strict(args: &[String]) -> Result<()> {
+    let [out_path] = args else { bail!("r1strict <out.jsonl>") };
+    let mut rng = ChaCha20Rng::seed_from_u64(0x7a75_692d_7231_3035); // "zui-r105"
+    let mut lines: Vec<Value> = Vec::new();
+    let mut emit = |kind: &str, sig: &[u8], intent: &[u8], author: SuiAddress| {
+        for strict in [false, true] {
+            let prm = VerifyParams::default().with_secp256r1_strict_public_keys(strict);
+            let (v, addr) = check_sig(sig, intent, author, 0, &prm);
+            let parsed = <GenericSignature as ToFromBytes>::from_bytes(sig).expect("parse");
+            let msg = IntentMessage::new(Intent::sui_transaction(), Raw(intent[3..].to_vec()));
+            let err = match parsed.verify_authenticator(&msg, author, 0, &prm, Arc::new(VerifiedDigestCache::new_empty())) {
+                Ok(()) => Value::Null,
+                Err(e) => json!(e.to_string()),
+            };
+            lines.push(json!({
+                "id": format!("r1strict/{kind}/{}", if strict { "on" } else { "off" }), "op": "user_sig",
+                "flags": {
+                    "accept_zklogin_in_multisig": prm.accept_zklogin_in_multisig,
+                    "accept_passkey_in_multisig": prm.accept_passkey_in_multisig,
+                    "accept_mldsa65_in_multisig": prm.accept_mldsa65_in_multisig,
+                    "additional_multisig_checks": prm.additional_multisig_checks,
+                    "secp256r1_strict_public_keys": strict,
+                    "validate_zklogin_public_identifier": prm.validate_zklogin_public_identifier,
+                    "verify_legacy_zklogin_address": prm.verify_legacy_zklogin_address,
+                },
+                "msg": h(intent), "sig": h(sig), "author": h(author.as_ref()), "v": v, "addr": addr, "err": err,
+            }));
+        }
+    };
+    let ms = |members: &[(u8, Vec<u8>)], bitmap: u16, sigs: &[Vec<u8>]| -> (Vec<u8>, SuiAddress) {
+        let mut b = vec![3u8];
+        uleb(&mut b, sigs.len() as u64);
+        sigs.iter().for_each(|s| b.extend_from_slice(s));
+        b.extend_from_slice(&bitmap.to_le_bytes());
+        uleb(&mut b, members.len() as u64);
+        for (tag, pk) in members {
+            uleb(&mut b, *tag as u64);
+            b.extend_from_slice(pk);
+            b.push(1);
+        }
+        b.extend_from_slice(&1u16.to_le_bytes());
+        let a = author_of(&b).expect("multisig");
+        (b, a)
+    };
+    for round in 0..2 {
+        // round 0: 05 || x decodes to the key itself; round 1: to its negation
+        let (kp, compact) = loop {
+            let kp = gen_kp::<Secp256r1KeyPair>(&mut rng);
+            let mut c = kp.public().as_ref().to_vec();
+            c[0] = 5;
+            if (Secp256r1PublicKey::from_bytes(&c).unwrap() == *kp.public()) == (round == 0) {
+                break (kp, c);
+            }
+        };
+        let canon = kp.public().as_ref().to_vec();
+        let intent = rand_intent(&mut rng);
+        let d = blake(&intent);
+        let s: Secp256r1Signature = Signer::sign(&kp, &d);
+        let s = s.as_ref().to_vec();
+        let single = |pk: &[u8]| [&[2u8][..], &s, pk].concat();
+        emit(&format!("{round}/single-canonical"), &single(&canon), &intent, author_of(&single(&canon)).unwrap());
+        emit(&format!("{round}/single-compact"), &single(&compact), &intent, author_of(&single(&compact)).unwrap());
+        // the strict check comes before the author check
+        emit(&format!("{round}/single-compact-author"), &single(&compact), &intent, author_of(&single(&canon)).unwrap());
+        // 05 || x with no such x: the strict check reads the tag only
+        let mut off_curve = compact.clone();
+        while Secp256r1PublicKey::from_bytes(&off_curve).is_ok() {
+            off_curve[32] = off_curve[32].wrapping_add(1);
+        }
+        emit(&format!("{round}/single-compact-off-curve"), &single(&off_curve), &intent, author_of(&single(&canon)).unwrap());
+
+        let r1_sig = [&[2u8][..], &s].concat();
+        let (b, a) = ms(&[(2, compact.clone())], 1, &[r1_sig.clone()]);
+        emit(&format!("{round}/multisig-compact"), &b, &intent, a);
+        let (b, a) = ms(&[(2, canon.clone()), (2, compact.clone())], 1, &[r1_sig.clone()]);
+        emit(&format!("{round}/multisig-compact-not-signing"), &b, &intent, a);
+        let (b, a) = ms(&[(2, canon.clone()), (2, vec![0u8; 33])], 1, &[r1_sig.clone()]);
+        emit(&format!("{round}/multisig-placeholder"), &b, &intent, a);
+        let (b, a) = ms(&[(2, canon.clone()), (4, compact.clone())], 1, &[r1_sig.clone()]);
+        emit(&format!("{round}/multisig-passkey-not-signing"), &b, &intent, a);
+
+        // MultiSigLegacy: the base64 key keeps its 33 input bytes
+        let mut b = vec![3u8, 1];
+        b.extend_from_slice(&r1_sig);
+        let mut rb = roaring::RoaringBitmap::new();
+        rb.insert(0);
+        let mut rbb = Vec::new();
+        rb.serialize_into(&mut rbb)?;
+        bcs_bytes(&mut b, &rbb);
+        b.push(1);
+        bcs_bytes(&mut b, b64std(&[&[2u8][..], &compact].concat()).as_bytes());
+        b.push(1);
+        b.extend_from_slice(&1u16.to_le_bytes());
+        let a = author_of(&b).expect("legacy multisig");
+        emit(&format!("{round}/legacy-compact"), &b, &intent, a);
+
+        // passkey, alone and as the signing member
+        let cdj = format!(r#"{{"type":"webauthn.get","challenge":"{}","origin":"{CDJ_ORIGIN}","crossOrigin":false}}"#, b64url(&d));
+        let ad = [7u8; 37];
+        let mut m = ad.to_vec();
+        m.extend_from_slice(&<Sha256 as fastcrypto::hash::HashFunction<32>>::digest(cdj.as_bytes()).digest);
+        let ps: Secp256r1Signature = Signer::sign(&kp, &m);
+        for (name, pk) in [("canonical", &canon), ("compact", &compact)] {
+            let us = [&[2u8][..], ps.as_ref(), pk].concat();
+            let p = passkey_sig(&kp, &d, &cdj, &ad, Some(us));
+            emit(&format!("{round}/passkey-{name}"), &p, &intent, author_of(&p).unwrap());
+            emit(&format!("{round}/passkey-{name}-author"), &p, &intent, SuiAddress::ZERO);
+            let mut cs = vec![4u8];
+            bcs_bytes(&mut cs, &p);
+            let (b, a) = ms(&[(4, pk.clone())], 1, &[cs]);
+            emit(&format!("{round}/multisig-passkey-{name}"), &b, &intent, a);
+        }
+
+        // zkLogin: an ephemeral key in the compact encoding (the proof does not bind it)
+        let inputs = sui_types::zk_login_util::get_zklogin_inputs();
+        for (name, pk) in [("canonical", &canon), ("compact", &compact)] {
+            let eph = <sui_types::crypto::Signature as ToFromBytes>::from_bytes(&single(pk)).unwrap();
+            let z = sui_types::zk_login_authenticator::ZkLoginAuthenticator::new(inputs.clone(), 10, eph);
+            let g = GenericSignature::ZkLoginAuthenticator(z);
+            let author = SuiAddress::try_from_unpadded(&inputs).unwrap();
+            emit(&format!("{round}/zklogin-{name}"), g.as_ref(), &intent, author);
+        }
+    }
+    // an Ed25519 key whose first byte is the compact tag is not a secp256r1 key
+    let ek = loop {
+        let k = gen_kp::<Ed25519KeyPair>(&mut rng);
+        if k.public().as_ref()[0] == 5 {
+            break k;
+        }
+    };
+    let intent = rand_intent(&mut rng);
+    let sig = [&[0u8][..], ed_sign(&ek, &blake(&intent)).as_ref(), ek.public().as_ref()].concat();
+    emit("ed25519-first-byte-05", &sig, &intent, author_of(&sig).unwrap());
+
+    let mut f = std::io::BufWriter::new(std::fs::File::create(out_path)?);
+    for l in &lines {
+        serde_json::to_writer(&mut f, l)?;
+        f.write_all(b"\n")?;
+    }
+    f.flush()?;
+    eprintln!("{} lines -> {out_path}", lines.len());
     Ok(())
 }

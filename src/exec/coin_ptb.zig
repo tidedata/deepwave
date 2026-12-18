@@ -45,7 +45,9 @@ const bcs = @import("bcs");
 const natives = @import("natives");
 const objects = @import("objects.zig");
 const gas_mod = @import("gas.zig");
+const pre_execution = @import("pre_execution.zig");
 const inputs = @import("inputs.zig");
+const packages = @import("packages.zig");
 const deny = @import("ptb/deny.zig");
 const ptb_conservation = @import("ptb/conservation.zig");
 
@@ -357,6 +359,11 @@ fn isGasCoinType(in: *const Input) bool {
     return !in.view.is_package and in.raw.len > 2 and in.raw[1] == 1;
 }
 
+/// `MoveObjectType::is_gas_coin` of an object's BCS.
+fn isGasCoin(raw: []const u8) bool {
+    return raw.len > 1 and raw[0] == 0 and raw[1] == 1;
+}
+
 /// Coin<T> objects: `GasCoin` or `Coin(T)` (tag 3); 40-byte contents (UID, balance).
 fn isCoinType(raw: []const u8, view: *const ObjectView) bool {
     if (view.is_package or raw.len < 2 or view.contents_len != 40) return false;
@@ -407,6 +414,11 @@ fn writeSizeForGasMetering(arena: Allocator, w: *const Write) !u64 {
 
 const Slot = enum { empty, coin, object };
 
+/// `sui::coin_regulation` (protocol 146) checks every balance a transaction touches against the
+/// FreezeList. Only SUI is never regulated: anything else runs on the Move-call executor, which
+/// has those checks (ptb/regulation.zig).
+const not_sui = "object input other than a SUI coin under coin regulation";
+
 fn unsupported(arena: Allocator, comptime fmt: []const u8, args: anytype) Outcome {
     return .{ .unsupported = std.fmt.allocPrint(arena, fmt, args) catch "unsupported" };
 }
@@ -438,9 +450,12 @@ pub fn execute(
         else => return unsupported(arena, "not programmable", .{}),
     };
     if (data.gas_data.payment.len == 0) return unsupported(arena, "address-balance gas payment", .{});
+    // A mutable system object input owes MIST before execution: the Move-call executor settles it.
+    if (protocol.gas.bumpOnlyEnabled(gm) and pre_execution.charge(&data.kind, cfg) > 0) return unsupported(arena, "pre-execution charge", .{});
     // Inputs a validator rejects at signing (duplicates, a gas coin also passed as an argument)
     // never reach a certificate: an error, not a skip.
     try inputs.signingCheck(arena, data);
+    const regulated = cfg.feature_flags.enable_coin_regulation;
 
     var e: Exec = .{
         .arena = arena,
@@ -475,6 +490,7 @@ pub fn execute(
                     const raw = objs.get(objs.ctx, &id, r[1].@"0") orelse return unsupported(arena, "input object not available", .{});
                     const view = try ObjectView.parse(raw);
                     if (view.is_package) return unsupported(arena, "package as object input", .{});
+                    if (regulated and !isGasCoin(raw)) return unsupported(arena, not_sui, .{});
                     const owner = raw[view.owner_at..view.prev_tx_at];
                     const owner_addr: ?[32]u8 = switch (owner[0]) {
                         0 => owner[1..33].*,
@@ -499,6 +515,7 @@ pub fn execute(
                     const raw = objs.get(objs.ctx, &id, a.version) orelse return unsupported(arena, "shared input not available", .{});
                     const view = try ObjectView.parse(raw);
                     if (view.is_package) return unsupported(arena, "package as shared input", .{});
+                    if (regulated and !isGasCoin(raw)) return unsupported(arena, not_sui, .{});
                     const owner = raw[view.owner_at..view.prev_tx_at];
                     // Owner::Shared or Owner::ConsensusAddressOwner.
                     if (owner[0] != 2 and owner[0] != 4) return unsupported(arena, "shared input owner kind {d}", .{owner[0]});
@@ -540,6 +557,12 @@ pub fn execute(
     e.lamport = max_v + 1;
     // Commands here only take coins; a consensus input a command names is outside the slice.
     if (sharedUsed(pt, input_obj_id, &e)) return unsupported(arena, "shared input used by a coin command", .{});
+    // Execution version 5 links every input's type before anything runs, and a linkage with a
+    // module cycle is InvalidLinkage (ptb/typing.zig `linkTransaction`). One package's own
+    // linkage was checked when it was published; two can each link and still form a cycle.
+    // Two types of one package can also need more size formulae than the write-out VM holds
+    // (ptb/typing.zig `resolveFormulas`).
+    if (ev >= 5 and namesTwoTypes(&e, input_obj_id)) return unsupported(arena, "object types of more than one package", .{});
     var deps: std.ArrayList([32]u8) = .empty;
     if (!cfg.feature_flags.disable_effects_tx_dependencies) {
         for (e.inputs.values()) |*in| {
@@ -1026,7 +1049,10 @@ fn translationMeter(p: *Ptb, pt: *const types.ProgrammableTransaction, input_obj
 ///   object input's type, and per command its arguments plus the coin type, each at most
 ///   `K + 1` nodes (`K` the largest object type, `+ 1` for a reference);
 /// - typing references: `n (n + 1) / 2` with `n` at most one reference per command;
-/// - live references (`max_ptb_live_references`): at most one per command, `1` each.
+/// - live references (`max_ptb_live_references`): at most one per command, `1` each;
+/// - linkage entries (execution version 5, typing.zig `linkTransaction`): the three native
+///   packages, and per package an object type names its lookup, itself and its linkage table
+///   (`max_package_dependencies` entries and itself); a type of `n` nodes names at most `n`.
 /// Returns null when an object type does not parse.
 fn translationSlack(e: *const Exec, pt: *const types.ProgrammableTransaction, input_obj_id: []const ?[32]u8) ?u64 {
     var k: u64 = 2; // the gas coin: Coin<SUI>
@@ -1057,7 +1083,11 @@ fn slackUnits(cfg: *const protocol.ProtocolConfig, pt: *const types.Programmable
     const node_charge = cfg.getOpt("translation_per_type_node_charge") orelse 0;
     const ref_charge = cfg.getOpt("translation_per_reference_node_charge") orelse 0;
     const live_charge = cfg.getOpt("translation_per_live_reference_charge") orelse 0;
-    const internal = (loading +| nodes) *| node_charge +| refs *| ref_charge +| c *| live_charge;
+    const links: u64 = if ((cfg.getOpt("execution_version") orelse 0) >= 5) blk: {
+        const table = (cfg.getOpt("max_package_dependencies") orelse 32) + 1;
+        break :blk (3 +| loading *| (2 + table)) *| @max(cfg.getOpt("translation_per_linkage_entry_charge") orelse 0, 1);
+    } else 0;
+    const internal = (loading +| nodes) *| node_charge +| refs *| ref_charge +| c *| live_charge +| links;
     return internal / gas_mod.internal_unit_multiplier + 1;
 }
 
@@ -1080,10 +1110,36 @@ test "translation slack covers 1,024 coin commands on a deep coin type" {
     try std.testing.expect(slackUnits(cfg, &small, 2, 2, 2) < 5);
 }
 
+/// The object inputs' types name more than one datatype, those of system packages aside.
+fn namesTwoTypes(e: *const Exec, input_obj_id: []const ?[32]u8) bool {
+    var names: TypeNames = .{};
+    for (input_obj_id) |o| if (o) |id| {
+        _ = walkObjectType(e.inputs.getPtr(id).?.raw, &names);
+    };
+    return names.many;
+}
+
+const TypeNames = struct {
+    one: ?[]const u8 = null,
+    many: bool = false,
+
+    /// `head`: the BCS of a struct tag's address, module and name.
+    fn add(t: *TypeNames, head: []const u8) void {
+        if (packages.isSystemPackage(head[0..32])) return;
+        if (t.one) |x| {
+            if (!std.mem.eql(u8, x, head)) t.many = true;
+        } else t.one = head;
+    }
+};
+
 /// Type node count of a Move object's type (`Type::node_count` of the loaded type), from the
 /// object bytes: `Data::Move` tag, then `MoveObjectType` (Other(StructTag) | GasCoin | StakedSui
 /// | Coin(TypeTag)). Counted iteratively over the BCS (prefix order), no recursion.
 fn objectTypeNodes(raw: []const u8) ?u64 {
+    return walkObjectType(raw, null);
+}
+
+fn walkObjectType(raw: []const u8, names: ?*TypeNames) ?u64 {
     if (raw.len < 2 or raw[0] != 0) return null;
     var at: usize = 2;
     var nodes: u64 = 0;
@@ -1091,7 +1147,7 @@ fn objectTypeNodes(raw: []const u8) ?u64 {
     switch (raw[1]) {
         0 => {
             nodes = 1;
-            pending = skipStructHead(raw, &at) orelse return null;
+            pending = skipStructHead(raw, &at, names) orelse return null;
         },
         1 => return 2,
         2 => return 1,
@@ -1110,7 +1166,7 @@ fn objectTypeNodes(raw: []const u8) ?u64 {
         switch (tag) {
             0, 1, 2, 3, 4, 5, 8, 9, 10 => {},
             6 => pending += 1,
-            7 => pending +|= skipStructHead(raw, &at) orelse return null,
+            7 => pending +|= skipStructHead(raw, &at, names) orelse return null,
             else => return null,
         }
     }
@@ -1118,7 +1174,8 @@ fn objectTypeNodes(raw: []const u8) ?u64 {
 }
 
 /// Skips a StructTag's address, module and name; returns its type parameter count.
-fn skipStructHead(raw: []const u8, at: *usize) ?u64 {
+fn skipStructHead(raw: []const u8, at: *usize, names: ?*TypeNames) ?u64 {
+    const head = at.*;
     at.* += 32;
     for (0..2) |_| {
         const n = readUleb(raw, at) orelse return null;
@@ -1126,6 +1183,7 @@ fn skipStructHead(raw: []const u8, at: *usize) ?u64 {
         at.* += @intCast(n);
     }
     if (at.* > raw.len) return null;
+    if (names) |t| t.add(raw[head..at.*]);
     return readUleb(raw, at);
 }
 
@@ -1176,6 +1234,19 @@ test "object type node counts" {
     try std.testing.expectEqual(@as(?u64, 2), objectTypeNodes(&.{ 0, 1 }));
     try std.testing.expectEqual(@as(?u64, 1), objectTypeNodes(&.{ 0, 2 }));
     try std.testing.expectEqual(@as(?u64, null), objectTypeNodes(&.{ 0, 3, 7, 1 }));
+    // both are `W` of package 0x01..01, then the inner one is another package's or type
+    var names: TypeNames = .{};
+    _ = walkObjectType(buf.items, &names);
+    try std.testing.expect(!names.many);
+    const inner = 3 + 32 + 4 + 1 + 1 + 1 + 1;
+    buf.items[inner] = 3;
+    _ = walkObjectType(buf.items, &names);
+    try std.testing.expect(names.many);
+    buf.items[inner] = 1;
+    buf.items[inner + 32 + 3] = 'V';
+    names = .{};
+    _ = walkObjectType(buf.items, &names);
+    try std.testing.expect(names.many);
 }
 
 fn runCommands(p: *Ptb, pt: *const types.ProgrammableTransaction, input_obj_id: []const ?[32]u8) !?ExecError {

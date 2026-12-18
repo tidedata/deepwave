@@ -129,7 +129,7 @@ fn run(ctx: *harness.Ctx) anyerror!void {
         } else if (std.mem.eql(u8, k, "vimplicit")) {
             const id = try hexId(it.next().?);
             const isv = try std.fmt.parseInt(u64, it.next().?, 10);
-            if (std.mem.eql(u8, &id, &versions.Implicit.acc_id)) sc.implicit.accumulator_root = isv else if (std.mem.eql(u8, &id, &versions.Implicit.fwd_id)) sc.implicit.forwarding_registry = isv else return error.BadVector;
+            if (std.mem.eql(u8, &id, &versions.Implicit.acc_id)) sc.implicit.accumulator_root = isv else if (std.mem.eql(u8, &id, &versions.Implicit.fwd_id)) sc.implicit.forwarding_registry = isv else if (std.mem.eql(u8, &id, &versions.Implicit.clock_id)) sc.implicit.clock = isv else if (std.mem.eql(u8, &id, &versions.Implicit.freeze_id)) sc.implicit.freeze_list = isv else return error.BadVector;
         } else if (std.mem.eql(u8, k, "vobject")) {
             const id = try hexId(it.next().?);
             const v = try std.fmt.parseInt(u64, it.next().?, 10);

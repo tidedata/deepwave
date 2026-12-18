@@ -155,11 +155,26 @@ pub fn Sorted(comptime V: type) type {
                 }
                 return null;
             }
+            /// The entry before the position, moving back over it.
+            pub fn prev(it: *Iter) ?*const Entry {
+                while (it.p == 0) {
+                    if (it.ci == 0) return null;
+                    it.ci -= 1;
+                    it.p = it.s.chunks.items[it.ci].n;
+                }
+                it.p -= 1;
+                return &it.s.chunks.items[it.ci].items[it.p];
+            }
             pub fn peek(it: *const Iter) ?*const Entry {
                 var copy = it.*;
                 return copy.next();
             }
         };
+
+        /// Iterator positioned after the last entry (for `prev`).
+        pub fn end(s: *const Self) Iter {
+            return .{ .s = s, .ci = s.chunks.items.len, .p = 0 };
+        }
 
         /// Iterator positioned at the first entry >= key.
         pub fn seek(s: *const Self, key: []const u8) Iter {
@@ -214,6 +229,13 @@ test "sorted: random inserts, removes, seeks against a model" {
         try std.testing.expectEqual(model.get(k).?, e.val);
     }
     try std.testing.expect(it.next() == null);
+    // and back again
+    var back = keys.len;
+    while (back > 0) {
+        back -= 1;
+        try std.testing.expectEqualSlices(u8, keys[back], it.prev().?.key);
+    }
+    try std.testing.expect(it.prev() == null);
     // seek lands on the first key >= probe
     var probe: [2]u8 = .{ 0x07, 0x80 };
     var sk = s.seek(&probe);

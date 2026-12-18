@@ -1292,7 +1292,8 @@ pub const Forwarder = struct {
                     } else n = 0;
                 };
             },
-            .batch_get_objects => {
+            .batch_get_objects, .batch_get_balances => {
+                const kind: raw.Kind = if (method == .batch_get_objects) .object else .address;
                 while (r.next() catch return true) |fld| if (fld.number == 1) {
                     var q = proto.Reader.init(proto.Reader.bytesOf(fld) catch return true);
                     while (q.next() catch return true) |g| if (g.number == 1) {
@@ -1302,7 +1303,7 @@ pub const Forwarder = struct {
                             n = 0;
                             more = true;
                         }
-                        keys_buf[n] = .{ .kind = .object, .id = id };
+                        keys_buf[n] = .{ .kind = kind, .id = id };
                         n += 1;
                     };
                 };
@@ -1352,7 +1353,7 @@ pub const Forwarder = struct {
         var gate_stop: GateStop = .{ .fwd = f, .rs = rs, .deadline_ns = req.deadline_ns };
         // a batch past the buffer waits on its last round's keys and is looked at whole again
         var clear = f.pending.waitClear(keys_buf[0..n], digest, .{ .ctx = &gate_stop, .f = GateStop.f });
-        if (clear and more) clear = f.batchClear(req.body);
+        if (clear and more) clear = f.batchClear(if (method == .batch_get_objects) .object else .address, req.body);
         f.metrics.raw_read_wait.observe(h2.meta.monoNs() -| now);
         if (!clear) _ = f.metrics.raw_reads_late.fetchAdd(1, .monotonic);
         return clear;
@@ -1434,14 +1435,14 @@ pub const Forwarder = struct {
     }
 
     /// Every item of a BatchGetObjects request is clear of the pending table.
-    fn batchClear(f: *Forwarder, body: []const u8) bool {
+    fn batchClear(f: *Forwarder, kind: raw.Kind, body: []const u8) bool {
         var r = proto.Reader.init(body);
         const now = h2.meta.monoNs();
         while (r.next() catch return true) |fld| if (fld.number == 1) {
             var q = proto.Reader.init(proto.Reader.bytesOf(fld) catch return true);
             while (q.next() catch return true) |g| if (g.number == 1) {
                 const id = service.parseObjectId(proto.Reader.stringOf(g) catch return true) orelse continue;
-                if (f.pending.touch(&.{.{ .kind = .object, .id = id }}, null, now) != .clear) return false;
+                if (f.pending.touch(&.{.{ .kind = kind, .id = id }}, null, now) != .clear) return false;
             };
         };
         return true;

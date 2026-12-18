@@ -190,6 +190,7 @@ fn vmForCached(scratch: Allocator, cfg: *const protocol.ProtocolConfig, src: sys
     const gpa = std.heap.smp_allocator;
     const rt = try gpa.create(loader.Runtime);
     rt.* = loader.Runtime.init(gpa, bin);
+    rt.setArena(cfg.execution_version, cfg.package_arena_size_in_bytes);
     errdefer {
         rt.deinit();
         gpa.destroy(rt);
